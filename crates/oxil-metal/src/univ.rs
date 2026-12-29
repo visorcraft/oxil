@@ -7,7 +7,7 @@ use crate::ffi_univ::raw_univ;
 pub use crate::ffi_univ::raw_univ::{
     UnivBatchDFlashLaneDesc, UnivBatchDFlashOut, UnivBatchSpecLaneDesc, UnivBufDesc,
     UnivDFlashDesc, UnivDFlashLayerDesc, UnivDraftLatticeOut, UnivInitDesc, UnivLayerDesc,
-    UnivLinearDesc, UnivSampleOut, UnivSampleRowDesc, UnivTreeKickOut,
+    UnivLinearDesc, UnivMoeDesc, UnivSampleOut, UnivSampleRowDesc, UnivTreeKickOut,
 };
 
 fn convert_sample_rows(rows: &[GpuSampleRowDescFfi]) -> Vec<UnivSampleRowDesc> {

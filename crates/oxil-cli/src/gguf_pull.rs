@@ -127,6 +127,29 @@ pub fn is_gguf_nemochonk(path: &Path) -> bool {
     inspect_gguf_arch(&primary).as_deref() == Some("nemochonk")
 }
 
+/// Returns `true` when `path` is a GGUF file or directory containing a `qwen4exp` model
+/// (`Qwen 4` or `Qwen3.8-Flash-Next`).
+#[must_use]
+pub fn is_gguf_qwen4(path: &Path) -> bool {
+    let Some(primary) = find_primary_gguf(path) else {
+        return false;
+    };
+    let lower = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if is_companion_gguf_name(&lower) || lower.contains("dflash") {
+        return false;
+    }
+    inspect_gguf_arch(&primary).as_deref().is_some_and(|a| {
+        matches!(
+            a.to_ascii_lowercase().as_str(),
+            "qwen4exp" | "qwen4" | "qwen4_moe"
+        )
+    })
+}
+
 /// Returns `true` when `arch` is a supported Universal Dense GGUF `general.architecture`.
 #[must_use]
 pub fn is_universal_gguf_arch(arch: &str) -> bool {
@@ -141,6 +164,8 @@ pub fn is_universal_gguf_arch(arch: &str) -> bool {
             | "gemma2"
             | "gemma3"
             | "gemma3_text"
+            | "gemma4"
+            | "gemma4_text"
             | "mistral"
             | "mistral3"
     )
@@ -237,9 +262,9 @@ pub fn inspect_gguf_hidden_size(path: &Path) -> Option<u64> {
     None
 }
 
-/// Recursively collects Universal Dense GGUF checkpoint directories under `dir`.
+/// Recursively collects Universal Dense and Qwen 4 (`qwen4exp`) GGUF checkpoint directories under `dir`.
 pub fn collect_universal_gguf_checkpoints(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if is_gguf_universal(dir) {
+    if is_gguf_universal(dir) || is_gguf_qwen4(dir) {
         out.push(dir.to_path_buf());
         return;
     }

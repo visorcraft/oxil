@@ -24,7 +24,8 @@ struct UnivRmsParamsHost {
 struct UnivPostPreParamsHost {
   std::uint32_t M, H;
   float post_eps, next_eps;
-  std::uint32_t post_zc, post_f16, has_post_norm, next_zc, next_f16, has_next_norm, emit_prescale, pad0;
+  std::uint32_t post_zc, post_f16, has_post_norm, next_zc, next_f16, has_next_norm, emit_prescale;
+  float layer_scalar;
 };
 struct UnivElemParamsHost { std::uint32_t rows, cols, mode, emit_prescale; };
 struct UnivTapCopyParamsHost { std::uint32_t M, H, num_taps, tap_idx; };
@@ -43,13 +44,13 @@ bool compute_l2_multipass(
   const bool use_bq32 = (eng.psos.attn_prefill.maxTotalThreadsPerThreadgroup < 512u);
   const std::uint32_t bq = use_bq32 ? 32u : 64u;
   const std::uint32_t q_tiles = (sm * gqa + bq - 1u) / bq;
-  const std::uint32_t total_tgs = q_tiles * eng.num_kv_heads;
+  const std::uint32_t total_tgs = q_tiles * ly.num_kv_heads;
   const std::uint32_t resident_tgs = std::max<std::uint32_t>(OxilContext::instance().caps().gpu_cores, 8u);
   if (total_tgs < 4u * resident_tgs) return false;
-  const std::uint32_t kv_hb = univ_kv_head_bytes(eng.head_dim, eng.layer_kv_mode(ly));
+  const std::uint32_t kv_hb = univ_kv_head_bytes(ly.head_dim, eng.layer_kv_mode(ly));
   const std::uint32_t page_bytes = std::max<std::uint32_t>(64u * kv_hb, 1u);
   const std::uint32_t active_kvh = std::min(
-      eng.num_kv_heads, std::max(1u, (resident_tgs + q_tiles - 1u) / std::max(1u, q_tiles)));
+      ly.num_kv_heads, std::max(1u, (resident_tgs + q_tiles - 1u) / std::max(1u, q_tiles)));
   const std::uint32_t pass_pages =
       std::clamp<std::uint32_t>((3u << 20) / std::max(1u, page_bytes * active_kvh), 16u, 512u);
   const std::uint32_t total_pages = (spos + sm + 31u) >> 5u;
@@ -60,7 +61,7 @@ bool compute_l2_multipass(
 }
 
 std::uint32_t univ_prefill_chunk_cap(const UnivEngineImpl& eng) {
-  const std::uint64_t q_dim = std::uint64_t(eng.num_heads) * eng.head_dim;
+  const std::uint64_t q_dim = std::max<std::uint64_t>(eng.max_q_dim, std::uint64_t(eng.num_heads) * eng.head_dim);
   const std::uint64_t prescale_row = OxilContext::instance().caps().has_metal32_bfloat
       ? 0ULL : std::max<std::uint64_t>(eng.hidden_size, std::max<std::uint64_t>(q_dim, eng.intermediate_size));
   const std::uint64_t row_est =
@@ -79,10 +80,10 @@ void encode_post_res_prenorm(
     const BufRef& proj, const UnivGpuNorm& post_n, const BufRef& res_in, const BufRef& res_out,
     const UnivGpuNorm& next_n, bool do_next, const BufRef& x_norm, const BufRef& x_mma, const BufRef& x_un,
     std::uint32_t sm, std::uint32_t H, float peps, float neps, std::uint32_t pzc, std::uint32_t nzc,
-    std::uint32_t emit_pre, std::uint32_t m_pad) {
+    std::uint32_t emit_pre, std::uint32_t m_pad, float layer_scalar = 1.0f) {
   UnivPostPreParamsHost pp{
       sm, H, peps, neps, pzc, post_n.is_f16 ? 1u : 0u, post_n.present ? 1u : 0u,
-      nzc, next_n.is_f16 ? 1u : 0u, do_next ? 1u : 0u, emit_pre, 0u};
+      nzc, next_n.is_f16 ? 1u : 0u, do_next ? 1u : 0u, emit_pre, layer_scalar};
   s.set_pipeline(pso);
   s.set_buffer(proj, 0); s.set_buffer(post_n.present ? post_n.buf : proj, 1);
   s.set_buffer(res_in, 2); s.set_buffer(res_out, 3);
@@ -135,29 +136,32 @@ void UnivEngineImpl::run_target_forward(
     if (return_logits || want_sample || lm_head.bits == 0u) ensure_logits_buf(head_m_pre);
     if (want_kick) ensure_logits_buf(std::clamp(kick_cfg->draft_block_size, 2u, std::min(dflash.block_size, 32u)));
 
-    const std::uint32_t gqa = std::max(1u, num_heads / std::max(1u, num_kv_heads));
-    const bool d_ok = (head_dim == 64u || head_dim == 128u);
-    const std::uint32_t attn_mode = !d_ok ? 0u
-        : ((!tree_active && m >= 16u && m * gqa >= 64u) ? 3u
-            : ((m > 1u && m * gqa >= 8u) ? 2u : ((!tree_active && head_dim == 128u && gqa >= 2u) ? 1u : 0u)));
     const bool compact_last_layer =
         (m > 1u) && only_last_head && !cap_taps && !tree_active && !want_kick && !want_sample && (num_layers > 0u);
-    const std::uint32_t m1_attn_mode = (head_dim == 128u && gqa >= 2u) ? 1u : 0u;
+    auto layer_attn_mode = [&](const UnivGpuLayer& ly, std::uint32_t lm) -> std::uint32_t {
+      const std::uint32_t lg = std::max(1u, num_heads / std::max(1u, ly.num_kv_heads));
+      if (ly.head_dim != 64u && ly.head_dim != 128u) return 0u;
+      if (!tree_active && lm >= 16u && lm * lg >= 64u) return 3u;
+      if (lm > 1u && lm * lg >= 8u) return 2u;
+      return (!tree_active && ly.head_dim == 128u && lg >= 2u) ? 1u : 0u;
+    };
 
     std::uint32_t max_m_splits = 0u;
     for (std::uint32_t li = 0u; li < num_layers; ++li) {
       const auto& ly = layers[li];
+      const std::uint32_t l_gqa = std::max(1u, num_heads / std::max(1u, ly.num_kv_heads));
       const std::uint32_t span = ly.is_sliding ? std::min(pos_base + m, ly.sliding_window) : (pos_base + m);
       if (compact_last_layer && li + 1u == num_layers) {
         if (out_argmax != nullptr || return_logits) {
-          const std::uint32_t sp = univ_choose_attn_splits(1u, num_heads, num_kv_heads, span, m1_attn_mode);
+          const std::uint32_t sp = univ_choose_attn_splits(1u, num_heads, ly.num_kv_heads, span, layer_attn_mode(ly, 1u));
           if (sp > 1u) max_m_splits = std::max(max_m_splits, sp);
         }
       } else {
-        const std::uint32_t sp = univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode);
+        const std::uint32_t lm = layer_attn_mode(ly, m);
+        const std::uint32_t sp = univ_choose_attn_splits(m, num_heads, ly.num_kv_heads, span, lm);
         std::uint32_t pp = 0u, tp = 0u;
         if (sp > 1u) max_m_splits = std::max(max_m_splits, m * sp);
-        else if (compute_l2_multipass(*this, ly, m, pos_base, attn_mode, sp, tree_active, gqa, pp, tp)) {
+        else if (compute_l2_multipass(*this, ly, m, pos_base, lm, sp, tree_active, l_gqa, pp, tp)) {
           max_m_splits = std::max(max_m_splits, m);
         }
       }
@@ -167,8 +171,8 @@ void UnivEngineImpl::run_target_forward(
     std::memcpy(tok_ids_buf.contents, tokens, std::size_t(m) * sizeof(std::uint32_t));
     arena->reset_scratch();
     const std::uint64_t H = hidden_size, I = intermediate_size;
-    const std::uint64_t q_dim = std::uint64_t(num_heads) * head_dim;
-    const std::uint64_t kv_dim = std::uint64_t(num_kv_heads) * head_dim;
+    const std::uint64_t q_dim = std::max<std::uint64_t>(max_q_dim, std::uint64_t(num_heads) * head_dim);
+    const std::uint64_t kv_dim = std::max<std::uint64_t>(max_kv_dim, std::uint64_t(num_kv_heads) * head_dim);
 
     const BufRef hidden_a = arena->alloc_scratch(std::uint64_t(m) * H * 2ULL);
     const BufRef hidden_b = arena->alloc_scratch(std::uint64_t(m) * H * 2ULL);
@@ -185,12 +189,8 @@ void UnivEngineImpl::run_target_forward(
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(m) * 4ULL);
 
     const bool has_bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
-    const bool use_nax_pre_base = stream->nax_enabled() && oxil_attn_nax_prefill_ok() &&
-        (head_dim == 128u || head_dim == 256u) && !tree_active && m >= 16u && m * gqa >= 32u;
-    const bool use_nax_dec_base = stream->nax_enabled() && oxil_attn_nax_decode_ok() &&
-        (head_dim == 128u || head_dim == 256u) && !use_nax_pre_base && !tree_active && m >= 2u && m * gqa >= 8u;
-    const bool use_q_kvh = use_nax_pre_base && num_kv_heads > 1u;
-    const BufRef q_kvh_buf = use_q_kvh ? arena->alloc_scratch(std::uint64_t(m) * q_dim * 2ULL) : q_buf;
+    const bool any_nax_pre = stream->nax_enabled() && oxil_attn_nax_prefill_ok() && !tree_active && m >= 16u;
+    const BufRef q_kvh_buf = any_nax_pre ? arena->alloc_scratch(std::uint64_t(m) * q_dim * 2ULL) : q_buf;
 
     const bool use_shared_prescale = !has_bf16_hw && (m > 2u);
     const bool use_a9_t16 = qgemm_wants_a9_table16(m) && (H % 64u) == 0u && (q_dim % 64u) == 0u && (I % 64u) == 0u;
@@ -261,6 +261,13 @@ void UnivEngineImpl::run_target_forward(
     for (std::uint32_t li = 0u; li < num_layers; ++li) {
       const auto& ly = layers[li];
       const auto& kv = sl.kv_caches[li];
+      const std::uint32_t l_hd = ly.head_dim;
+      const std::uint32_t l_nkv = ly.num_kv_heads;
+      const std::uint32_t l_gqa = std::max(1u, num_heads / std::max(1u, l_nkv));
+      const std::uint64_t l_qdim = std::uint64_t(num_heads) * l_hd;
+      const bool l_nax_pre = any_nax_pre && (l_hd == 128u || l_hd == 256u) && m * l_gqa >= 32u;
+      const bool l_nax_dec = stream->nax_enabled() && oxil_attn_nax_decode_ok() &&
+          (l_hd == 128u || l_hd == 256u) && !l_nax_pre && !tree_active && m >= 2u && m * l_gqa >= 8u;
 
       if (m == 1u && ly.q_proj.is_ggml && ly.q_proj.has_hadamard_512) {
         const UnivGpuLinear* qkv_l[4] = {&ly.q_proj, &ly.k_proj, &ly.v_proj, &ly.attn_gate_proj};
@@ -274,57 +281,59 @@ void UnivEngineImpl::run_target_forward(
         if (use_a8_nax) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, m, hidden_size, false); stream->barrier(); }
         run_lin_a8(x_norm, ly.q_proj, q_buf, m, px_ptr, pu_ptr, use_a8_nax);
         run_lin_a8(x_norm, ly.k_proj, k_buf, m, px_ptr, pu_ptr, use_a8_nax);
-        run_lin_a8(x_norm, ly.v_proj, v_buf, m, px_ptr, pu_ptr, use_a8_nax);
+        if (ly.v_proj.present) run_lin_a8(x_norm, ly.v_proj, v_buf, m, px_ptr, pu_ptr, use_a8_nax);
         if (ly.attn_gate_proj.present) run_lin_a8(x_norm, ly.attn_gate_proj, attn_gate, m, px_ptr, pu_ptr, use_a8_nax);
       }
       stream->barrier();
 
       const bool last_only = compact_last_layer && (li + 1u == num_layers);
-      const bool step_q_kvh = use_q_kvh && !last_only;
+      const bool step_q_kvh = l_nax_pre && l_nkv > 1u && !last_only;
       const std::uint32_t lkv_mode = this->layer_kv_mode(ly);
       {
         const float neg_log2_step = ly.has_rope
-            ? static_cast<float>(-2.0 * std::log2(static_cast<double>(ly.rope_theta)) / double(head_dim)) : 0.0f;
+            ? static_cast<float>(-2.0 * std::log2(static_cast<double>(ly.rope_theta)) / double(l_hd)) : 0.0f;
         const std::uint32_t layer_qk_mode =
             (qk_norm_mode == 1u) ? 1u : ((ly.q_norm.present && ly.k_norm.present) ? qk_norm_mode : 0u);
+        const std::uint32_t rope_flags = (ly.has_rope ? 1u : 0u) | (ly.v_norm_weightless ? 2u : 0u);
         UnivQkPrepParamsHost qp{
-            m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
-            ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u, neg_log2_step, rms_norm_eps, qk_scale_factor,
-            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, interleaved_rope ? 1u : 0u, 0u,
+            m, num_heads, l_nkv, l_hd, pos_base, kv.cap,
+            ly.is_sliding ? 1u : 0u, rope_flags, neg_log2_step, rms_norm_eps, qk_scale_factor,
+            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, interleaved_rope ? 1u : 0u, ly.rotary_dim,
             step_q_kvh ? 1u : 0u, tree_active ? 1u : 0u, {depth_packed[0], depth_packed[1]}};
         stream->set_pipeline(psos.qk_prep);
-        stream->set_buffer(q_buf, 0); stream->set_buffer(k_buf, 1); stream->set_buffer(v_buf, 2);
+        stream->set_buffer(q_buf, 0); stream->set_buffer(k_buf, 1);
+        stream->set_buffer(ly.v_proj.present ? v_buf : k_buf, 2);
         stream->set_buffer(ly.q_norm.present ? ly.q_norm.buf : q_buf, 3);
         stream->set_buffer(ly.k_norm.present ? ly.k_norm.buf : k_buf, 4);
         stream->set_buffer(OxilArena::wrap(kv.k_buf, 0, kv.k_buf.length), 5);
         stream->set_buffer(OxilArena::wrap(kv.v_buf, 0, kv.v_buf.length), 6);
         stream->set_bytes(&qp, sizeof(qp), 7); stream->set_buffer(step_q_kvh ? q_kvh_buf : q_buf, 8);
-        stream->dispatch(MTLSizeMake(1, num_heads + 2u * num_kv_heads, m), MTLSizeMake(32, 1, 1));
+        stream->dispatch(MTLSizeMake(1, num_heads + 2u * l_nkv, m), MTLSizeMake(32, 1, 1));
         stream->barrier();
       }
 
       if (last_only && !need_head) break;
       const std::uint32_t step_m = last_only ? 1u : m;
       const std::uint32_t step_pos = last_only ? (pos_base + m - 1u) : pos_base;
-      const std::uint32_t step_attn_mode = last_only ? m1_attn_mode : attn_mode;
+      const std::uint32_t step_attn_mode = layer_attn_mode(ly, step_m);
       const std::uint32_t step_emit_pre = last_only ? 0u : emit_pre_mode;
       const std::uint32_t step_dispatch_m = (step_emit_pre != 0u) ? m_pad : step_m;
       const BufRef* step_px = (step_emit_pre != 0u) ? px_ptr : nullptr;
       const BufRef* step_pu = (step_emit_pre != 0u) ? pu_ptr : nullptr;
-      const BufRef step_q = last_only ? BufRef{q_buf.mtl_buf, q_buf.offset + std::uint64_t(m - 1u) * q_dim * 2ULL, q_dim * 2ULL} : (step_q_kvh ? q_kvh_buf : q_buf);
-      const BufRef step_ag = last_only ? BufRef{attn_gate.mtl_buf, attn_gate.offset + std::uint64_t(m - 1u) * q_dim * 2ULL, q_dim * 2ULL} : attn_gate;
+      const BufRef step_q = last_only ? BufRef{q_buf.mtl_buf, q_buf.offset + std::uint64_t(m - 1u) * l_qdim * 2ULL, l_qdim * 2ULL} : (step_q_kvh ? q_kvh_buf : q_buf);
+      const BufRef step_ag = last_only ? BufRef{attn_gate.mtl_buf, attn_gate.offset + std::uint64_t(m - 1u) * l_qdim * 2ULL, l_qdim * 2ULL} : attn_gate;
       const BufRef step_cur_h = last_only ? BufRef{cur_h.mtl_buf, cur_h.offset + std::uint64_t(m - 1u) * H * 2ULL, H * 2ULL} : cur_h;
       const BufRef step_tmp_h = last_only ? BufRef{tmp_h.mtl_buf, tmp_h.offset + std::uint64_t(m - 1u) * H * 2ULL, H * 2ULL} : tmp_h;
 
       const bool fuse_attn_gate = ly.attn_gate_proj.present && (has_bf16_hw || step_m <= 2u) && (step_emit_pre == 0u);
       {
         const std::uint32_t span = ly.is_sliding ? std::min(step_pos + step_m, ly.sliding_window) : (step_pos + step_m);
-        const std::uint32_t splits = univ_choose_attn_splits(step_m, num_heads, num_kv_heads, span, step_attn_mode);
+        const std::uint32_t splits = univ_choose_attn_splits(step_m, num_heads, l_nkv, span, step_attn_mode);
         std::uint32_t pass_pages = 0u, total_pages = 0u;
         const bool use_l2_mp = compute_l2_multipass(
-            *this, ly, step_m, step_pos, step_attn_mode, splits, tree_active, gqa, pass_pages, total_pages);
+            *this, ly, step_m, step_pos, step_attn_mode, splits, tree_active, l_gqa, pass_pages, total_pages);
         UnivAttnParamsHost ap{};
-        ap.M = step_m; ap.n_q = num_heads; ap.n_kv = num_kv_heads; ap.head_dim = head_dim;
+        ap.M = step_m; ap.n_q = num_heads; ap.n_kv = l_nkv; ap.head_dim = l_hd;
         ap.pos_base = step_pos; ap.kv_cap = kv.cap;
         ap.sliding_window = ly.is_sliding ? ly.sliding_window : 0u;
         ap.is_sliding = ly.is_sliding ? 1u : 0u; ap.kv_mode = lkv_mode; ap.num_splits = splits;
@@ -340,8 +349,8 @@ void UnivEngineImpl::run_target_forward(
         const BufRef ag_bind = ly.attn_gate_proj.present ? step_ag : attn_out;
         const BufRef k_ref = OxilArena::wrap(kv.k_buf, 0, kv.k_buf.length);
         const BufRef v_ref = OxilArena::wrap(kv.v_buf, 0, kv.v_buf.length);
-        const bool step_nax_pre = use_nax_pre_base && !last_only;
-        const bool step_nax_dec = use_nax_dec_base && !last_only;
+        const bool step_nax_pre = l_nax_pre && !last_only;
+        const bool step_nax_dec = l_nax_dec && !last_only;
         if (step_nax_pre || step_nax_dec) {
           UnivAttnNaxParams np{};
           std::memcpy(&np, &ap, sizeof(np));
@@ -381,7 +390,7 @@ void UnivEngineImpl::run_target_forward(
           stream->set_buffer(pl, 6); stream->set_buffer(ag_bind, 8);
           if (use_l2_mp) {
             const std::uint32_t bq = use_bq32 ? 32u : 64u;
-            const std::uint32_t total_tgs = ((step_m * gqa + bq - 1u) / bq) * num_kv_heads;
+            const std::uint32_t total_tgs = ((step_m * l_gqa + bq - 1u) / bq) * l_nkv;
             const MTLSize tg = MTLSizeMake(use_bq32 ? 256 : 512, 1, 1);
             for (std::uint32_t pb = 0u; pb < total_pages; pb += pass_pages) {
               const std::uint32_t pe = std::min(total_pages, pb + pass_pages);
@@ -397,12 +406,12 @@ void UnivEngineImpl::run_target_forward(
             stream->set_bytes(&ap, sizeof(ap), 7);
             if (step_attn_mode == 3u) {
               const std::uint32_t bq = use_bq32 ? 32u : 64u;
-              stream->dispatch(MTLSizeMake(((step_m * gqa + bq - 1u) / bq) * num_kv_heads, splits, 1),
+              stream->dispatch(MTLSizeMake(((step_m * l_gqa + bq - 1u) / bq) * l_nkv, splits, 1),
                                MTLSizeMake(use_bq32 ? 256 : 512, 1, 1));
             } else if (step_attn_mode == 2u) {
-              stream->dispatch(MTLSizeMake(splits, (step_m * gqa + 15u) / 16u, num_kv_heads), MTLSizeMake(128, 1, 1));
+              stream->dispatch(MTLSizeMake(splits, (step_m * l_gqa + 15u) / 16u, l_nkv), MTLSizeMake(128, 1, 1));
             } else if (step_attn_mode == 1u) {
-              stream->dispatch(MTLSizeMake(splits, ((gqa + 3u) / 4u) * num_kv_heads, step_m), MTLSizeMake(128, 1, 1));
+              stream->dispatch(MTLSizeMake(splits, ((l_gqa + 3u) / 4u) * l_nkv, step_m), MTLSizeMake(128, 1, 1));
             } else {
               stream->dispatch(MTLSizeMake(splits, num_heads, step_m), MTLSizeMake(128, 1, 1));
             }
@@ -420,18 +429,18 @@ void UnivEngineImpl::run_target_forward(
 
       if (ly.attn_gate_proj.present && !fuse_attn_gate) {
         encode_gated_elem(*stream, psos.gated_elem, attn_out, step_ag, attn_out, x_mma, x_unscale,
-                          step_m, num_heads * head_dim, 0u, step_emit_pre, step_dispatch_m);
+                          step_m, num_heads * l_hd, 0u, step_emit_pre, step_dispatch_m);
       } else if (step_emit_pre == 2u) {
-        encode_table16_x(*stream, attn_out, x_mma, x_unscale, step_m, static_cast<std::uint32_t>(q_dim), false);
+        encode_table16_x(*stream, attn_out, x_mma, x_unscale, step_m, static_cast<std::uint32_t>(l_qdim), false);
         stream->barrier();
       } else if (step_emit_pre == 1u) {
-        encode_prescale_x(*stream, attn_out, x_mma, x_unscale, step_m, static_cast<std::uint32_t>(q_dim), false);
+        encode_prescale_x(*stream, attn_out, x_mma, x_unscale, step_m, static_cast<std::uint32_t>(l_qdim), false);
         stream->barrier();
       }
 
       const bool step_a8 = use_a8_nax && !last_only;
       if (step_a8 && oxil_a8_nax_prefill_enabled(step_m, ly.o_proj.rows, ly.o_proj.cols, ly.o_proj.bits, ly.o_proj.gs, ly.o_proj.w.offset)) {
-        encode_quantize_x_i8_blk64(*stream, attn_out, a8_x, a8_sc, a8_sum, step_m, static_cast<std::uint32_t>(q_dim), false);
+        encode_quantize_x_i8_blk64(*stream, attn_out, a8_x, a8_sc, a8_sum, step_m, static_cast<std::uint32_t>(l_qdim), false);
         stream->barrier();
         run_lin_a8(attn_out, ly.o_proj, proj_out, step_m, step_px, step_pu, true);
       } else {
@@ -480,6 +489,10 @@ void UnivEngineImpl::run_target_forward(
         encode_univ_linear(*stream, *arena, mlp_gate, ly.down_proj, proj_out, step_m, step_px, step_pu);
       }
       stream->barrier();
+      if (ly.moe.enabled) {
+        encode_univ_gemma4_moe_branch(
+            *stream, *arena, *this, ly, last_only ? step_tmp_h : cur_h, proj_out, step_m);
+      }
       {
         const bool has_next_ly = (li + 1u < num_layers);
         const bool do_next = has_next_ly || fuse_final_norm;
@@ -488,7 +501,8 @@ void UnivEngineImpl::run_target_forward(
         const std::uint32_t next_zc = has_next_ly ? zc : (final_norm_zero_centered ? 1u : 0u);
         encode_post_res_prenorm(*stream, psos.post_res_prenorm, proj_out, ly.post_ffn_norm,
             last_only ? step_tmp_h : cur_h, last_only ? step_cur_h : tmp_h, next_n, do_next,
-            x_norm, x_mma, x_unscale, step_m, hidden_size, post_norm_eps, rms_norm_eps, zc, next_zc, do_pre, m_pad);
+            x_norm, x_mma, x_unscale, step_m, hidden_size, post_norm_eps, rms_norm_eps, zc, next_zc,
+            do_pre, m_pad, ly.layer_scalar);
       }
       if (!last_only) std::swap(cur_h, tmp_h);
 

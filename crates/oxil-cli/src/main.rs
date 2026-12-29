@@ -16,6 +16,7 @@ mod configs_extra;
 mod discover;
 mod doctor;
 mod gguf_pull;
+mod merge;
 mod mlx;
 mod models;
 mod notch;
@@ -42,6 +43,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::ask::AskOpts;
 use crate::bench_helpers::BenchRunOpts;
+use crate::merge::MergeOpts;
 use crate::quantize::QuantizeOpts;
 use crate::server::ServerConfig;
 
@@ -281,6 +283,22 @@ enum Commands {
         #[arg(long)]
         no_model_card: bool,
     },
+    /// Merge a PEFT or MLX LoRA adapter into a base checkpoint (`oxil_zap` canonical merger).
+    #[command(about = "Merge a PEFT/MLX LoRA adapter into a base checkpoint (oxil_zap)")]
+    Merge {
+        /// Base checkpoint directory (e.g. `~/models/Muse-Glimmer-1.5-30B-MLX-4bit`).
+        base: PathBuf,
+        /// LoRA adapter directory or `.safetensors` file.
+        adapter: PathBuf,
+        /// Destination directory for the merged checkpoint.
+        output: PathBuf,
+        /// Extra scale multiplier applied to adapter deltas (`0.0` = byte-exact pass-through).
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        /// Print resolved plan without writing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Start `oxil-server` (if stopped) and launch a coding agent or desktop app wired to it.
     #[command(
         about = "Start oxil-server (if stopped) and launch a coding agent or app wired to it"
@@ -493,6 +511,7 @@ fn is_update_notice_eligible(command: &Commands) -> bool {
         | Commands::Disconnect { .. }
         | Commands::Config { .. }
         | Commands::Quantize { .. }
+        | Commands::Merge { .. }
         | Commands::Upgrade { .. } => false,
     }
 }
@@ -684,6 +703,19 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             cal_dir,
             dry_run,
             no_model_card,
+        }),
+        Commands::Merge {
+            base,
+            adapter,
+            output,
+            scale,
+            dry_run,
+        } => merge::cmd_merge(&MergeOpts {
+            base,
+            adapter,
+            output,
+            scale,
+            dry_run,
         }),
         Commands::Launch {
             dry_run,

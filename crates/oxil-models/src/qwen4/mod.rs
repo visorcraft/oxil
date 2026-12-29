@@ -24,6 +24,9 @@ mod direct_scratch;
 mod direct_spec_ops;
 mod direct_target;
 mod gdn;
+pub(crate) mod gguf_config;
+mod gguf_loader;
+pub(crate) mod gguf_weights;
 mod hot_mtp;
 mod hot_session;
 mod hot_snap;
@@ -46,6 +49,7 @@ mod packed_prefill;
 mod ple;
 mod ple_backing;
 mod ple_config;
+mod ple_gguf;
 mod ple_ram;
 pub(crate) mod prompt_lookup;
 mod qsa_indexer;
@@ -93,6 +97,7 @@ pub use dflash_adaptive_l1::{
 pub use dflash_config::{DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode};
 pub use dflash_direct::active_direct_metal_tag;
 pub use direct_batch::{BatchDecodeOut, BatchLogitsMode, DIRECT_BATCH_MAX_STREAMS};
+pub use gguf_config::{is_qwen4_gguf, is_qwen4_gguf_arch};
 pub use hot_mtp::{HotMtpSnap, HotMtpState};
 pub use hot_snap::HotSessionSnapshot;
 pub use hypic::{HypicPrefillReport, HypicRecordStats};
@@ -228,6 +233,9 @@ impl Qwen4MoeModel {
         load_mtp: bool,
         has_dflash: bool,
     ) -> Result<(Self, Option<MtpDraftModel>), ModelError> {
+        if gguf_config::is_qwen4_gguf(model_dir) {
+            return gguf_loader::load_qwen4_gguf(model_dir, options, load_mtp);
+        }
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let _ = oxil_backend::oxil_metal::probe_caps();
         let ModelArchitecture::Qwen4Moe(text_cfg) = model_cfg.architecture else {

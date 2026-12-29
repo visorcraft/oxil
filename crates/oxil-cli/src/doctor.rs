@@ -14,7 +14,8 @@ use crate::discover::{
 use crate::mlx::{find_libmlx_dylib, inject_mlx_library_path};
 use crate::profiles::{
     HardwareTier, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB, PLE_AUTO_MMAP_THRESHOLD_GIB,
-    render_memory_advisor, render_trellis_opt_in_hint,
+    live_available_ram_bytes, live_vm_pressure_level, render_memory_advisor,
+    render_trellis_opt_in_hint,
 };
 use crate::server::{self, ServerConfig};
 use crate::update;
@@ -162,6 +163,7 @@ fn check_chip() -> CheckRow {
 }
 
 fn check_ram() -> CheckRow {
+    const GIB_F64: f64 = 1_073_741_824.0;
     let Some(bytes) = unified_ram_bytes() else {
         return CheckRow::warn(
             "Unified RAM",
@@ -170,44 +172,56 @@ fn check_ram() -> CheckRow {
         );
     };
     let gib = bytes / (1024 * 1024 * 1024);
-    match HardwareTier::from_ram_gib(gib) {
-        HardwareTier::Studio => CheckRow::ok(
-            "Unified RAM",
+    let tier_desc = match HardwareTier::from_ram_gib(gib) {
+        HardwareTier::Studio => {
+            "96+ GB Studio: Mistral 5 native MXFP4+ViT 59 GiB or 8-bit Swift-Qwen4 full RAM"
+        }
+        HardwareTier::Full => {
+            "64 GB sweet spot: Mistral 5 Q3 44.2 GiB, Swift-Qwen4 4-bit RAM, or 6/8-bit PLE mmap"
+        }
+        HardwareTier::High => {
+            "48 GB: Mistral 5 Q2.5-FITQ 34.9 GiB or 4/6-bit Swift-Qwen4 via PLE mmap"
+        }
+        HardwareTier::Balanced => {
+            "32-36 GB: Swift-Qwen4 4-bit PLE mmap ~21.3 GiB or Glimmer 1.5 30B 13.6 GiB"
+        }
+        HardwareTier::Compact => {
+            "24 GB: Glimmer 1.5 30B 13.6 GiB + DFlash2 or Qwen4 oQ2.5e PLE mmap ~14.5 GiB"
+        }
+        HardwareTier::Limited => "8-18 GB Universal Metal 4: Qwen3-4B 2.78 GiB + Cohere ASR 912 MB",
+    };
+    let avail = live_available_ram_bytes(bytes);
+    let pressure = live_vm_pressure_level().unwrap_or(1);
+    let pressure_tag = match pressure {
+        4 => " · VM pressure: CRITICAL",
+        2 => " · VM pressure: WARN",
+        _ => "",
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let (detail, tight) = if let Some(av) = avail {
+        let av_gib = av as f64 / GIB_F64;
+        let used_gib = bytes.saturating_sub(av) as f64 / GIB_F64;
+        let is_tight = pressure >= 2 || av.saturating_mul(100) < bytes.saturating_mul(55);
+        (
             format!(
-                "{gib} GB (96+ GB Studio: Mistral 5 native MXFP4+ViT 59 GiB or 8-bit Swift-Qwen4 full RAM + 500K-1M ctx)"
+                "{gib} GB total · {av_gib:.1} GiB available (~{used_gib:.1} GiB used by OS/apps{pressure_tag}) — {tier_desc}"
             ),
-        ),
-        HardwareTier::Full => CheckRow::ok(
+            is_tight,
+        )
+    } else {
+        (
+            format!("{gib} GB ({tier_desc}{pressure_tag})"),
+            pressure >= 2,
+        )
+    };
+    if tight {
+        return CheckRow::warn(
             "Unified RAM",
-            format!(
-                "{gib} GB (64 GB sweet spot: Mistral 5 Q3 44.2 GiB, Swift-Qwen4 4-bit full RAM, or 6/8-bit PLE mmap)"
-            ),
-        ),
-        HardwareTier::High => CheckRow::ok(
-            "Unified RAM",
-            format!(
-                "{gib} GB (fits Mistral 5 95B Q2.5-FITQ 34.9 GiB or 4/6-bit Swift-Qwen4 via PLE mmap, 0 swap)"
-            ),
-        ),
-        HardwareTier::Balanced => CheckRow::ok(
-            "Unified RAM",
-            format!(
-                "{gib} GB (fits Swift-Qwen4 4-bit via auto PLE mmap ~21.3 GiB or Muse Glimmer 1.5 30B 13.6 GiB)"
-            ),
-        ),
-        HardwareTier::Compact => CheckRow::ok(
-            "Unified RAM",
-            format!(
-                "{gib} GB (fits Muse Glimmer 1.5 30B 13.6 GiB + DFlash2 or Qwen4 oQ2.5e via auto PLE mmap ~14.5 GiB)"
-            ),
-        ),
-        HardwareTier::Limited => CheckRow::ok(
-            "Unified RAM",
-            format!(
-                "{gib} GB (8-18 GB Universal Direct Metal 4: Qwen3-4B 2.78 GiB @ 71-73 tok/s + Cohere ASR 912 MB)"
-            ),
-        ),
+            detail,
+            "other apps hold significant RAM; oxil auto-tightens its memory ceiling at startup (close heavy apps or set `oxil config set memory_ceiling_gib <GiB>`)",
+        );
     }
+    CheckRow::ok("Unified RAM", detail)
 }
 
 fn check_macos() -> CheckRow {
@@ -604,7 +618,8 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             | CheckpointFormat::Mistral5Fitq
             | CheckpointFormat::Mistral5Gguf
             | CheckpointFormat::UniversalAffine
-            | CheckpointFormat::UniversalGguf => {}
+            | CheckpointFormat::UniversalGguf
+            | CheckpointFormat::Qwen4Gguf => {}
         }
         if probe.has_unquantized_ple {
             let hint = "unquantized ~41 GB BF16 PLE table (`-ngram-mtp`) cannot use PLE mmap; switch to `swift-qwen4` / `qwen4-oq3h` / `qwen4-oq2.5h` or pass `ple_offload ram` on 96+ GB Macs";

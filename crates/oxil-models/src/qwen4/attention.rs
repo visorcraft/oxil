@@ -75,6 +75,31 @@ impl FullAttentionLayer {
         })
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn from_gguf_parts(
+        config: &Qwen4MoeTextConfig,
+        qkv_idx_proj: LinearWeights,
+        o_proj: LinearWeights,
+        q_norm: Tensor,
+        k_norm: Tensor,
+        indexer: QsaIndexer,
+    ) -> Self {
+        Self {
+            num_heads: config.num_attention_heads,
+            num_kv_heads: config.num_key_value_heads,
+            head_dim: config.head_dim,
+            rotary_dim: config.rotary_dim(),
+            rope_theta: config.rope_parameters.rope_theta,
+            eps: config.rms_norm_eps,
+            scale: (config.head_dim as f32).powf(-0.5),
+            qkv_idx_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            indexer,
+        }
+    }
+
     /// Runs `QSA` softmax attention across `B` ragged streams packed into `input` (`[1, sum(T_b), H]`).
     ///
     /// Shares ONE `qkv_idx_proj`, ONE batched `qsa_decode_gate`, and ONE `o_proj` across all packed

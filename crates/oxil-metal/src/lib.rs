@@ -10,12 +10,11 @@ mod ffi_asr;
 mod ffi_gpu;
 mod ffi_inkling;
 mod ffi_m5;
-/// HYPREX tiered MoE expert caching FFI for Qwen4 Direct Metal 3/4.
+/// Zero-copy `mmap` GGUF shard `MTLBuffer` handles and standalone BF16 GGML matmul FFI.
+pub mod ffi_q4_ggml;
 pub mod ffi_q4_hyprex;
 mod ffi_qgemm;
-/// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).
 pub mod ffi_qwen4_prefill;
-/// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
 pub mod ffi_sampling;
 mod ffi_univ;
 /// Direct Metal Inkling 2 decode attention slice (`OxilCommandStream`, Apple7/8).

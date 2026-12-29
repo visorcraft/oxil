@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use oxil_metal::univ::{UnivBufDesc, UnivDFlashDesc, UnivInitDesc, UnivLayerDesc, UnivLinearDesc};
+use oxil_metal::univ::{
+    UnivBufDesc, UnivDFlashDesc, UnivInitDesc, UnivLayerDesc, UnivLinearDesc, UnivMoeDesc,
+};
 
 use crate::ModelError;
 use crate::gguf::{GgmlType, GgufCatalog, GgufTensorLoc, f16_bits_to_f32};
@@ -162,8 +164,14 @@ fn loc_to_linear_desc(
         )));
     }
     let shape = loc.info.row_major_shape();
-    let rows = shape.first().copied().unwrap_or(expected_rows);
-    let cols = shape.get(1).copied().unwrap_or(expected_cols);
+    let (rows, cols) = if shape.len() == 3 {
+        (shape[0].saturating_mul(shape[1]), shape[2])
+    } else {
+        (
+            shape.first().copied().unwrap_or(expected_rows),
+            shape.get(1).copied().unwrap_or(expected_cols),
+        )
+    };
     if rows == 0 || cols == 0 {
         return Err(ModelError::InvalidShape(format!(
             "GGUF linear '{}' has invalid shape {shape:?}",
@@ -253,8 +261,6 @@ pub fn build_univ_gguf_init_desc(
     let h = cfg.hidden_size;
     let inter = cfg.intermediate_size;
     let v = cfg.vocab_size;
-    let q_dim = cfg.num_heads * cfg.head_dim;
-    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
 
     let mut embed_tokens = req_lin("token_embd.weight", v, h)?;
     if catalog.get("token_embd.hadamard").is_some() {
@@ -273,6 +279,18 @@ pub fn build_univ_gguf_init_desc(
 
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for (i, sched) in cfg.layer_schedule.iter().enumerate() {
+        let l_hd = if sched.head_dim > 0 {
+            sched.head_dim
+        } else {
+            cfg.head_dim
+        };
+        let l_nkv = if sched.num_kv_heads > 0 {
+            sched.num_kv_heads
+        } else {
+            cfg.num_kv_heads
+        };
+        let q_dim = cfg.num_heads * l_hd;
+        let kv_dim = l_nkv * l_hd;
         let lp = |stem: &str| format!("blk.{i}.{stem}.weight");
         let lrot_name = format!("blk.{i}.attn_q.hadamard");
         let layer_rot = if catalog.get(&lrot_name).is_some() {
@@ -304,6 +322,45 @@ pub fn build_univ_gguf_init_desc(
             None => UnivBufDesc::default(),
         };
 
+        let v_proj = if sched.k_eq_v {
+            opt_rot("attn_v", kv_dim, h)?
+        } else {
+            req_rot("attn_v", kv_dim, h)?
+        };
+        let layer_scalar = opt_buf(&lp("layer_output_scale"))?;
+        let moe = if cfg.enable_moe {
+            let e = cfg.num_experts;
+            let k = cfg.top_k_experts;
+            let mi = cfg.moe_intermediate_size;
+            let gate_up_exps = opt_lin(&lp("ffn_gate_up_exps"), e * 2 * mi, h)?;
+            let (gate_exps, up_exps) = if gate_up_exps.present {
+                (UnivLinearDesc::default(), UnivLinearDesc::default())
+            } else {
+                (
+                    req_lin(&lp("ffn_gate_exps"), e * mi, h)?,
+                    req_lin(&lp("ffn_up_exps"), e * mi, h)?,
+                )
+            };
+            UnivMoeDesc {
+                enabled: true,
+                num_experts: e as u32,
+                top_k: k as u32,
+                moe_inter: mi as u32,
+                router_proj: req_lin(&lp("ffn_gate_inp"), e, h)?,
+                router_scale: opt_buf(&format!("blk.{i}.ffn_gate_inp.scale"))?,
+                per_expert_scale: opt_buf(&format!("blk.{i}.ffn_down_exps.scale"))?,
+                pre_ffn_norm_2: req_buf(&lp("pre_ffw_norm_2"))?,
+                post_ffn_norm_1: req_buf(&lp("post_ffw_norm_1"))?,
+                post_ffn_norm_2: req_buf(&lp("post_ffw_norm_2"))?,
+                gate_exps,
+                up_exps,
+                gate_up_exps,
+                down_exps: req_lin(&lp("ffn_down_exps"), e * h, mi)?,
+            }
+        } else {
+            UnivMoeDesc::default()
+        };
+
         layers.push(UnivLayerDesc {
             input_norm,
             post_attn_norm,
@@ -311,7 +368,7 @@ pub fn build_univ_gguf_init_desc(
             post_ffn_norm,
             q_proj: req_rot("attn_q", q_dim, h)?,
             k_proj: req_rot("attn_k", kv_dim, h)?,
-            v_proj: req_rot("attn_v", kv_dim, h)?,
+            v_proj,
             o_proj: req_rot("attn_output", h, q_dim)?,
             attn_gate_proj: opt_rot("attn_gate", q_dim, h)?,
             q_norm: opt_buf(&lp("attn_q_norm"))?,
@@ -323,6 +380,12 @@ pub fn build_univ_gguf_init_desc(
             sliding_window: sched.sliding_window,
             is_sliding: sched.is_sliding,
             has_rope: sched.has_rope,
+            head_dim: l_hd as u32,
+            num_kv_heads: l_nkv as u32,
+            rotary_dim: sched.rotary_dim as u32,
+            v_norm_weightless: sched.v_norm_weightless,
+            layer_scalar,
+            moe,
         });
     }
 

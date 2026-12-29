@@ -1,7 +1,6 @@
 //! Sharded `.safetensors` loader and quantized / dense projection primitives.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, SafetensorsShard, Tensor, TensorShape};
@@ -20,6 +19,7 @@ use crate::mmap_vq::MmapVqTable;
 use crate::mmap_weights::MmapQuantizedTable;
 use crate::safetensors_catalog::read_weight_map;
 pub use crate::weights_embed::EmbeddingWeights;
+use crate::weights_embed::{load_optional_oqh_config, resolve_or_default};
 pub use crate::weights_fuse::SwitchLinearWeights;
 
 struct OqhV2Parts {
@@ -572,31 +572,7 @@ impl WeightStore {
     }
 }
 
-fn load_optional_oqh_config(model_dir: &Path) -> Result<Option<OqhConfig>, ModelError> {
-    let cfg_path = model_dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
-        path: cfg_path,
-        source,
-    })?;
-    let root: serde_json::Value = serde_json::from_str(&raw)?;
-    OqhConfig::parse_from_root(&root)
-}
-
-fn resolve_or_default(quant_map: &QuantizationMap, prefix: &str) -> QuantizationSpec {
-    quant_map
-        .resolve(prefix)
-        .cloned()
-        .unwrap_or(QuantizationSpec {
-            bits: 4,
-            group_size: 64,
-            mode: "affine".to_owned(),
-        })
-}
-
-/// Linear projection supporting both full-precision and MLX quantized weights.
+/// Linear projection supporting full-precision, MLX quantized, FITQ, and zero-copy GGML weights.
 #[derive(Clone)]
 pub enum LinearWeights {
     /// Unquantized weight matrix `[out_features, in_features]`.
@@ -620,8 +596,9 @@ pub enum LinearWeights {
     Trellis(Box<TrellisLinear>),
     /// FITQ `plain8` rotated unsigned-8-bit projection.
     Plain8(Box<Plain8Linear>),
-    /// Heterogeneous row-concatenated linear projections (e.g. mixed-bit or mixed-group-size
-    /// `oQ3e` / `oQ8e` / `oQh` layers where contiguous compatible groups are still fused).
+    /// Zero-copy `mmap` GGML quantized/dense projection (`qwen4exp` GGUF v3).
+    Ggml(Box<crate::qwen4::gguf_weights::GgmlLinear>),
+    /// Heterogeneous row-concatenated linear projections.
     ConcatRows(Vec<Self>),
 }
 
@@ -635,6 +612,7 @@ impl LinearWeights {
             }
             Self::Trellis(t) => t.out_features,
             Self::Plain8(p) => p.out_features,
+            Self::Ggml(g) => g.out_features,
             Self::ConcatRows(parts) => parts.iter().map(Self::out_rows).sum(),
         }
     }
@@ -644,9 +622,7 @@ impl LinearWeights {
     pub const fn as_dense(&self) -> Option<&Tensor> {
         match self {
             Self::Dense(w) => Some(w),
-            Self::Quantized { .. } | Self::Trellis(_) | Self::Plain8(_) | Self::ConcatRows(_) => {
-                None
-            }
+            _ => None,
         }
     }
 
@@ -699,6 +675,7 @@ impl LinearWeights {
             }
             Self::Trellis(t) => Ok(backend.fitq_trellis_linear(x, &t.as_backend_params())?),
             Self::Plain8(p) => Ok(backend.fitq_plain8_linear(x, &p.as_backend_params())?),
+            Self::Ggml(g) => g.forward(backend, x),
             Self::ConcatRows(parts) => {
                 let mut outs = Vec::with_capacity(parts.len());
                 for part in parts {
@@ -732,6 +709,7 @@ impl LinearWeights {
             }
             Self::Trellis(t) => Ok(backend.fitq_trellis_linear(x, &t.as_backend_params())?),
             Self::Plain8(p) => Ok(backend.fitq_plain8_linear(x, &p.as_backend_params())?),
+            Self::Ggml(g) => g.forward(backend, x),
             Self::ConcatRows(parts) => {
                 let mut outs = Vec::with_capacity(parts.len());
                 for part in parts {
@@ -766,6 +744,7 @@ impl LinearWeights {
                 backend.register_resident_weight(&p.q);
                 backend.register_resident_weight(&p.rscale);
             }
+            Self::Ggml(_) => {}
             Self::ConcatRows(parts) => {
                 for part in parts {
                     part.register_resident(backend);
@@ -791,7 +770,7 @@ impl LinearWeights {
                     part.collect_trellis_signatures(out);
                 }
             }
-            Self::Dense(_) | Self::Quantized { .. } => {}
+            Self::Dense(_) | Self::Quantized { .. } | Self::Ggml(_) => {}
         }
     }
 }

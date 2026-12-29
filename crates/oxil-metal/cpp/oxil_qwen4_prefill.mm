@@ -1,4 +1,5 @@
 #import "oxil_qwen4_prefill.hpp"
+#import "oxil_qwen4_ggml.hpp"
 #import "oxil_qwen4_hyprex.hpp"
 #import "oxil_qgemm.hpp"
 #import "oxil_qgemm_a9_reg.hpp"
@@ -215,9 +216,7 @@ PrefillDims validate_and_scan_prefill(
   auto parts_out = [](const rust::Vec<DFlashLinearDesc>& ps) {
     std::uint32_t s = 0u; for (const auto& p : ps) s += p.out_features; return s;
   };
-  auto chk = [](const DFlashLinearDesc& l) {
-    if (l.kind >= 2u) throw std::invalid_argument("oxil_metal_qwen4_prefill_chunk FITQ unsupported in Phase 1");
-  };
+  auto chk = [](const DFlashLinearDesc& l) { if (l.kind >= 2u && l.kind != 6u) throw std::invalid_argument("oxil_metal_qwen4_prefill_chunk FITQ unsupported in Phase 1"); };
   chk(plan.embed_tokens); chk(plan.lm_head); chk(plan.final_hc.up_proj);
   PrefillDims d{plan.hc_count * plan.hidden_size, 16u, 32u, 12352u, 9856u, 16u, 256u, 4u, 512u, 512u, 512u, 8u, 256u};
   d.max_k = std::max(d.max_k, plan.final_hc.up_proj.in_features);
@@ -417,6 +416,7 @@ void encode_q4_linear_prefill(
     const BufRef& x, const BufRef& y, std::uint32_t m, const Qwen4LinearTmp& tmp,
     bool x_is_f16, bool y_is_f16, bool reuse_prescaled, bool reuse_a8,
     std::uint32_t y_stride, std::uint32_t y_col_off) {
+  if (lin.kind == 6u) { encode_q4_ggml_linear(stream, arena, lin, x, y, m, x_is_f16, y_is_f16); return; }
   const std::uint32_t n = lin.out_features, k = lin.in_features;
   const std::uint32_t flags = (x_is_f16 ? 1u : 0u) | (lin.is_f16 ? 2u : 0u) | (y_is_f16 ? 4u : 0u);
   const BufRef w{lin.w_buf, lin.w_off, 0};
@@ -458,10 +458,8 @@ void encode_q4_linear_parts_prefill(
     const BufRef& x, const BufRef& y, std::uint32_t m, const Qwen4LinearTmp& tmp,
     bool x_is_f16, bool y_is_f16) {
   if (parts.empty()) return;
-  if (parts.size() == 1u) {
-    encode_q4_linear_prefill(stream, arena, parts[0], x, y, m, tmp, x_is_f16, y_is_f16);
-    return;
-  }
+  for (const auto& p : parts) if (p.kind == 6u) { encode_q4_ggml_linear_parts_prefill(stream, arena, parts, x, y, m, x_is_f16, y_is_f16); return; }
+  if (parts.size() == 1u) { encode_q4_linear_prefill(stream, arena, parts[0], x, y, m, tmp, x_is_f16, y_is_f16); return; }
   std::uint32_t total_n = 0u;
   bool any_a8 = false, any_pre = false, any_a9_t16 = false;
   const bool wants_t16 = qgemm_wants_a9_table16(m);
@@ -601,7 +599,8 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
     const std::uint64_t lm_extra_b = std::uint64_t(L_head_max) * ((V + 15u) / 16u) * 8ULL
         + ((logits_out_buf == 0ULL && opts.is_final_chunk && !(plan.lm_head.kind == 1u && plan.lm_head.bits > 0u))
                ? std::uint64_t(L_head_max) * V * 2ULL : 0ULL);
-    const std::uint64_t priv_need = persist_bytes + union_bytes + aux_bytes + lm_extra_b + (2ULL << 20);
+    const std::uint64_t ggml_extra_b = (plan.embed_tokens.kind == 6u || plan.lm_head.kind == 6u) ? (16ULL << 20) : 0ULL;
+    const std::uint64_t priv_need = persist_bytes + union_bytes + aux_bytes + lm_extra_b + ggml_extra_b + (2ULL << 20);
     const std::uint64_t argmax_b = align256(M64 * 4ULL + 128ULL), tok_b = align256(M64 * 4ULL);
     const std::uint64_t inline_ple_b = static_cast<std::uint64_t>(ple_emb_inline.size()) * 2ULL;
     const std::uint64_t hx_sh_base = argmax_b + tok_b + align256(inline_ple_b);

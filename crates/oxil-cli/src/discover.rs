@@ -174,6 +174,7 @@ pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
     if raw.join("config.json").is_file()
         || is_mistral5_dir(raw)
         || crate::gguf_pull::is_gguf_universal(raw)
+        || crate::gguf_pull::is_gguf_qwen4(raw)
     {
         return Ok(fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf()));
     }

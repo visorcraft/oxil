@@ -2,6 +2,7 @@
 //! with optional lossless `DFlash2` (`L <= 16`) speculative decoding, multi-slot `HotSessionPool`,
 //! and `B = 1..32` continuous batching.
 
+mod gemma4_template;
 mod gguf_loader;
 mod gguf_spec;
 mod gguf_tokenizer;

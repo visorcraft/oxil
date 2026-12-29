@@ -69,8 +69,9 @@ void encode_univ_qkvg_multi4(
     const char* v = std::getenv("OXIL_UNIV_NO_MULTI4");
     return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T');
   }();
+  const bool has_v = ly.v_proj.present;
   const bool has_ag = ly.attn_gate_proj.present;
-  const bool uniform_q4 = !kNoMulti4 && m >= 3u && m <= 16u &&
+  const bool uniform_q4 = !kNoMulti4 && has_v && m >= 3u && m <= 16u &&
       ly.q_proj.bits == 4u && ly.k_proj.bits == 4u && ly.v_proj.bits == 4u &&
       ly.q_proj.gs == 64u && ly.k_proj.gs == 64u && ly.v_proj.gs == 64u &&
       ly.q_proj.is_f16 == ly.k_proj.is_f16 && ly.q_proj.is_f16 == ly.v_proj.is_f16 &&
@@ -99,7 +100,7 @@ void encode_univ_qkvg_multi4(
   }
   encode_univ_linear(stream, arena, x, ly.q_proj, q_buf, m, prescaled_x, prescaled_unscale);
   encode_univ_linear(stream, arena, x, ly.k_proj, k_buf, m, prescaled_x, prescaled_unscale);
-  encode_univ_linear(stream, arena, x, ly.v_proj, v_buf, m, prescaled_x, prescaled_unscale);
+  if (has_v) encode_univ_linear(stream, arena, x, ly.v_proj, v_buf, m, prescaled_x, prescaled_unscale);
   if (has_ag) encode_univ_linear(stream, arena, x, ly.attn_gate_proj, attn_gate, m, prescaled_x, prescaled_unscale);
 }
 
@@ -119,13 +120,13 @@ void encode_kv_path_commit(
     const auto& ly = eng.layers[li];
     const auto& kv = sl.kv_caches[li];
     UnivKvPathCommitParams p{};
-    p.n_kv = eng.num_kv_heads; p.head_dim = eng.head_dim; p.kv_cap = kv.cap; p.pos_base = pos_base;
+    p.n_kv = ly.num_kv_heads; p.head_dim = ly.head_dim; p.kv_cap = kv.cap; p.pos_base = pos_base;
     p.is_sliding = ly.is_sliding ? 1u : 0u; p.kv_mode = eng.layer_kv_mode(ly); p.keep = k_clamped;
     for (std::uint32_t d = 0u; d < k_clamped; ++d) p.commit_idx[d] = commit_idx[d];
     stream.set_buffer(OxilArena::wrap(kv.k_buf, 0, kv.k_buf.length), 0);
     stream.set_buffer(OxilArena::wrap(kv.v_buf, 0, kv.v_buf.length), 1);
     stream.set_bytes(&p, sizeof(p), 2);
-    stream.dispatch(MTLSizeMake(1, eng.num_kv_heads, 1), MTLSizeMake(256, 1, 1));
+    stream.dispatch(MTLSizeMake(1, ly.num_kv_heads, 1), MTLSizeMake(256, 1, 1));
   }
 }
 
@@ -137,13 +138,13 @@ void encode_kv_path_commit_indirect(
     const auto& ly = eng.layers[li];
     const auto& kv = sl.kv_caches[li];
     UnivKvPathCommitIndirectParams p{
-        eng.num_kv_heads, eng.head_dim, kv.cap, pos_base,
+        ly.num_kv_heads, ly.head_dim, kv.cap, pos_base,
         ly.is_sliding ? 1u : 0u, eng.layer_kv_mode(ly), use_state_pos ? 1u : 0u, 0u};
     stream.set_buffer(OxilArena::wrap(kv.k_buf, 0, kv.k_buf.length), 0);
     stream.set_buffer(OxilArena::wrap(kv.v_buf, 0, kv.v_buf.length), 1);
     stream.set_buffer(ahead_state, 2);
     stream.set_bytes(&p, sizeof(p), 3);
-    stream.dispatch(MTLSizeMake(1, eng.num_kv_heads, 1), MTLSizeMake(256, 1, 1));
+    stream.dispatch(MTLSizeMake(1, ly.num_kv_heads, 1), MTLSizeMake(256, 1, 1));
   }
 }
 

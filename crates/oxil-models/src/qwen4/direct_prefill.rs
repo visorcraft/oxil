@@ -86,7 +86,7 @@ impl DirectPrefillHints {
 }
 
 fn plan_supports_direct_prefill(plan: &Qwen4PlanDesc) -> bool {
-    let ok = |l: &DFlashLinearDesc| l.kind < 2;
+    let ok = |l: &DFlashLinearDesc| l.kind < 2 || l.kind == 6;
     let ok_p = |ps: &[DFlashLinearDesc]| ps.iter().all(ok);
     if !ok(&plan.embed_tokens)
         || !ok(&plan.lm_head)

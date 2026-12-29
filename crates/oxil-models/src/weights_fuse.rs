@@ -52,6 +52,8 @@ pub enum SwitchLinearWeights {
     TrellisMixed(Box<TrellisMixedSwitchLinear>),
     /// HYPREX SSD-tiered expert matrix streamed on demand into `HyprexArena`.
     HyprexTiered(Box<HyprexTieredSwitchDesc>),
+    /// Zero-copy `mmap` GGML 3D stacked expert matrix (`qwen4exp` GGUF v3).
+    Ggml(Box<crate::qwen4::gguf_weights::GgmlSwitchLinear>),
 }
 
 impl SwitchLinearWeights {
@@ -83,7 +85,7 @@ impl SwitchLinearWeights {
         match self {
             Self::Trellis(t) => Some((t.num_experts, t.as_switch_proj())),
             Self::TrellisMixed(tm) => Some((tm.num_experts, tm.as_switch_proj())),
-            Self::Dense(_) | Self::Quantized { .. } | Self::HyprexTiered(_) => None,
+            Self::Dense(_) | Self::Quantized { .. } | Self::HyprexTiered(_) | Self::Ggml(_) => None,
         }
     }
 
@@ -111,7 +113,7 @@ impl SwitchLinearWeights {
                 backend.register_resident_weight(&tm.words);
                 backend.register_resident_weight(&tm.rscale);
             }
-            Self::HyprexTiered(_) => {}
+            Self::HyprexTiered(_) | Self::Ggml(_) => {}
         }
     }
 
@@ -136,7 +138,7 @@ impl SwitchLinearWeights {
                     });
                 }
             }
-            Self::Dense(_) | Self::Quantized { .. } | Self::HyprexTiered(_) => {}
+            Self::Dense(_) | Self::Quantized { .. } | Self::HyprexTiered(_) | Self::Ggml(_) => {}
         }
     }
 
@@ -176,6 +178,7 @@ impl SwitchLinearWeights {
             Self::HyprexTiered(_) => Err(ModelError::UnsupportedFormat(
                 "HYPREX tiered Qwen4 MoE requires Direct Metal execution".into(),
             )),
+            Self::Ggml(g) => g.forward(backend, x, rhs_indices),
         }
     }
 
@@ -315,7 +318,7 @@ fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
                 isign_digest: p.isign_digest,
             })
         }
-        LinearWeights::ConcatRows(_) => None,
+        LinearWeights::ConcatRows(_) | LinearWeights::Ggml(_) => None,
     }
 }
 
@@ -630,6 +633,7 @@ impl EmbeddingWeights {
                 batch.push(words);
                 batch.push(rscale);
             }
+            Self::Ggml(_) => {}
         }
     }
 }
@@ -653,6 +657,7 @@ impl LinearWeights {
             }
             Self::Trellis(t) => t.push_eval(batch),
             Self::Plain8(p) => p.push_eval(batch),
+            Self::Ggml(_) => {}
             Self::ConcatRows(parts) => {
                 for part in parts {
                     part.push_eval(batch);
@@ -681,7 +686,7 @@ impl SwitchLinearWeights {
             }
             Self::Trellis(t) => t.push_eval(batch),
             Self::TrellisMixed(tm) => tm.push_eval(batch),
-            Self::HyprexTiered(_) => {}
+            Self::HyprexTiered(_) | Self::Ggml(_) => {}
         }
     }
 }

@@ -61,6 +61,8 @@ impl Qwen4Tokenizer {
         } else if hf_path.is_file() {
             let hf = load_hf_tokenizer_json(&hf_path)?;
             (hf.encoder, hf.decoder, hf.added_tokens, hf.pretokenizer)
+        } else if crate::qwen4::is_qwen4_gguf(model_dir) {
+            return crate::qwen4::gguf_config::load_qwen4_gguf_tokenizer(model_dir);
         } else {
             return Err(ModelError::ConfigIo {
                 path: tiktoken_path,

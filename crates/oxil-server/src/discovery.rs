@@ -94,8 +94,11 @@ pub fn is_broad_or_system_dir(dir: &Path, home: Option<&Path>) -> bool {
     false
 }
 
-/// Resolves a `Qwen4` checkpoint directory under `root`.
+/// Resolves a `Qwen4` checkpoint directory or `.gguf` shard under `root`.
 pub fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
+    if oxil_models::is_qwen4_gguf(root) {
+        return Ok(root.to_path_buf());
+    }
     let (effective_root, is_direct_fitq) = oxil_models::split_fitq_file_path(root);
     if is_direct_fitq && !root.is_file() {
         return Err(format!(
@@ -115,7 +118,7 @@ pub fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
                 })
             }
             ModelArchitecture::Unsupported { model_type } => Err(format!(
-                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `qwen4_exp`, `inkling2`, `inkling2_loop`, `mistral5`, and Universal Metal 4 (`muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
+                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `qwen4_exp`, `inkling2`, `inkling2_loop`, `mistral5`, and Universal Metal 4 (`gemma4`, `muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
                 effective_root.display()
             )),
         };

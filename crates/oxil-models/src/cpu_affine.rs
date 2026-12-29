@@ -16,7 +16,7 @@ pub(crate) fn f32_to_bf16_rne(v: f32) -> u16 {
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-fn f32_to_f16_rne(v: f32) -> u16 {
+pub(crate) fn f32_to_f16_rne(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF).cast_signed();
@@ -55,7 +55,7 @@ fn f32_to_f16_rne(v: f32) -> u16 {
 }
 
 #[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exp = u32::from((bits >> 10) & 0x1F);
     let mant = u32::from(bits & 0x03FF);

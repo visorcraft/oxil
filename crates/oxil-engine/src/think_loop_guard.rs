@@ -1,24 +1,39 @@
-//! Zero-overhead `<think>` repetition-loop detector for Class-A degenerate attractors.
+//! Zero-overhead `<think>` repetition-loop detector for exact periodic AND paraphrased attractors.
 //!
-//! Catches exact periodic token loops inside `<think>` (such as repeated `A B` patterns or
-//! stuck reasoning sentences) before they consume the entire `max_tokens` budget with empty
-//! `content`, allowing the caller to inject `</think>` cleanly and resume answering in `content`.
+//! Catches BOTH:
+//! 1. Exact periodic token cycles inside `<think>` (`period 1..=48` repeated `6..=16` times), AND
+//! 2. Near-duplicate / paraphrased sentence loops inside `<think>` (rolling 512-token 8-gram
+//!    saturation where >= 65% of 8-grams are verbatim repeats and a single 8-gram occurs >= 6x).
 //!
-//! Disabled via `OXIL_THINK_LOOP_GUARD=0` (or `"false"` / `"off"`). Never triggers outside
-//! `<think>` and never fires on normal coding or mathematical reasoning.
+//! Allows the caller to inject `</think>` cleanly and resume answering in `content` instead of
+//! burning minutes and blowing up context with degenerate loops. Disabled via
+//! `OXIL_THINK_LOOP_GUARD=0` (or `"false"` / `"off"`). Never triggers outside `<think>`.
+
+use std::collections::HashMap;
 
 use oxil_backend::TokenId;
 
-/// Maximum sliding window of recent `<think>` tokens retained for exact period checks.
-const MAX_WINDOW_TOKENS: usize = 320;
+/// Maximum sliding window of recent `<think>` tokens retained for exact and n-gram checks.
+const MAX_WINDOW_TOKENS: usize = 640;
 /// Maximum cycle length checked (`1..=48` tokens covers short `A B` locks and full sentences).
 const MAX_PERIOD: usize = 48;
+/// Tail window inspected for near-duplicate / paraphrased 8-gram saturation.
+const NGRAM_WINDOW: usize = 512;
+/// Fixed n-gram length (8 tokens ~= 6-8 English words) preventing false positives on short terms.
+const NGRAM_LEN: usize = 8;
+/// Stride (in `<think>` tokens) between 8-gram saturation checks (~5 us every 32 tokens = 0% cost).
+const NGRAM_CHECK_STRIDE: usize = 32;
+/// Minimum occurrences of a single 8-gram inside `NGRAM_WINDOW` required for paraphrase detection.
+const NGRAM_MIN_MAX_FREQ: usize = 6;
+/// Maximum unique 8-gram percentage (`<= 35%`, i.e., `>= 65%` verbatim 8-gram duplication).
+const NGRAM_MAX_UNIQUE_PCT: usize = 35;
 
 /// Lightweight tail-repetition detector scoped strictly to `<think>` reasoning tokens.
 #[derive(Debug, Clone)]
 pub(crate) struct ThinkLoopGuard {
     enabled: bool,
     closed_once: bool,
+    seen_in_think: usize,
     recent: Vec<u32>,
 }
 
@@ -39,6 +54,7 @@ impl ThinkLoopGuard {
         Self {
             enabled,
             closed_once: false,
+            seen_in_think: 0,
             recent: Vec::new(),
         }
     }
@@ -46,8 +62,8 @@ impl ThinkLoopGuard {
     /// Observes a token emitted during generation.
     ///
     /// Returns `true` iff `in_think` is true and the tail of `<think>` has entered a strict
-    /// consecutive periodic repetition loop. Once `in_think` becomes `false` after observing
-    /// `<think>` tokens (or once triggered), the guard disarms permanently for the rest of the turn.
+    /// periodic cycle or near-duplicate paraphrased sentence loop. Once `in_think` becomes `false`
+    /// after observing `<think>` tokens (or once triggered), the guard disarms permanently.
     pub(crate) fn observe(&mut self, tok: TokenId, in_think: bool) -> bool {
         if !self.enabled || self.closed_once {
             return false;
@@ -60,10 +76,16 @@ impl ThinkLoopGuard {
             return false;
         }
         if self.recent.len() == MAX_WINDOW_TOKENS {
-            self.recent.drain(..MAX_WINDOW_TOKENS / 4);
+            self.recent.drain(..MAX_WINDOW_TOKENS - NGRAM_WINDOW);
         }
         self.recent.push(tok.0);
-        if self.is_periodic_tail_loop() {
+        self.seen_in_think += 1;
+        let periodic = self.is_periodic_tail_loop();
+        let saturated = !periodic
+            && self.recent.len() >= NGRAM_WINDOW
+            && self.seen_in_think.is_multiple_of(NGRAM_CHECK_STRIDE)
+            && self.is_ngram_saturated_loop();
+        if periodic || saturated {
             self.closed_once = true;
             self.recent.clear();
             return true;
@@ -100,6 +122,25 @@ impl ThinkLoopGuard {
             }
         }
         false
+    }
+
+    fn is_ngram_saturated_loop(&self) -> bool {
+        let n = self.recent.len();
+        if n < NGRAM_WINDOW {
+            return false;
+        }
+        let tail = &self.recent[n - NGRAM_WINDOW..];
+        let total = NGRAM_WINDOW - NGRAM_LEN + 1;
+        let mut counts: HashMap<&[u32], usize> = HashMap::with_capacity(total / 2);
+        let mut max_freq = 0usize;
+        for win in tail.windows(NGRAM_LEN) {
+            let c = counts.entry(win).or_insert(0);
+            *c += 1;
+            if *c > max_freq {
+                max_freq = *c;
+            }
+        }
+        max_freq >= NGRAM_MIN_MAX_FREQ && counts.len() * 100 <= total * NGRAM_MAX_UNIQUE_PCT
     }
 }
 
@@ -157,21 +198,58 @@ mod tests {
     }
 
     #[test]
+    fn detects_paraphrased_alternating_sentence_loop_inside_think() {
+        let mut g = ThinkLoopGuard::with_enabled(true);
+        // Alternating paraphrases sharing core 8-grams (never exact periodic!) — mirrors Hermes
+        // `executecode` loop where the model loops between 3 slightly different phrasings.
+        let p1: Vec<u32> = (1000..1026).collect();
+        let p2: Vec<u32> = std::iter::once(2001)
+            .chain(1002..1024)
+            .chain(std::iter::once(2002))
+            .collect();
+        let p3: Vec<u32> = std::iter::once(3001)
+            .chain(1003..1026)
+            .chain([3002, 3003])
+            .collect();
+        let variants = [&p1, &p2, &p3];
+        let mut fired_at = None;
+        let mut total = 0usize;
+        for turn in 0..40 {
+            // Non-periodic pseudo-random selection so exact period detector cannot match.
+            let v = variants[(turn * 7 + (turn / 3)) % 3];
+            for &id in v {
+                total += 1;
+                if g.observe(TokenId(id), true) {
+                    fired_at = Some(total);
+                    break;
+                }
+            }
+            if fired_at.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(fired_at, Some(t) if (512..=640).contains(&t)),
+            "expected paraphrase loop to fire within 512..=640 tokens, got {fired_at:?}"
+        );
+    }
+
+    #[test]
     fn ignores_normal_reasoning_and_post_think_content() {
         let mut g = ThinkLoopGuard::with_enabled(true);
-        // Normal reasoning with occasional repeated spaces/numbers (up to 10 reps < 16)
-        for i in 0..200u32 {
-            let tok = if i % 25 < 6 {
-                TokenId(32)
+        // Long normal reasoning (1200 tokens) with repeated domain phrases (5 times total) never fires.
+        for i in 0..1200u32 {
+            let tok = if i % 240 < 12 {
+                TokenId(500 + (i % 12))
             } else {
-                TokenId(1000 + i)
+                TokenId(10_000 + i)
             };
             assert!(!g.observe(tok, true));
         }
         // Exits think -> guard permanently disarms
         assert!(!g.observe(TokenId(99), false));
-        // Even 100 identical tokens in visible content never trigger
-        for _ in 0..100 {
+        // Even 600 identical tokens in visible content never trigger
+        for _ in 0..600 {
             assert!(!g.observe(TokenId(10), false));
         }
     }
@@ -179,7 +257,7 @@ mod tests {
     #[test]
     fn kill_switch_disables_guard() {
         let mut g = ThinkLoopGuard::with_enabled(false);
-        for _ in 0..100 {
+        for _ in 0..700 {
             assert!(!g.observe(TokenId(42), true));
         }
     }

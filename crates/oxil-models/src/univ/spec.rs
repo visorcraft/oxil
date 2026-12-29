@@ -25,6 +25,9 @@ pub enum UnivFamily {
     Gemma2,
     /// Google Gemma 3 (hybrid sliding/full + weighted centered QK-Norm + GeGLU).
     Gemma3,
+    /// Google Gemma 4 (`31B dense` & `26B-A4B MoE`: heterogeneous sliding/global head_dim,
+    /// `k_eq_v`, weightless V-norm, proportional RoPE, `layer_scalar`, parallel dense + MoE).
+    Gemma4,
     /// Mistral / Devstral / Codestral standard GQA models (`config.json`).
     Mistral,
 }
@@ -40,6 +43,7 @@ impl UnivFamily {
             Self::Qwen3 => "qwen3",
             Self::Gemma2 => "gemma2",
             Self::Gemma3 => "gemma3",
+            Self::Gemma4 => "gemma4",
             Self::Mistral => "mistral",
         }
     }
@@ -52,14 +56,16 @@ impl UnivFamily {
             "qwen3" => Some(Self::Qwen3),
             "gemma2" => Some(Self::Gemma2),
             "gemma3" | "gemma3_text" => Some(Self::Gemma3),
+            "gemma4" | "gemma4_text" => Some(Self::Gemma4),
             "mistral" => Some(Self::Mistral),
             _ => None,
         }
     }
 }
 
-/// Per-layer attention schedule (sliding window vs full attention, RoPE vs NoPE).
+/// Per-layer attention schedule (sliding window vs full attention, RoPE vs NoPE, Gemma 4 overrides).
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct UnivLayerSchedule {
     /// RoPE base theta (`0.0` for NoPE layers).
     pub rope_theta: f32,
@@ -69,6 +75,16 @@ pub struct UnivLayerSchedule {
     pub is_sliding: bool,
     /// Whether rotary position embeddings are applied on this layer.
     pub has_rope: bool,
+    /// Per-layer head dimension (`0` = inherit `UniversalConfig::head_dim`; Gemma 4 uses 256/512).
+    pub head_dim: usize,
+    /// Per-layer KV head count (`0` = inherit `UniversalConfig::num_kv_heads`; Gemma 4 uses 16/4 or 8/2).
+    pub num_kv_heads: usize,
+    /// Proportional RoPE rotated dimension (`0` = full `head_dim`; Gemma 4 global uses 128 of 512).
+    pub rotary_dim: usize,
+    /// Whether `V` reuses `K_proj` output before K-norm/RoPE (`attention_k_eq_v` on Gemma 4 global).
+    pub k_eq_v: bool,
+    /// Whether weightless RMSNorm is applied to `V` before KV write (`true` on Gemma 4).
+    pub v_norm_weightless: bool,
 }
 
 /// Parsed Universal Direct Metal 4 model configuration.
@@ -144,6 +160,14 @@ pub struct UniversalConfig {
     pub default_min_p: f32,
     /// Per-layer attention/RoPE schedule.
     pub layer_schedule: Vec<UnivLayerSchedule>,
+    /// Whether every layer runs a parallel sparse MoE branch alongside the dense MLP (Gemma 4 `26B-A4B`).
+    pub enable_moe: bool,
+    /// Number of sparse routed experts (`128` for Gemma 4 `26B-A4B`, `0` for dense models).
+    pub num_experts: usize,
+    /// Active routed experts per token (`8` for Gemma 4 `26B-A4B`).
+    pub top_k_experts: usize,
+    /// Per-expert GeGLU hidden dimension (`704` for Gemma 4 `26B-A4B`).
+    pub moe_intermediate_size: usize,
 }
 
 /// Companion `DFlash2` block-diffusion drafter configuration (e.g. `Muse-Glimmer-1.5-30B-DFlash2`).
@@ -301,10 +325,15 @@ impl UniversalConfig {
         let post_norm_eps = f32_field(text, "post_norm_eps").unwrap_or(rms_norm_eps);
         let qk_scale_factor = f32_field(text, "qk_scale_factor").unwrap_or(1.0);
         let query_pre_attn = f32_field(text, "query_pre_attn_scalar");
-        let attn_scale =
-            query_pre_attn.map_or_else(|| 1.0 / (head_dim as f32).sqrt(), |s| 1.0 / s.sqrt());
+        let attn_scale = if family == UnivFamily::Gemma4 {
+            1.0
+        } else {
+            query_pre_attn.map_or_else(|| 1.0 / (head_dim as f32).sqrt(), |s| 1.0 / s.sqrt())
+        };
         let embed_scale = match family {
-            UnivFamily::Gemma2 | UnivFamily::Gemma3 => (hidden_size as f32).sqrt(),
+            UnivFamily::Gemma2 | UnivFamily::Gemma3 | UnivFamily::Gemma4 => {
+                (hidden_size as f32).sqrt()
+            }
             _ => 1.0,
         };
         let output_multiplier = f32_field(text, "output_multiplier").unwrap_or(1.0);
@@ -319,10 +348,38 @@ impl UniversalConfig {
         let final_norm_zero_centered = matches!(family, UnivFamily::Gemma2 | UnivFamily::Gemma3);
         let qk_norm_mode = match family {
             UnivFamily::MuseGlimmer => 1, // weightless FP32 QK RMSNorm
-            UnivFamily::Qwen3 => 2,       // weighted `w` QK RMSNorm
+            UnivFamily::Qwen3 | UnivFamily::Gemma4 => 2, // weighted `w` QK RMSNorm
             UnivFamily::Gemma3 => 3,      // weighted `(1+w)` QK RMSNorm
             _ => 0,
         };
+        if family == UnivFamily::Gemma4 {
+            let shared_kv = u64_field(text, "num_kv_shared_layers").unwrap_or(0);
+            let ple_dim = u64_field(text, "hidden_size_per_layer_input").unwrap_or(0);
+            if shared_kv > 0 || ple_dim > 0 {
+                return Err(ModelError::UnsupportedArchitecture(format!(
+                    "Gemma 4 edge variant (num_kv_shared_layers={shared_kv}, ple={ple_dim}) is not yet supported; use Gemma 4 31B dense or 26B-A4B MoE"
+                )));
+            }
+        }
+        let global_head_dim = u64_field(text, "global_head_dim")
+            .filter(|&v| v > 0)
+            .map_or(head_dim, |v| v as usize);
+        let global_kv_heads = u64_field(text, "num_global_key_value_heads")
+            .filter(|&v| v > 0)
+            .map_or(num_kv_heads, |v| v as usize);
+        let attention_k_eq_v = text
+            .get("attention_k_eq_v")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let enable_moe = text
+            .get("enable_moe_block")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let num_experts = u64_field(text, "num_experts").unwrap_or(0) as usize;
+        let top_k_experts = u64_field(text, "top_k_experts").unwrap_or(0) as usize;
+        let moe_intermediate_size = u64_field(text, "moe_intermediate_size")
+            .or_else(|| u64_field(text, "expert_intermediate_size"))
+            .unwrap_or(0) as usize;
         let act_str = text
             .get("hidden_activation")
             .or_else(|| text.get("hidden_act"))
@@ -349,14 +406,42 @@ impl UniversalConfig {
             .unwrap_or(64) as u32;
 
         let default_theta = text
-            .pointer("/rope_parameters/rope_theta")
+            .pointer("/rope_parameters/full_attention/rope_theta")
             .and_then(Value::as_f64)
+            .or_else(|| {
+                text.pointer("/rope_parameters/rope_theta")
+                    .and_then(Value::as_f64)
+            })
             .or_else(|| text.get("rope_theta").and_then(Value::as_f64))
-            .unwrap_or(500_000.0) as f32;
+            .unwrap_or(if family == UnivFamily::Gemma4 {
+                1_000_000.0
+            } else {
+                500_000.0
+            }) as f32;
         let local_theta = text
-            .get("rope_local_base_freq")
+            .pointer("/rope_parameters/sliding_attention/rope_theta")
             .and_then(Value::as_f64)
-            .map_or(default_theta, |v| v as f32);
+            .or_else(|| text.get("rope_local_base_freq").and_then(Value::as_f64))
+            .map_or(
+                if family == UnivFamily::Gemma4 {
+                    10_000.0
+                } else {
+                    default_theta
+                },
+                |v| v as f32,
+            );
+        let full_partial_factor = text
+            .pointer("/rope_parameters/full_attention/partial_rotary_factor")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        let full_rotary_dim = if full_partial_factor > 0.0 && full_partial_factor < 1.0 {
+            #[allow(clippy::cast_sign_loss)]
+            {
+                ((global_head_dim as f64) * full_partial_factor).round() as usize
+            }
+        } else {
+            0
+        };
         let default_sw = u64_field(text, "sliding_window").unwrap_or(0) as u32;
         let layer_types = text.get("layer_types").and_then(Value::as_array);
         let layer_thetas = text.get("layer_rope_theta").and_then(Value::as_array);
@@ -367,7 +452,9 @@ impl UniversalConfig {
                 .and_then(|a| a.get(i))
                 .and_then(Value::as_str)
                 .map_or(
-                    default_sw > 0 && family == UnivFamily::Gemma2 && i % 2 == 0,
+                    default_sw > 0
+                        && ((family == UnivFamily::Gemma2 && i % 2 == 0)
+                            || (family == UnivFamily::Gemma4 && !(i + 1).is_multiple_of(6))),
                     |s| s.contains("sliding"),
                 );
             let fallback_theta = if is_sliding {
@@ -380,11 +467,32 @@ impl UniversalConfig {
                 .and_then(Value::as_f64)
                 .map_or(fallback_theta, |t| t as f32);
             let has_rope = theta > 0.0;
+            let l_head_dim = if family == UnivFamily::Gemma4 && !is_sliding {
+                global_head_dim
+            } else {
+                head_dim
+            };
+            let l_k_eq_v = family == UnivFamily::Gemma4 && attention_k_eq_v && !is_sliding;
+            let l_kv_heads = if l_k_eq_v {
+                global_kv_heads
+            } else {
+                num_kv_heads
+            };
+            let l_rotary_dim = if family == UnivFamily::Gemma4 && !is_sliding {
+                full_rotary_dim
+            } else {
+                0
+            };
             layer_schedule.push(UnivLayerSchedule {
                 rope_theta: if has_rope { theta } else { 0.0 },
                 sliding_window: if is_sliding { default_sw } else { 0 },
                 is_sliding: is_sliding && default_sw > 0,
                 has_rope,
+                head_dim: l_head_dim,
+                num_kv_heads: l_kv_heads,
+                rotary_dim: l_rotary_dim,
+                k_eq_v: l_k_eq_v,
+                v_norm_weightless: family == UnivFamily::Gemma4,
             });
         }
 
@@ -468,6 +576,10 @@ impl UniversalConfig {
             default_top_k,
             default_min_p,
             layer_schedule,
+            enable_moe,
+            num_experts,
+            top_k_experts,
+            moe_intermediate_size,
         })
     }
 
@@ -495,7 +607,9 @@ pub(crate) fn family_creator_defaults(
     model_id: &str,
 ) -> (f32, f32, usize, f32) {
     match family {
-        UnivFamily::MuseGlimmer | UnivFamily::Gemma2 | UnivFamily::Gemma3 => (1.0, 0.95, 64, 0.0),
+        UnivFamily::MuseGlimmer | UnivFamily::Gemma2 | UnivFamily::Gemma3 | UnivFamily::Gemma4 => {
+            (1.0, 0.95, 64, 0.0)
+        }
         UnivFamily::Qwen3 => (0.6, 0.95, 20, 0.0),
         UnivFamily::Qwen2 => (0.7, 0.8, 20, 0.0),
         UnivFamily::Llama => (0.6, 0.9, 0, 0.0),

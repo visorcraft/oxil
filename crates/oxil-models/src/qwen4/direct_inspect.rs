@@ -278,6 +278,20 @@ pub(super) fn inspect_linear(
             d.osign_off = os_o;
             Ok(Some(d))
         }
+        LinearWeights::Ggml(g) => {
+            let mut d = empty_linear_desc();
+            d.kind = 6;
+            d.w_buf = g.shard.mtl_buf();
+            d.w_off = g.offset;
+            d.out_features = u32::try_from(g.out_features).unwrap_or(0);
+            d.in_features = u32::try_from(g.in_features).unwrap_or(0);
+            d.code_id = g.ggml_type.as_u32();
+            if let Some(ref s) = g.secondary {
+                (d.s_buf, d.s_off, d.row_words) =
+                    (s.shard.mtl_buf(), s.offset, s.ggml_type.as_u32());
+            }
+            Ok(Some(d))
+        }
         LinearWeights::Quantized { .. } | LinearWeights::ConcatRows(_) => Ok(None),
     }
 }
@@ -482,7 +496,15 @@ pub(super) fn inspect_embedding(
             d.row_words = u32::try_from(rw).unwrap_or(0);
             Ok(Some(d))
         }
-        EmbeddingWeights::Quantized { .. } => Ok(None),
+        EmbeddingWeights::Ggml(g) if g.rows > 0 && g.cols == hidden_size => {
+            let mut d = empty_linear_desc();
+            (d.kind, d.w_buf, d.w_off, d.code_id) =
+                (6, g.shard.mtl_buf(), g.offset, g.ggml_type.as_u32());
+            d.out_features = u32::try_from(g.rows).unwrap_or(0);
+            d.in_features = u32::try_from(g.cols).unwrap_or(0);
+            Ok(Some(d))
+        }
+        EmbeddingWeights::Ggml(_) | EmbeddingWeights::Quantized { .. } => Ok(None),
     }
 }
 
@@ -740,6 +762,18 @@ pub(super) fn inspect_switch_weights(
             d.group_size = 64;
             d.is_f16 = w_dt == 1;
             Ok(Some((d, ne, out_f, in_f)))
+        }
+        SwitchLinearWeights::Ggml(g) => {
+            let mut d = empty_linear_desc();
+            (d.kind, d.w_buf, d.w_off, d.code_id) =
+                (6, g.shard.mtl_buf(), g.offset, g.ggml_type.as_u32());
+            d.out_features = u32::try_from(g.out_features).unwrap_or(0);
+            d.in_features = u32::try_from(g.in_features).unwrap_or(0);
+            if let Some(ref s) = g.secondary {
+                (d.s_buf, d.s_off, d.row_words) =
+                    (s.shard.mtl_buf(), s.offset, s.ggml_type.as_u32());
+            }
+            Ok(Some((d, g.num_experts, g.out_features, g.in_features)))
         }
         SwitchLinearWeights::HyprexTiered(h) => {
             if h.num_experts == 0

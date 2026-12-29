@@ -69,7 +69,7 @@ void UnivEngineImpl::ensure_slot_kv_capacity(UnivSessionSlot& sl, std::uint32_t 
     const auto& ly = layers[li];
     const std::uint32_t req = ly.is_sliding ? (ly.sliding_window + sliding_slack) : needed_pos;
     if (kv.cap >= req && kv.k_buf != nil) continue;
-    const std::size_t kv_head_bytes = univ_kv_head_bytes(head_dim, layer_kv_mode(ly));
+    const std::size_t kv_head_bytes = univ_kv_head_bytes(ly.head_dim, layer_kv_mode(ly));
     std::uint32_t new_cap = 0u;
     if (ly.is_sliding) {
       new_cap = 1024u;
@@ -77,7 +77,7 @@ void UnivEngineImpl::ensure_slot_kv_capacity(UnivSessionSlot& sl, std::uint32_t 
     } else {
       new_cap = next_full_kv_cap(req);
     }
-    const std::size_t new_bytes = std::size_t(num_kv_heads) * std::size_t(new_cap) * kv_head_bytes;
+    const std::size_t new_bytes = std::size_t(ly.num_kv_heads) * std::size_t(new_cap) * kv_head_bytes;
     id<MTLBuffer> nk = [dev newBufferWithLength:new_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> nv = [dev newBufferWithLength:new_bytes options:MTLResourceStorageModeShared];
     if (!nk || !nv) throw std::runtime_error("oxil-metal univ: KV cache allocation failed");
@@ -85,7 +85,7 @@ void UnivEngineImpl::ensure_slot_kv_capacity(UnivSessionSlot& sl, std::uint32_t 
       const std::size_t old_stride = std::size_t(kv.cap) * kv_head_bytes;
       const std::size_t new_stride = std::size_t(new_cap) * kv_head_bytes;
       const std::size_t copy_bytes = std::size_t(std::min(kv.cap, sl.kv_pos)) * kv_head_bytes;
-      for (std::uint32_t h = 0u; h < num_kv_heads; ++h) {
+      for (std::uint32_t h = 0u; h < ly.num_kv_heads; ++h) {
         std::memcpy(
             static_cast<char*>(nk.contents) + h * new_stride,
             static_cast<const char*>(kv.k_buf.contents) + h * old_stride,
@@ -141,9 +141,10 @@ void UnivEngineImpl::reset_slot_locked(UnivSessionSlot& sl, bool shrink_kv) {
   id<MTLDevice> dev = OxilContext::instance().device();
   for (std::uint32_t li = 0u; li < num_layers; ++li) {
     auto& kv = sl.kv_caches[li];
-    if (layers[li].is_sliding || kv.cap <= kBaseCap) continue;
-    const std::size_t kv_head_bytes = univ_kv_head_bytes(head_dim, layer_kv_mode(layers[li]));
-    const std::size_t bytes = std::size_t(num_kv_heads) * std::size_t(kBaseCap) * kv_head_bytes;
+    const auto& ly = layers[li];
+    if (ly.is_sliding || kv.cap <= kBaseCap) continue;
+    const std::size_t kv_head_bytes = univ_kv_head_bytes(ly.head_dim, layer_kv_mode(ly));
+    const std::size_t bytes = std::size_t(ly.num_kv_heads) * std::size_t(kBaseCap) * kv_head_bytes;
     id<MTLBuffer> nk = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> nv = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!nk || !nv) continue;
@@ -411,11 +412,11 @@ bool oxil_metal_univ_slot_clone_prefix(
           std::memcpy(dkv.k_buf.contents, skv.k_buf.contents, len);
           std::memcpy(dkv.v_buf.contents, skv.v_buf.contents, len);
         } else {
-          const std::size_t kv_head_bytes = univ_kv_head_bytes(eng.head_dim, eng.layer_kv_mode(ly));
+          const std::size_t kv_head_bytes = univ_kv_head_bytes(ly.head_dim, eng.layer_kv_mode(ly));
           const std::size_t s_stride = std::size_t(skv.cap) * kv_head_bytes;
           const std::size_t d_stride = std::size_t(dkv.cap) * kv_head_bytes;
           const std::size_t copy_b = std::size_t(prefix_tokens) * kv_head_bytes;
-          for (std::uint32_t h = 0u; h < eng.num_kv_heads; ++h) {
+          for (std::uint32_t h = 0u; h < ly.num_kv_heads; ++h) {
             std::memcpy(
                 static_cast<char*>(dkv.k_buf.contents) + h * d_stride,
                 static_cast<const char*>(skv.k_buf.contents) + h * s_stride,
@@ -507,6 +508,7 @@ void warmup_univ_engine(UnivEngineImpl& eng) {
       maybe_warm(ly.q_proj); maybe_warm(ly.k_proj); maybe_warm(ly.v_proj); maybe_warm(ly.o_proj);
       maybe_warm(ly.attn_gate_proj);
       maybe_warm(ly.gate_proj); maybe_warm(ly.up_proj); maybe_warm(ly.down_proj);
+      if (ly.moe.enabled) maybe_warm(ly.moe.router_proj);
     }
     maybe_warm(eng.lm_head);
     if (eng.dflash.enabled) {

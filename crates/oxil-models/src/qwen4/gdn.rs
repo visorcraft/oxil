@@ -90,6 +90,32 @@ impl GatedDeltaNetLayer {
         })
     }
 
+    pub(super) fn from_gguf_parts(
+        config: &Qwen4MoeTextConfig,
+        in_proj_all: LinearWeights,
+        conv1d_weight: Tensor,
+        a_log: Tensor,
+        dt_bias: Tensor,
+        norm_weight: Tensor,
+        out_proj: LinearWeights,
+    ) -> Self {
+        Self {
+            num_k_heads: config.linear_num_key_heads,
+            num_v_heads: config.linear_num_value_heads,
+            head_k_dim: config.linear_key_head_dim,
+            head_v_dim: config.linear_value_head_dim,
+            conv_kernel_size: config.linear_conv_kernel_dim,
+            eps: config.rms_norm_eps,
+            use_sigmoid_gate: config.output_gate_type == "sigmoid",
+            in_proj_all,
+            conv1d_weight,
+            a_log,
+            dt_bias,
+            norm_weight,
+            out_proj,
+        }
+    }
+
     /// Executes one prefill or fused Metal decode step and updates `cache` in place.
     pub fn forward(
         &self,

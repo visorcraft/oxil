@@ -24,6 +24,7 @@ use crate::reclaim::{
 use crate::runtime::WorkerRuntime;
 use crate::sampler::{BatchPrunePlan, TokenSampler};
 use crate::telemetry::{CacheSummary, MemorySnapshot, OutputSummary, PhaseTimings, TelemetrySink};
+use crate::think_loop_guard::ThinkLoopGuard;
 use crate::types::{EngineError, FinishReason, GenerationEvent};
 use crate::worker::{ActiveGuard, InflightGuard, WorkerJob};
 
@@ -58,6 +59,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) batch_steps: usize,
     pub(crate) did_empty_eos_recovery: bool,
     pub(crate) exclude_eos_next_step: bool,
+    pub(crate) think_loop_guard: ThinkLoopGuard,
     pub(crate) dflash_ring: Option<DFlashKvRing>,
     pub(crate) accept_ema: f32,
     pub(crate) pending_draft: Vec<TokenId>,
@@ -413,6 +415,8 @@ pub(crate) fn finish_prefill_to_slot(
         prefill.job.events_tx.clone(),
     );
     let keep_going = emitter.push_token(&rt.tokenizer, first_tok);
+    let mut think_loop_guard = ThinkLoopGuard::new();
+    let _ = think_loop_guard.observe(first_tok, emitter.is_in_think());
     let stream_id = rt.next_stream_id;
     rt.next_stream_id = rt.next_stream_id.wrapping_add(1).max(1);
     let slot = ActiveSlot {
@@ -444,6 +448,7 @@ pub(crate) fn finish_prefill_to_slot(
         batch_steps: 0,
         did_empty_eos_recovery: false,
         exclude_eos_next_step: false,
+        think_loop_guard,
         dflash_ring,
         accept_ema,
         pending_draft: Vec::new(),
@@ -653,31 +658,8 @@ pub(crate) fn apply_sampled_token(
         return keep && slot.remaining_tokens() > 0;
     }
 
-    if !slot.job.req.tools.is_empty()
-        && tokenizer.is_eos(sampled)
-        && !slot.emitter.has_visible_output_or_tool()
-        && !slot.did_empty_eos_recovery
-        && slot.remaining_tokens() > 1
-    {
-        slot.did_empty_eos_recovery = true;
-        slot.sampler.unrecord_token(sampled);
-        let bridge = if slot.emitter.is_in_think() {
-            tokenizer.think_close_id()
-        } else {
-            tokenizer.encode_segment("\n", false).first().copied()
-        };
-        if let Some(emit_tok) = bridge {
-            slot.exclude_eos_next_step = true;
-            tracing::warn!(
-                req_id = slot.job.req.id.0,
-                was_in_think = slot.emitter.is_in_think(),
-                "recovered from premature empty EOS on batched tool-enabled turn"
-            );
-            slot.sampler.record_external_token(emit_tok);
-            slot.next_input_token = emit_tok;
-            let keep = slot.emitter.push_token(tokenizer, emit_tok);
-            return keep && slot.remaining_tokens() > 0;
-        }
+    if let Some(alive) = crate::batch_hot::try_recover_batched_token(tokenizer, slot, sampled) {
+        return alive;
     }
 
     slot.next_input_token = sampled;
@@ -789,7 +771,6 @@ pub(crate) fn finalize_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot, force_
     );
     drop(slot.active_guard);
     drop(slot.inflight_guard);
-
     if cancelled {
         let _ = tx.send(GenerationEvent::Error(EngineError::Cancelled(req_id)));
     } else {

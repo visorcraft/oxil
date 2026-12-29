@@ -1,9 +1,13 @@
 //! Embedding table weight representations (dense, MLX quantized, FITQ `int8row`, and `packedrow`).
 
+use std::fs;
+use std::path::Path;
+
 use oxil_backend::{MlxBackend, QuantArgs, Tensor, TensorShape};
 
 use crate::ModelError;
-use crate::fitq::TrellisCode;
+use crate::config::{QuantizationMap, QuantizationSpec};
+use crate::fitq::{OqhConfig, TrellisCode};
 
 /// Embedding table supporting dense, MLX affine quantized, and FITQ `int8row` / `packedrow` tables.
 pub enum EmbeddingWeights {
@@ -44,6 +48,8 @@ pub enum EmbeddingWeights {
         /// `F32` `[rows]` effective per-row scales (`scale * unit`).
         rscale: Tensor,
     },
+    /// Zero-copy `mmap` GGML embedding table (`token_embd.weight` in `qwen4exp` GGUF v3).
+    Ggml(Box<crate::qwen4::gguf_weights::GgmlEmbedding>),
 }
 
 impl EmbeddingWeights {
@@ -56,6 +62,7 @@ impl EmbeddingWeights {
             }
             Self::Int8Row { q, .. } => q.shape().first().copied().unwrap_or(0),
             Self::PackedRow { rows, .. } => *rows,
+            Self::Ggml(g) => g.rows,
         }
     }
 
@@ -91,6 +98,7 @@ impl EmbeddingWeights {
             } => {
                 Ok(backend.fitq_decode_packedrow(words, rscale, indices, *cols, code.code_id())?)
             }
+            Self::Ggml(g) => g.forward(backend, indices),
         }
     }
 
@@ -146,6 +154,7 @@ impl EmbeddingWeights {
                 let zero = backend.tensor_from_i32(&[0], &TensorShape::new(vec![1]))?;
                 Ok(backend.fitq_decode_packedrow(&w_row, &rs_row, &zero, *cols, code.code_id())?)
             }
+            Self::Ggml(g) => g.forward_single(backend, row_idx),
         }
     }
 
@@ -252,7 +261,31 @@ impl EmbeddingWeights {
                 let rs_row = backend.slice(rscale, &[row_idx], &[row_idx + 1])?;
                 Ok(Some((w_row, rs_row, Some((*code, *cols)))))
             }
-            Self::Dense(_) | Self::Quantized { .. } => Ok(None),
+            Self::Dense(_) | Self::Quantized { .. } | Self::Ggml(_) => Ok(None),
         }
     }
+}
+
+pub(crate) fn load_optional_oqh_config(model_dir: &Path) -> Result<Option<OqhConfig>, ModelError> {
+    let cfg_path = model_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
+        path: cfg_path,
+        source,
+    })?;
+    let root: serde_json::Value = serde_json::from_str(&raw)?;
+    OqhConfig::parse_from_root(&root)
+}
+
+pub(crate) fn resolve_or_default(quant_map: &QuantizationMap, prefix: &str) -> QuantizationSpec {
+    quant_map
+        .resolve(prefix)
+        .cloned()
+        .unwrap_or(QuantizationSpec {
+            bits: 4,
+            group_size: 64,
+            mode: "affine".to_owned(),
+        })
 }

@@ -33,6 +33,14 @@ pub struct MtpDraftModel {
 impl MtpDraftModel {
     /// Loads bundled `mtp.*` or `language_model.model.mtp.*` weights from `model_dir`, returning `Ok(None)` if absent.
     pub fn load_optional(model_dir: &Path) -> Result<Option<Self>, ModelError> {
+        if crate::qwen4::gguf_config::is_qwen4_gguf(model_dir) {
+            return Ok(crate::qwen4::gguf_loader::load_qwen4_gguf(
+                model_dir,
+                crate::qwen4::Qwen4LoadOptions::default(),
+                true,
+            )?
+            .1);
+        }
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let ModelArchitecture::Qwen4Moe(text_cfg) = model_cfg.architecture else {
             return Ok(None);
@@ -125,7 +133,7 @@ impl MtpDraftModel {
         )))
     }
 
-    fn from_parts(
+    pub(super) fn from_parts(
         cfg: &Qwen4MoeTextConfig,
         pre_fc_norm_embedding: Tensor,
         pre_fc_norm_hidden: Tensor,

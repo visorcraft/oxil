@@ -445,14 +445,17 @@ impl Qwen4MoeModel {
                 return Ok(self.cache_direct_unsupported("unsupported_moe_switch_weights"));
             };
             let is_fitq_moe = rt_gu.kind == 2 && rt_dn.kind == 2;
+            let is_ggml_moe = rt_gu.kind == 6 && rt_dn.kind == 6;
             let is_std_moe = rt_gu.kind <= 1 && rt_dn.kind <= 1;
             let ni_ok = if is_fitq_moe {
                 ni.is_multiple_of(16)
                     && ni.is_multiple_of(usize::try_from(rt_gu.rot_out.max(1)).unwrap_or(1))
+            } else if is_ggml_moe {
+                ni.is_multiple_of(8)
             } else {
                 ni.is_multiple_of(64)
             };
-            if !(is_fitq_moe || is_std_moe)
+            if !(is_fitq_moe || is_ggml_moe || is_std_moe)
                 || ne != ne2
                 || ne > 512
                 || moe.top_k == 0

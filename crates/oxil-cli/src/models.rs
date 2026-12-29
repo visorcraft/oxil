@@ -559,6 +559,10 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
             "kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
         }
         "qwen3-4b" | "qwen3" | "qwen3-4b-4bit" => "mlx-community/Qwen3-4B-4bit",
+        "gemma4-31b" | "gemma4-31b-4bit" | "gemma-4-31b" => "mlx-community/gemma-4-31b-it-4bit",
+        "gemma4-26b" | "gemma4-26b-a4b" | "gemma4-moe" | "gemma-4-26b-a4b" => {
+            "mlx-community/gemma-4-26b-a4b-it-4bit"
+        }
         "transcribe-nano" | "cohere-transcribe" | "cohere-transcribe-2-nano" | "asr" => {
             "CohereLabs/cohere-transcribe-2.0-nano"
         }
@@ -575,7 +579,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((candidate.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `nemochonk-iq3_s`, `transcribe-nano`, `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `glimmer-1.5`, `glimmer-dflash2`, `qwen3-4b`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, a HuggingFace `org/repo`, `org/repo:file.gguf`, `org/repo file.gguf`, or a HuggingFace URL."
+        "unknown model preset '{raw}'. Use `mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `nemochonk-iq3_s`, `transcribe-nano`, `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `glimmer-1.5`, `glimmer-dflash2`, `gemma4-31b`, `gemma4-26b-a4b`, `qwen3-4b`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`, a HuggingFace `org/repo`, `org/repo:file.gguf`, `org/repo file.gguf`, or a HuggingFace URL."
     ))
 }
 

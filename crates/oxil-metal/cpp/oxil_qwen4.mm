@@ -1,4 +1,5 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_qwen4_ggml.hpp"
 #import "oxil_qwen4_hyprex.hpp"
 #import "oxil_qwen4_batch_spec.hpp"
 #import "oxil_qgemm.hpp"
@@ -130,6 +131,7 @@ void encode_q4_embed_tokens(
   const std::uint32_t H = plan.hidden_size;
   const std::uint32_t HC = plan.hc_count;
   const bool f16 = plan.act_is_f16;
+  if (plan.embed_tokens.kind == 6u) { encode_q4_ggml_embed(stream, plan.embed_tokens, tok_ids, L, H, HC, hyper_out, f16); return; }
   if (plan.embed_tokens.kind >= 4u) {
     encode_q4_fitq_embed(stream, plan.embed_tokens, tok_ids, L, H, HC, hyper_out, f16);
     stream.barrier();

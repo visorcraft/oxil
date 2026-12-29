@@ -59,6 +59,9 @@ pub fn render_universal_prompt(
         }
         UnivFamily::Llama => render_llama3_prompt(messages, tools),
         UnivFamily::Gemma2 | UnivFamily::Gemma3 => render_gemma_prompt(messages, tools),
+        UnivFamily::Gemma4 => {
+            crate::univ::gemma4_template::render_gemma4_prompt(messages, tools, enable_thinking)
+        }
         UnivFamily::Mistral => render_mistral_inst_prompt(messages, tools),
         UnivFamily::Qwen2 | UnivFamily::Qwen3 => {
             render_chatml_prompt(messages, tools, enable_thinking)
@@ -462,6 +465,9 @@ pub fn parse_universal_completion(
 ) -> UnivParsedCompletion {
     if family == UnivFamily::MuseGlimmer {
         return parse_glimmer_completion(raw, prefilled_user);
+    }
+    if family == UnivFamily::Gemma4 {
+        return crate::univ::gemma4_template::parse_gemma4_completion(raw);
     }
     let mut res = UnivParsedCompletion::default();
     let trimmed = raw

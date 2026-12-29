@@ -47,6 +47,25 @@ pub(crate) mod raw_univ {
         present: bool,
     }
 
+    /// Optional per-layer parallel MoE branch (Gemma 4 `26B-A4B`: dense MLP + 128-expert GeGLU).
+    #[derive(Debug, Clone, Copy, Default)]
+    struct UnivMoeDesc {
+        enabled: bool,
+        num_experts: u32,
+        top_k: u32,
+        moe_inter: u32,
+        router_proj: UnivLinearDesc,
+        router_scale: UnivBufDesc,
+        per_expert_scale: UnivBufDesc,
+        pre_ffn_norm_2: UnivBufDesc,
+        post_ffn_norm_1: UnivBufDesc,
+        post_ffn_norm_2: UnivBufDesc,
+        gate_exps: UnivLinearDesc,
+        up_exps: UnivLinearDesc,
+        gate_up_exps: UnivLinearDesc,
+        down_exps: UnivLinearDesc,
+    }
+
     /// Single Transformer decoder layer weight & attention configuration.
     #[derive(Debug, Clone, Copy, Default)]
     struct UnivLayerDesc {
@@ -68,6 +87,12 @@ pub(crate) mod raw_univ {
         sliding_window: u32,
         is_sliding: bool,
         has_rope: bool,
+        head_dim: u32,
+        num_kv_heads: u32,
+        rotary_dim: u32,
+        v_norm_weightless: bool,
+        layer_scalar: UnivBufDesc,
+        moe: UnivMoeDesc,
     }
 
     /// Single `DFlash2` companion draft layer (with optional dynamic grouped convolutions).

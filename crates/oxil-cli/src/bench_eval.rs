@@ -125,7 +125,7 @@ fn gate_decimal_math(cfg: &ServerConfig, model_id: &str) -> Result<EvalGate, Str
                   - Cloud: Revenue $184.65M, EBITDA $41.22M\n\
                   - Data: Revenue $219.40M, EBITDA $53.75M\n\
                   - Edge: Revenue $147.85M, EBITDA $29.18M\n\
-                  Show brief steps and end with `Answer: <number>` (exact numeric percentage, e.g. `Answer: 22.50`).";
+                  Show brief steps and end with `Answer: <number>%` rounded to 2 decimal places (no extra text after the number).";
     let payload = chat_req(
         model_id,
         &json!([{ "role": "user", "content": prompt }]),
@@ -134,7 +134,7 @@ fn gate_decimal_math(cfg: &ServerConfig, model_id: &str) -> Result<EvalGate, Str
     );
     let r = sse::post_chat_sse(&cfg.host, cfg.port, &payload, EVAL_TIMEOUT, |_| {})?;
     // Exact gold: (41.22 + 53.75 + 29.18) / (184.65 + 219.40 + 147.85) * 100 = 124.15 / 551.90 * 100 = 22.495017... -> 22.50
-    let (passed, detail) = verify_decimal_answer(&r.content, 22.50, 0.02);
+    let (passed, detail) = verify_decimal_answer(&r.content, 22.50, 0.005);
     let digest = sha256_hex(r.content.as_bytes());
     Ok(EvalGate {
         id: "decimal_math".to_owned(),
@@ -651,9 +651,22 @@ mod tests {
 
     #[test]
     fn decimal_verifier_handles_latex_commas_and_rejects_slips() {
-        assert!(verify_decimal_answer("EBITDA = 124.15 -> Answer: \\boxed{22.50%}", 22.50, 0.02).0);
-        assert!(verify_decimal_answer("Final: $274{,}980.73", 274_980.73, 0.02).0);
-        assert!(!verify_decimal_answer("Answer: 2.25%", 22.50, 0.02).0);
+        assert!(
+            verify_decimal_answer("EBITDA = 124.15 -> Answer: \\boxed{22.50%}", 22.50, 0.005).0
+        );
+        assert!(verify_decimal_answer("Answer: 22.5%", 22.50, 0.005).0);
+        assert!(verify_decimal_answer("Final: $274{,}980.73", 274_980.73, 0.005).0);
+        assert!(!verify_decimal_answer("Answer: 2.25%", 22.50, 0.005).0);
+    }
+
+    #[test]
+    fn decimal_rounding() {
+        let scores =
+            ["Answer: 22.49", "Answer: 22.51"].map(|r| verify_decimal_answer(r, 22.50, 0.005));
+        assert!(scores.iter().all(|(ok, _)| !ok), "{scores:?}");
+        for good in ["Answer: 22.50", "Answer: 22.50%", "Answer: 22.5%"] {
+            assert!(verify_decimal_answer(good, 22.50, 0.005).0, "{good}");
+        }
     }
 
     #[test]

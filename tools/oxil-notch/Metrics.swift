@@ -355,7 +355,7 @@ final class MetricsPoller {
         let phase = (demoTick / 12) % 3
         var s = NotchSnapshot()
         s.online = true
-        s.version = "0.3.10"
+        s.version = "0.3.11"
         s.modelName = "Swift-Qwen4-35B-A3B-MLX-6bit"
         s.shortModel = "Qwen"
         s.modelFormat = "MLX"

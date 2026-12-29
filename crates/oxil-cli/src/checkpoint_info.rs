@@ -34,6 +34,8 @@ pub enum CheckpointFormat {
     UniversalAffine,
     /// Native zero-copy GGUF v2/v3 Universal Dense Transformer checkpoint.
     UniversalGguf,
+    /// Native zero-copy GGUF v3 Qwen 4 (`qwen4exp`) / Qwen3.8-Flash-Next checkpoint.
+    Qwen4Gguf,
 }
 
 impl CheckpointFormat {
@@ -53,6 +55,7 @@ impl CheckpointFormat {
             Self::Mistral5Gguf => "M5 GGUF",
             Self::UniversalAffine => "universal",
             Self::UniversalGguf => "universal GGUF",
+            Self::Qwen4Gguf => "Qwen4 GGUF",
         }
     }
 
@@ -114,11 +117,25 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
     let is_univ_gguf = crate::gguf_pull::is_gguf_universal(dir);
-    if is_univ_gguf || crate::gguf_pull::is_gguf_nemochonk(dir) {
+    let is_q4_gguf = !is_univ_gguf && crate::gguf_pull::is_gguf_qwen4(dir);
+    if is_univ_gguf || is_q4_gguf || crate::gguf_pull::is_gguf_nemochonk(dir) {
         let lower = folder_name.to_ascii_lowercase();
         let quant = [
-            "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq4_xs", "iq4_nl", "q5_k", "q4_k",
-            "q6_k", "q8_0",
+            "ud-q4_k_xl",
+            "ud-q3_k_xl",
+            "ud-q5_k_xl",
+            "ud-q6_k_xl",
+            "iq3_s",
+            "iq3_xxs",
+            "iq2_s",
+            "iq2_xs",
+            "iq2_xxs",
+            "iq4_xs",
+            "iq4_nl",
+            "q5_k",
+            "q4_k",
+            "q6_k",
+            "q8_0",
         ]
         .into_iter()
         .find(|q| lower.contains(q))
@@ -126,12 +143,16 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         return CheckpointProbe {
             format: if is_univ_gguf {
                 CheckpointFormat::UniversalGguf
+            } else if is_q4_gguf {
+                CheckpointFormat::Qwen4Gguf
             } else {
                 CheckpointFormat::Mistral5Gguf
             },
             bits_label: quant.or_else(|| Some("GGUF".to_owned())),
-            has_vision: !is_univ_gguf && crate::gguf_pull::has_companion_mmproj_gguf(dir),
-            has_mtp: !is_univ_gguf && crate::gguf_pull::has_companion_mtp_gguf(dir),
+            has_vision: !is_univ_gguf
+                && !is_q4_gguf
+                && crate::gguf_pull::has_companion_mmproj_gguf(dir),
+            has_mtp: !is_univ_gguf && (is_q4_gguf || crate::gguf_pull::has_companion_mtp_gguf(dir)),
             has_unquantized_ple: false,
         };
     }
@@ -325,6 +346,8 @@ fn is_universal_model_config(config: Option<&Value>) -> bool {
             | "gemma2"
             | "gemma3"
             | "gemma3_text"
+            | "gemma4"
+            | "gemma4_text"
             | "mistral"
     )
 }

@@ -125,6 +125,42 @@ impl PleLayer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_gguf_parts(
+        config: &Qwen4MoeTextConfig,
+        layer_multipliers: Vec<i64>,
+        head_vocab_sizes: Vec<i64>,
+        head_offsets: Vec<i64>,
+        backing: PleBacking,
+        kv_proj: LinearWeights,
+        norm_key: Tensor,
+        norm_query: Tensor,
+        norm_conv: Tensor,
+        conv1d_weight: Tensor,
+    ) -> Self {
+        let conv_dilation = config.ngram_size;
+        Self {
+            hidden_size: config.hidden_size,
+            hc_count: config.hc_count,
+            ple_embed_dim: config.ple_embed_dim.unwrap_or(config.hidden_size),
+            ngram_size: config.ngram_size,
+            heads_per_ngram: config.heads_per_ngram,
+            conv_dilation,
+            short_conv_state_len: (config.ple_conv_kernel_size - 1) * conv_dilation,
+            eos_token_id: config.primary_eos_token_id(),
+            eps: config.rms_norm_eps,
+            layer_multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            backing,
+            kv_proj,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv1d_weight,
+        }
+    }
+
     /// Returns `true` if this PLE layer streams rows on demand via `mmap`.
     #[must_use]
     pub const fn is_mmap(&self) -> bool {

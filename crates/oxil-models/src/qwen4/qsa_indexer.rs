@@ -83,6 +83,25 @@ impl QsaIndexer {
         Ok((indexer, index_qk_proj))
     }
 
+    pub(super) fn from_gguf_parts(
+        config: &Qwen4MoeTextConfig,
+        q_layernorm: Tensor,
+        k_layernorm: Tensor,
+    ) -> Self {
+        let compress_ratio = config.indexer_compress_ratio.max(1);
+        Self {
+            n_heads: config.indexer_n_heads,
+            head_dim: config.indexer_head_dim,
+            compress_ratio,
+            block_topk: config.indexer_budget / compress_ratio,
+            rotary_dim: config.rotary_dim(),
+            rope_theta: config.rope_parameters.rope_theta,
+            eps: config.rms_norm_eps,
+            q_layernorm,
+            k_layernorm,
+        }
+    }
+
     /// Output projection width `(n_heads + 1) * head_dim` (`640` on `Qwen4-35B-A3B`).
     #[must_use]
     pub const fn proj_dim(&self) -> usize {

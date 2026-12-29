@@ -25,6 +25,8 @@ class OxilArena {
 
   // 256-byte aligned bump allocation out of the private scratch buffer (reset per step).
   void reset_scratch() noexcept { scratch_cursor_ = 0; }
+  std::uint64_t scratch_offset() const noexcept { return scratch_cursor_; }
+  void rewind_scratch(std::uint64_t mark) noexcept { scratch_cursor_ = mark; }
   BufRef alloc_scratch(std::uint64_t nbytes);
 
   // Raw CPU pointer into the shared I/O buffer at `byte_offset`.

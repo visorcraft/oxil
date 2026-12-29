@@ -488,7 +488,7 @@ fn lookup_ram_small_batch_cpu(
                 backend, l.kind, &d_bytes, &rs_bytes, n, l.d_cols, l.d_dt, &out_shape,
             )?))
         }
-        None => Ok(None),
+        Some(EmbeddingWeights::Ggml(_)) | None => Ok(None),
     }
 }
 

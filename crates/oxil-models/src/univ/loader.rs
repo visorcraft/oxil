@@ -7,6 +7,7 @@ use crate::safetensors_catalog::{SafetensorsCatalog, ShardLayout, filter_shards}
 use crate::univ::spec::{UnivDFlashConfig, UniversalConfig};
 use oxil_metal::univ::{
     UnivBufDesc, UnivDFlashDesc, UnivDFlashLayerDesc, UnivInitDesc, UnivLayerDesc, UnivLinearDesc,
+    UnivMoeDesc,
 };
 
 const LAYOUT: ShardLayout = ShardLayout {
@@ -199,6 +200,77 @@ fn resolve_linear(
     }
 }
 
+/// Resolves a 3D stacked expert tensor (`[E, N, K]` dense or `[E, N, packed_K]` MLX affine)
+/// into a contiguous flattened [`UnivLinearDesc`] (`rows = E * N, cols = K`).
+#[allow(clippy::cast_possible_truncation)]
+fn resolve_linear_3d(
+    dir: &TensorDir,
+    stem: &str,
+    num_experts: usize,
+    expected_n: usize,
+    expected_k: usize,
+) -> Option<UnivLinearDesc> {
+    let w = dir
+        .loc(&format!("{stem}.weight"))
+        .or_else(|| dir.loc(stem))?;
+    if w.shape.len() != 3 {
+        return None;
+    }
+    let e = w.shape[0].max(num_experts.min(w.shape[0]));
+    let n = w.shape[1];
+    let w_cols = w.shape[2];
+    let flat_rows = e.saturating_mul(n);
+    if flat_rows == 0 || n != expected_n && expected_n > 0 {
+        return None;
+    }
+    if let (Some(s), Some(b)) = (
+        dir.loc(&format!("{stem}.scales")),
+        dir.loc(&format!("{stem}.biases")),
+    ) {
+        let s_cols = s.shape.get(2).copied().unwrap_or(1).max(1);
+        let cols = if expected_k > 0 {
+            expected_k
+        } else {
+            s_cols * (dir.gs as usize).max(1)
+        };
+        let gs = (cols / s_cols).max(1) as u32;
+        let bits = if cols > 0 && w.dtype == "U32" {
+            ((w_cols * 32) / cols) as u32
+        } else {
+            dir.bits.max(4)
+        };
+        return Some(UnivLinearDesc {
+            w_shard: w.shard_idx,
+            w_off: w.abs_offset,
+            s_shard: s.shard_idx,
+            s_off: s.abs_offset,
+            b_shard: b.shard_idx,
+            b_off: b.abs_offset,
+            rows: flat_rows as u32,
+            cols: cols as u32,
+            bits,
+            gs,
+            weight_format: 0,
+            ggml_type: 0,
+            is_f16: s.dtype == "F16",
+            present: true,
+            ..Default::default()
+        });
+    }
+    Some(UnivLinearDesc {
+        w_shard: w.shard_idx,
+        w_off: w.abs_offset,
+        rows: flat_rows as u32,
+        cols: w_cols as u32,
+        bits: 0,
+        gs: 0,
+        weight_format: 0,
+        is_f16: w.dtype == "F16",
+        present: true,
+        ..Default::default()
+    })
+}
+
 fn text_prefix(contains: impl Fn(&str) -> bool) -> Result<&'static str, ModelError> {
     if contains("language_model.model.embed_tokens.weight") {
         Ok("language_model.model")
@@ -235,8 +307,6 @@ pub fn build_univ_init_desc(
     let h = cfg.hidden_size;
     let inter = cfg.intermediate_size;
     let v = cfg.vocab_size;
-    let q_dim = cfg.num_heads * cfg.head_dim;
-    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
 
     let embed_tokens = base.linear(&format!("{prefix}.embed_tokens"), v, h)?;
     let final_norm = base.buf(&format!("{prefix}.norm.weight"))?;
@@ -247,6 +317,18 @@ pub fn build_univ_init_desc(
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for (i, sched) in cfg.layer_schedule.iter().enumerate() {
         let lp = format!("{prefix}.layers.{i}");
+        let l_hd = if sched.head_dim > 0 {
+            sched.head_dim
+        } else {
+            cfg.head_dim
+        };
+        let l_nkv = if sched.num_kv_heads > 0 {
+            sched.num_kv_heads
+        } else {
+            cfg.num_kv_heads
+        };
+        let q_dim = cfg.num_heads * l_hd;
+        let kv_dim = l_nkv * l_hd;
         let input_norm = base.buf(&format!("{lp}.input_layernorm.weight"))?;
         let raw_post_attn = base.opt_buf(&format!("{lp}.post_attention_layernorm.weight"));
         let raw_pre_ffn = base.opt_buf(&format!("{lp}.pre_feedforward_layernorm.weight"));
@@ -271,6 +353,80 @@ pub fn build_univ_init_desc(
 
         let attn = |name: &str| format!("{lp}.self_attn.{name}");
         let mlp = |name: &str| format!("{lp}.mlp.{name}");
+        let v_proj = if sched.k_eq_v {
+            base.opt_linear(&attn("v_proj"), kv_dim, h)
+        } else {
+            base.linear(&attn("v_proj"), kv_dim, h)?
+        };
+        let moe = if cfg.enable_moe {
+            let n_exp = cfg.num_experts;
+            let top_k = cfg.top_k_experts;
+            let moe_i = cfg.moe_intermediate_size;
+            let gate_up_exps = resolve_linear_3d(
+                &base,
+                &format!("{lp}.experts.gate_up_proj"),
+                n_exp,
+                2 * moe_i,
+                h,
+            )
+            .unwrap_or_default();
+            let (gate_exps, up_exps) = if gate_up_exps.present {
+                (UnivLinearDesc::default(), UnivLinearDesc::default())
+            } else {
+                let gate_w = resolve_linear_3d(
+                    &base,
+                    &format!("{lp}.experts.switch_glu.gate_proj"),
+                    n_exp,
+                    moe_i,
+                    h,
+                )
+                .ok_or_else(|| {
+                    ModelError::MissingWeight(format!("{lp}.experts.switch_glu.gate_proj.weight"))
+                })?;
+                let up_w = resolve_linear_3d(
+                    &base,
+                    &format!("{lp}.experts.switch_glu.up_proj"),
+                    n_exp,
+                    moe_i,
+                    h,
+                )
+                .ok_or_else(|| {
+                    ModelError::MissingWeight(format!("{lp}.experts.switch_glu.up_proj.weight"))
+                })?;
+                (gate_w, up_w)
+            };
+            let down_exps = resolve_linear_3d(
+                &base,
+                &format!("{lp}.experts.switch_glu.down_proj"),
+                n_exp,
+                h,
+                moe_i,
+            )
+            .or_else(|| {
+                resolve_linear_3d(&base, &format!("{lp}.experts.down_proj"), n_exp, h, moe_i)
+            })
+            .ok_or_else(|| {
+                ModelError::MissingWeight(format!("{lp}.experts.switch_glu.down_proj.weight"))
+            })?;
+            UnivMoeDesc {
+                enabled: true,
+                num_experts: n_exp as u32,
+                top_k: top_k as u32,
+                moe_inter: moe_i as u32,
+                router_proj: base.linear(&format!("{lp}.router.proj"), n_exp, h)?,
+                router_scale: base.opt_buf(&format!("{lp}.router.scale")),
+                per_expert_scale: base.opt_buf(&format!("{lp}.router.per_expert_scale")),
+                pre_ffn_norm_2: base.buf(&format!("{lp}.pre_feedforward_layernorm_2.weight"))?,
+                post_ffn_norm_1: base.buf(&format!("{lp}.post_feedforward_layernorm_1.weight"))?,
+                post_ffn_norm_2: base.buf(&format!("{lp}.post_feedforward_layernorm_2.weight"))?,
+                gate_exps,
+                up_exps,
+                gate_up_exps,
+                down_exps,
+            }
+        } else {
+            UnivMoeDesc::default()
+        };
         layers.push(UnivLayerDesc {
             input_norm,
             post_attn_norm,
@@ -278,7 +434,7 @@ pub fn build_univ_init_desc(
             post_ffn_norm,
             q_proj: base.linear(&attn("q_proj"), q_dim, h)?,
             k_proj: base.linear(&attn("k_proj"), kv_dim, h)?,
-            v_proj: base.linear(&attn("v_proj"), kv_dim, h)?,
+            v_proj,
             o_proj: base.linear(&attn("o_proj"), h, q_dim)?,
             attn_gate_proj: base.opt_linear(&attn("gate_proj"), q_dim, h),
             q_norm: base.opt_buf(&attn("q_norm.weight")),
@@ -290,6 +446,12 @@ pub fn build_univ_init_desc(
             sliding_window: sched.sliding_window,
             is_sliding: sched.is_sliding,
             has_rope: sched.has_rope,
+            head_dim: l_hd as u32,
+            num_kv_heads: l_nkv as u32,
+            rotary_dim: sched.rotary_dim as u32,
+            v_norm_weightless: sched.v_norm_weightless,
+            layer_scalar: base.opt_buf(&format!("{lp}.layer_scalar")),
+            moe,
         });
     }
 
@@ -363,6 +525,12 @@ fn for_each_shard_mut(desc: &mut UnivInitDesc, mut f: impl FnMut(&mut u32)) {
             &mut l.post_ffn_norm,
             &mut l.q_norm,
             &mut l.k_norm,
+            &mut l.layer_scalar,
+            &mut l.moe.router_scale,
+            &mut l.moe.per_expert_scale,
+            &mut l.moe.pre_ffn_norm_2,
+            &mut l.moe.post_ffn_norm_1,
+            &mut l.moe.post_ffn_norm_2,
         ] {
             visit_buf(b, &mut f);
         }
@@ -375,6 +543,11 @@ fn for_each_shard_mut(desc: &mut UnivInitDesc, mut f: impl FnMut(&mut u32)) {
             &mut l.gate_proj,
             &mut l.up_proj,
             &mut l.down_proj,
+            &mut l.moe.router_proj,
+            &mut l.moe.gate_exps,
+            &mut l.moe.up_exps,
+            &mut l.moe.gate_up_exps,
+            &mut l.moe.down_exps,
         ] {
             visit_lin(lin, &mut f);
         }
@@ -579,65 +752,5 @@ pub(crate) fn build_dflash_desc(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_nested_text_prefix_and_preserves_existing_precedence() -> Result<(), ModelError> {
-        let keys = [
-            "language_model.model.embed_tokens.weight",
-            "model.embed_tokens.weight",
-            "model.language_model.embed_tokens.weight",
-        ];
-        let resolve = |names: &[&str]| text_prefix(|key| names.contains(&key));
-        assert_eq!(resolve(&keys)?, "language_model.model");
-        assert_eq!(resolve(&keys[1..])?, "model");
-        assert_eq!(resolve(&keys[2..])?, "model.language_model");
-        assert!(matches!(
-            resolve(&["model.vision_tower.embed_tokens.weight"]),
-            Err(ModelError::MissingWeight(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn builds_univ_init_desc_for_local_glimmer_dflash_and_qwen3_if_present()
-    -> Result<(), ModelError> {
-        let Ok(home) = std::env::var("HOME") else {
-            return Ok(());
-        };
-        let glimmer =
-            std::path::PathBuf::from(&home).join("models/Duckets/Muse-Glimmer-1.5-30B-MLX-4bit");
-        let dflash = std::path::PathBuf::from(&home)
-            .join("models/kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit");
-        if glimmer.is_dir() && dflash.is_dir() {
-            let cfg = UniversalConfig::from_dir(&glimmer)?;
-            let desc = build_univ_init_desc(&glimmer, &cfg, Some(&dflash), 1)?;
-            assert_eq!(desc.num_layers, 52);
-            assert_eq!(desc.hidden_size, 6656);
-            assert_eq!(desc.intermediate_size, 19968);
-            assert_eq!(desc.num_heads, 32);
-            assert_eq!(desc.num_kv_heads, 2);
-            assert!(desc.dflash.enabled);
-            assert_eq!(desc.dflash.num_layers, 5);
-            assert_eq!(desc.dflash.selector_rank, 256);
-            assert!(desc.dflash.selector_hidden_proj.present);
-            assert!(desc.dflash.selector_pred_cb.present);
-            assert!(desc.dflash.selector_succ_cb.present);
-            assert!(desc.layers[0].attn_gate_proj.present);
-            assert!(desc.layers[0].is_sliding && desc.layers[0].has_rope);
-            assert!(!desc.layers[3].is_sliding && !desc.layers[3].has_rope);
-            // Vision-only shard 4 (3.5 GB) must be pruned so only 3 text + 1 draft shard remain.
-            assert_eq!(desc.shard_paths.len(), 4);
-        }
-        let qwen3 = std::path::PathBuf::from(&home).join("models/mlx-community/Qwen3-4B-4bit");
-        if qwen3.is_dir() {
-            let cfg = UniversalConfig::from_dir(&qwen3)?;
-            let desc = build_univ_init_desc(&qwen3, &cfg, None, 1)?;
-            assert_eq!(desc.num_layers, 36);
-            assert_eq!(desc.qk_norm_mode, 2);
-            assert!(desc.layers[0].q_norm.present && desc.layers[0].k_norm.present);
-        }
-        Ok(())
-    }
-}
+#[path = "loader_tests.rs"]
+mod tests;

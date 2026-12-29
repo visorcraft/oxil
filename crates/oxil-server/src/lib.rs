@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod health_diag;
 mod inkling_routes;
 mod inkling_worker;
+pub mod merge;
 mod mistral5_anthropic;
 mod mistral5_batch;
 mod mistral5_batch_mtp;

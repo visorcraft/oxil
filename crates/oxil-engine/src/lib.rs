@@ -43,8 +43,9 @@ pub use grammar_types::{StructuredOutputConstraint, ToolConstraintSpec};
 pub use memory::{
     MemoryGuard, MemoryGuardConfig, MemoryPressureLevel, current_disk_read_bytes,
     current_phys_footprint, default_hot_checkpoints, default_hot_pool_bytes,
-    default_hot_pool_slots, default_max_batch_size, default_memory_ceiling, est_stream_cache_bytes,
-    macos_vm_pressure_level, physical_memory_bytes,
+    default_hot_pool_slots, default_max_batch_size, default_memory_ceiling,
+    default_memory_ceiling_for_headroom, est_stream_cache_bytes, macos_vm_pressure_level,
+    physical_memory_bytes,
 };
 pub use sampler::{SamplingParams, StopSequenceFilter, ThinkStreamSplitter, TokenSampler};
 pub use types::{

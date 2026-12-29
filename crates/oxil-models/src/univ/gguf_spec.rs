@@ -20,6 +20,7 @@ pub fn univ_family_from_gguf_arch(arch: &str) -> Option<UnivFamily> {
         "qwen3" => Some(UnivFamily::Qwen3),
         "gemma2" => Some(UnivFamily::Gemma2),
         "gemma3" | "gemma3_text" => Some(UnivFamily::Gemma3),
+        "gemma4" | "gemma4_text" => Some(UnivFamily::Gemma4),
         "mistral" | "mistral3" => Some(UnivFamily::Mistral),
         _ => None,
     }
@@ -92,6 +93,13 @@ fn parse_sliding_pattern(gf: &GgufFile, arch: &str, num_layers: usize) -> Option
     }
 }
 
+fn meta_u64_arr(gf: &GgufFile, arch: &str, suffix: &str) -> Option<Vec<u64>> {
+    match gf.metadata.get(&format!("{arch}.{suffix}"))? {
+        GgufValue::Array(items) => items.iter().map(GgufValue::as_u64).collect(),
+        v => v.as_u64().map(|x| vec![x]),
+    }
+}
+
 fn infer_vocab_size(catalog: &GgufCatalog) -> usize {
     let gf = catalog.primary();
     if let Some(val) = gf.metadata.get("tokenizer.ggml.tokens") {
@@ -140,17 +148,41 @@ pub fn config_from_gguf(
 
     let num_layers = meta_u64(gf, arch, "block_count").unwrap_or(0) as usize;
     let hidden_size = meta_u64(gf, arch, "embedding_length").unwrap_or(0) as usize;
-    let intermediate_size = meta_u64(gf, arch, "feed_forward_length").unwrap_or(0) as usize;
-    let num_heads = meta_u64(gf, arch, "attention.head_count").unwrap_or(0) as usize;
-    let num_kv_heads =
-        meta_u64(gf, arch, "attention.head_count_kv").unwrap_or(num_heads as u64) as usize;
-    let head_dim = meta_u64(gf, arch, "attention.key_length")
+    let intermediate_size = meta_u64_arr(gf, arch, "feed_forward_length")
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0) as usize;
+    let num_heads = meta_u64_arr(gf, arch, "attention.head_count")
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0) as usize;
+    let kv_heads_arr = meta_u64_arr(gf, arch, "attention.head_count_kv");
+    let num_kv_heads = kv_heads_arr
+        .as_ref()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(num_heads as u64) as usize;
+    let global_head_dim = meta_u64(gf, arch, "attention.key_length")
         .map_or_else(|| hidden_size / num_heads.max(1), |v| v as usize);
+    let swa_head_dim = meta_u64(gf, arch, "attention.key_length_swa")
+        .filter(|&v| v > 0)
+        .map_or(global_head_dim, |v| v as usize);
+    let head_dim = if family == UnivFamily::Gemma4 {
+        swa_head_dim
+    } else {
+        global_head_dim
+    };
     let vocab_size = infer_vocab_size(catalog);
     if hidden_size == 0 || num_layers == 0 || num_heads == 0 || vocab_size == 0 {
         return Err(ModelError::InvalidShape(format!(
             "GGUF ({arch}) missing required model dimensions (H={hidden_size}, L={num_layers}, n_q={num_heads}, V={vocab_size})"
         )));
+    }
+    if family == UnivFamily::Gemma4 {
+        let shared_kv = meta_u64(gf, arch, "attention.shared_kv_layers").unwrap_or(0);
+        let ple_dim = meta_u64(gf, arch, "embedding_length_per_layer_input").unwrap_or(0);
+        if shared_kv > 0 || ple_dim > 0 {
+            return Err(ModelError::UnsupportedArchitecture(format!(
+                "Gemma 4 GGUF edge variant (shared_kv_layers={shared_kv}, ple={ple_dim}) is not yet supported; use Gemma 4 31B dense or 26B-A4B MoE"
+            )));
+        }
     }
 
     let max_position_embeddings = meta_u64(gf, arch, "context_length").unwrap_or(131_072) as usize;
@@ -162,12 +194,16 @@ pub fn config_from_gguf(
     };
 
     let query_pre_attn = meta_f32(gf, arch, "attention.query_pre_attn_scalar");
-    let attn_scale = query_pre_attn
-        .filter(|&s| s > 0.0)
-        .map_or_else(|| 1.0 / (head_dim as f32).sqrt(), |s| 1.0 / s.sqrt());
+    let attn_scale = if family == UnivFamily::Gemma4 {
+        1.0
+    } else {
+        query_pre_attn
+            .filter(|&s| s > 0.0)
+            .map_or_else(|| 1.0 / (head_dim as f32).sqrt(), |s| 1.0 / s.sqrt())
+    };
 
     let embed_scale = match family {
-        UnivFamily::Gemma2 | UnivFamily::Gemma3 => (hidden_size as f32).sqrt(),
+        UnivFamily::Gemma2 | UnivFamily::Gemma3 | UnivFamily::Gemma4 => (hidden_size as f32).sqrt(),
         _ => 1.0,
     };
     let output_multiplier = meta_f32(gf, arch, "logit_scale").unwrap_or(1.0);
@@ -186,13 +222,30 @@ pub fn config_from_gguf(
     };
 
     let default_theta = meta_f32(gf, arch, "rope.freq_base").unwrap_or(match family {
-        UnivFamily::Gemma3 | UnivFamily::Qwen2 | UnivFamily::Qwen3 => 1_000_000.0,
+        UnivFamily::Gemma3 | UnivFamily::Gemma4 | UnivFamily::Qwen2 | UnivFamily::Qwen3 => {
+            1_000_000.0
+        }
         _ => 500_000.0,
     });
-    let local_theta = meta_f32(gf, arch, "rope.freq_base_local").unwrap_or(match family {
-        UnivFamily::Gemma3 => 10_000.0,
-        _ => default_theta,
-    });
+    let local_theta = meta_f32(gf, arch, "rope.freq_base_swa")
+        .or_else(|| meta_f32(gf, arch, "rope.freq_base_local"))
+        .unwrap_or(match family {
+            UnivFamily::Gemma3 | UnivFamily::Gemma4 => 10_000.0,
+            _ => default_theta,
+        });
+    let rope_dim_meta = meta_u64(gf, arch, "rope.dimension_count").unwrap_or(0) as usize;
+    let g4_full_rotary_dim = if family == UnivFamily::Gemma4 {
+        if rope_dim_meta > 0 && rope_dim_meta < global_head_dim {
+            rope_dim_meta
+        } else if global_head_dim > swa_head_dim {
+            // Standard Gemma 4 proportional RoPE (partial_rotary_factor = 0.25).
+            global_head_dim / 4
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let default_sw = meta_u64(gf, arch, "attention.sliding_window").unwrap_or(0) as u32;
     let sw_pattern = parse_sliding_pattern(gf, arch, num_layers);
 
@@ -202,7 +255,9 @@ pub fn config_from_gguf(
             (Some(pat), _) => pat[i] && default_sw > 0,
             (None, UnivFamily::MuseGlimmer) => !(i + 1).is_multiple_of(4) && default_sw > 0,
             (None, UnivFamily::Gemma2) => i % 2 == 0 && default_sw > 0,
-            (None, UnivFamily::Gemma3) => !(i + 1).is_multiple_of(6) && default_sw > 0,
+            (None, UnivFamily::Gemma3 | UnivFamily::Gemma4) => {
+                !(i + 1).is_multiple_of(6) && default_sw > 0
+            }
             (None, UnivFamily::Mistral) => default_sw > 0,
             (None, _) => false,
         };
@@ -217,13 +272,45 @@ pub fn config_from_gguf(
         } else {
             default_theta
         };
+        let l_head_dim = if family == UnivFamily::Gemma4 {
+            if is_sliding {
+                swa_head_dim
+            } else {
+                global_head_dim
+            }
+        } else {
+            head_dim
+        };
+        let l_kv_heads = kv_heads_arr
+            .as_ref()
+            .and_then(|v| v.get(i).or_else(|| v.first()).copied())
+            .map_or(num_kv_heads, |x| x as usize);
+        let l_k_eq_v = family == UnivFamily::Gemma4
+            && catalog.get(&format!("blk.{i}.attn_v.weight")).is_none();
         layer_schedule.push(UnivLayerSchedule {
             rope_theta: theta,
             sliding_window: if is_sliding { default_sw } else { 0 },
             is_sliding,
             has_rope,
+            head_dim: l_head_dim,
+            num_kv_heads: l_kv_heads,
+            rotary_dim: if family == UnivFamily::Gemma4 && !is_sliding {
+                g4_full_rotary_dim
+            } else {
+                0
+            },
+            k_eq_v: l_k_eq_v,
+            v_norm_weightless: family == UnivFamily::Gemma4,
         });
     }
+    let num_experts = meta_u64(gf, arch, "expert_count").unwrap_or(0) as usize;
+    let top_k_experts = meta_u64(gf, arch, "expert_used_count").unwrap_or(0) as usize;
+    let moe_intermediate_size = meta_u64_arr(gf, arch, "expert_feed_forward_length")
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0) as usize;
+    let enable_moe = family == UnivFamily::Gemma4
+        && num_experts > 0
+        && catalog.get("blk.0.ffn_gate_inp.weight").is_some();
 
     let bos_token_id = gf
         .metadata
@@ -283,7 +370,10 @@ pub fn config_from_gguf(
         layer_norms_zero_centered: false,
         final_norm_zero_centered: false,
         qk_norm_mode,
-        use_gelu_tanh: matches!(family, UnivFamily::Gemma2 | UnivFamily::Gemma3),
+        use_gelu_tanh: matches!(
+            family,
+            UnivFamily::Gemma2 | UnivFamily::Gemma3 | UnivFamily::Gemma4
+        ),
         interleaved_rope,
         tie_word_embeddings,
         has_rotated_weights,
@@ -296,5 +386,9 @@ pub fn config_from_gguf(
         default_top_k,
         default_min_p,
         layer_schedule,
+        enable_moe,
+        num_experts,
+        top_k_experts,
+        moe_intermediate_size,
     })
 }

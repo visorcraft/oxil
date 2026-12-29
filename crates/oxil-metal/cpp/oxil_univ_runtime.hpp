@@ -55,7 +55,7 @@ struct alignas(16) UnivQkPrepParamsHost {
   std::uint32_t M = 0u, n_q = 0u, n_kv = 0u, head_dim = 128u;
   std::uint32_t pos_base = 0u, kv_cap = 0u, is_sliding = 0u, has_rope = 1u;
   float neg_log2_step = 0.0f, rms_eps = 1e-5f, qk_scale_factor = 1.0f;
-  std::uint32_t qk_norm_mode = 0u, qk_norm_is_f16 = 0u, kv_mode = 0u, interleaved_rope = 0u, pad1 = 0u;
+  std::uint32_t qk_norm_mode = 0u, qk_norm_is_f16 = 0u, kv_mode = 0u, interleaved_rope = 0u, rotary_dim = 0u;
   std::uint32_t q_kvh_major = 0u, tree_active = 0u, depth_packed[2] = {};
 };
 static_assert(sizeof(UnivQkPrepParamsHost) == 80u, "UnivQkPrepParamsHost must be 80B");
@@ -168,6 +168,28 @@ struct UnivGpuNorm {
   bool is_f16 = false, present = false;
 };
 
+struct UnivGpuMoe {
+  bool enabled = false;
+  std::uint32_t num_experts = 0u, top_k = 0u, moe_inter = 0u;
+  UnivGpuLinear router_proj;
+  UnivGpuNorm router_scale;
+  BufRef per_expert_scale_f32;
+  bool has_per_expert_scale = false;
+  UnivGpuNorm pre_ffn_norm_2, post_ffn_norm_1, post_ffn_norm_2;
+  UnivGpuLinear gate_exps, up_exps, gate_up_exps, down_exps;
+  bool fused_gu = false;
+};
+
+struct UnivMoePsos {
+  id<MTLComputePipelineState> router_prep = nil;
+  id<MTLComputePipelineState> router_topk = nil;
+  id<MTLComputePipelineState> affine_w1 = nil;
+  id<MTLComputePipelineState> affine_down = nil;
+  id<MTLComputePipelineState> ffn_combine = nil;
+  std::unordered_map<std::uint32_t, id<MTLComputePipelineState>> ggml_w1;
+  std::unordered_map<std::uint32_t, id<MTLComputePipelineState>> ggml_down;
+};
+
 struct UnivGpuLayer {
   UnivGpuNorm input_norm, post_attn_norm, pre_ffn_norm, post_ffn_norm;
   UnivGpuLinear q_proj, k_proj, v_proj, o_proj, attn_gate_proj;
@@ -176,6 +198,10 @@ struct UnivGpuLayer {
   float rope_theta = 500000.0f;
   std::uint32_t sliding_window = 0;
   bool is_sliding = false, has_rope = true;
+  std::uint32_t head_dim = 128, num_kv_heads = 0, rotary_dim = 0;
+  bool v_norm_weightless = false;
+  float layer_scalar = 1.0f;
+  UnivGpuMoe moe;
 };
 
 struct UnivKvLayer {
@@ -286,6 +312,9 @@ struct UnivEngineImpl {
   std::mutex mu;
   std::uint32_t hidden_size = 0, intermediate_size = 0, vocab_size = 0, num_layers = 0;
   std::uint32_t num_heads = 0, num_kv_heads = 0, head_dim = 128;
+  std::uint32_t max_head_dim = 128, max_q_dim = 0, max_kv_dim = 0;
+  bool has_moe_layers = false, has_hetero_kv = false;
+  UnivMoePsos moe_psos;
   float rms_norm_eps = 1e-5f, post_norm_eps = 1e-8f, attn_scale = 0.08838835f;
   float qk_scale_factor = 1.0f, embed_scale = 1.0f, output_multiplier = 1.0f, final_logit_softcap = 0.0f;
   bool norm_embed_weightless = false, layer_norms_zero_centered = false, final_norm_zero_centered = false;
@@ -398,6 +427,14 @@ std::uint32_t univ_choose_attn_splits(
 bool pack_univ_tree(
     const std::int8_t* parents, std::uint32_t m,
     std::uint32_t depth_packed[2], std::uint32_t tree_mask_packed[8]);
+
+#endif
+}  // namespace oxil::metal
+
+#include "oxil_univ_moe.hpp"
+
+namespace oxil::metal {
+#ifdef __OBJC__
 void encode_univ_linear(
     OxilCommandStream& stream, OxilArena& arena, const BufRef& x, const UnivGpuLinear& lin,
     const BufRef& y, std::uint32_t m, const BufRef* prescaled_x = nullptr,

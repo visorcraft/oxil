@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::batch_hot::{
     DECODE_BURST_WHILE_PREFILLING, decode_first_prefill_budget, exact_cached_prefix,
-    rough_prompt_tokens_estimate,
+    rough_prompt_tokens_estimate, run_demoted_dflash_slot,
 };
 use crate::batch_slot::{
     ActiveSlot, InflightPrefill, PrefillDriverKind, apply_sampled_token, finalize_slot,
@@ -23,7 +23,6 @@ use crate::batch_slot::{
     step_inflight_prefill_packed_batch,
 };
 use crate::batch_waiting_prefix::{MIN_COALESCE_PREFIX_TOKENS, WaitingPrefixQueue};
-use crate::decode_dispatch::run_decode_loop_yieldable;
 use crate::memory::{MemoryPressureLevel, est_stream_cache_bytes};
 use crate::reclaim::{
     effective_soft_ceiling_bytes, evaluate_reclaim_pressure, finish_turn_housekeeping,
@@ -681,73 +680,6 @@ fn can_demote_to_dflash(rt: &WorkerRuntime, slot: &ActiveSlot) -> bool {
         && slot.constrained.is_none()
         && !slot.sampler.params().has_presence_penalty()
         && slot.remaining_tokens() >= DEMOTE_MIN_REMAINING_TOKENS
-}
-
-fn run_demoted_dflash_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot) -> Option<ActiveSlot> {
-    let df = rt.dflash.as_ref()?;
-    let mut ring = crate::batch_spec::take_synced_dflash_ring(
-        df,
-        slot.dflash_ring.take(),
-        slot.committed_tokens.len(),
-    );
-    slot.pending_draft.clear();
-    let mut sampling = slot.job.req.sampling.clone();
-    sampling.seed = Some(slot.sampler.rng_state());
-    let (rem, can_batch, cancel) = (
-        slot.remaining_tokens(),
-        rt.max_batch_size > 1,
-        slot.job.req.cancel.clone(),
-    );
-    let res = run_decode_loop_yieldable(
-        &rt.backend,
-        &rt.model,
-        Some(df),
-        Some(&mut ring),
-        None,
-        None,
-        &mut slot.cache,
-        &sampling,
-        &mut slot.sampler,
-        slot.next_input_token,
-        None,
-        rem,
-        &mut slot.committed_tokens,
-        |tok| slot.emitter.push_token(&rt.tokenizer, tok),
-        || cancel.is_cancelled(),
-        || can_batch && rt.pending_chats.load(Ordering::Acquire) > 0,
-    );
-    oxil_backend::oxil_metal::clear_transient_residency();
-    match res {
-        Ok(out) => {
-            if let Some(s) = out.prng_state {
-                slot.sampler.set_rng_state(s);
-            }
-            if let Some(stats) = out.stats {
-                slot.mtp_stats = Some(stats);
-            }
-            if out.yielded
-                && slot.remaining_tokens() > 0
-                && !slot.is_cancelled()
-                && slot.emitter.finish_reason.is_none()
-            {
-                slot.next_input_token = out.next_input_token;
-                slot.dflash_ring = Some(ring);
-                return Some(slot);
-            }
-            drop(ring);
-            finalize_slot(rt, slot, false);
-            None
-        }
-        Err(err) => {
-            drop(ring);
-            let tx = slot.job.events_tx;
-            drop(slot.cache);
-            drop(slot.active_guard);
-            drop(slot.inflight_guard);
-            let _ = tx.send(GenerationEvent::Error(err));
-            None
-        }
-    }
 }
 
 fn step_active_batch(

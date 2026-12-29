@@ -144,6 +144,29 @@ pub struct PreadFile {
 }
 
 impl PreadFile {
+    /// Opens `path` read-only for lock-free POSIX `pread` with zero virtual-memory mapping.
+    pub fn open(path: &Path) -> Result<Self, ModelError> {
+        let file = File::open(path).map_err(|source| ModelError::ConfigIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let len_u64 = file
+            .metadata()
+            .map_err(|source| ModelError::ConfigIo {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .len();
+        let len = usize::try_from(len_u64).map_err(|_| {
+            ModelError::InvalidShape(format!("file size {len_u64} overflows usize"))
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            len,
+        })
+    }
+
     /// Returns the total length in bytes of the backing file.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -221,6 +244,12 @@ impl SafetensorsMmap {
     /// Iterates over all tensor keys in this shard.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
+    }
+
+    /// Returns the entire mapped shard byte slice.
+    #[must_use]
+    pub(crate) fn file_bytes(&self) -> &[u8] {
+        self.file.as_bytes()
     }
 
     /// Returns the raw zero-copy byte slice backing `key`.

@@ -89,6 +89,8 @@ void pin_lin(const DFlashLinearDesc& l) {
   if (l.kind == 1u && l.bits > 0u) {
     pin_raw(l.s_buf);
     pin_raw(l.b_buf);
+  } else if (l.kind == 6u) {
+    pin_raw(l.s_buf);
   } else if (l.kind >= 2u) {
     pin_raw(l.rscale_buf);
     pin_raw(l.isign_buf);

@@ -468,6 +468,21 @@ fn apply_chain_token(
             return EmitVerdict::RejectAndSubstitute(sub, keep && slot.remaining_tokens() > 0);
         }
     }
+    if slot
+        .think_loop_guard
+        .observe(cand, slot.emitter.is_in_think())
+        && slot.remaining_tokens() > 1
+        && let Some(sub) = tokenizer.think_close_id()
+    {
+        tracing::warn!(
+            req_id = slot.job.req.id.0,
+            completion_tokens = slot.emitter.completion_tokens,
+            "recovered from <think> repetition loop on speculative batched turn"
+        );
+        slot.sampler.record_external_token(sub);
+        let keep = slot.emitter.push_token(tokenizer, sub);
+        return EmitVerdict::RejectAndSubstitute(sub, keep && slot.remaining_tokens() > 0);
+    }
     if slot.sampler.params().has_presence_penalty() {
         slot.sampler.record_external_token(cand);
     }

@@ -14,6 +14,7 @@ use crate::mmap_weights::{
     MmapQuantizedTable, gather_sharded_rows_shaped, try_gather_sharded_rows_inline_u16,
 };
 use crate::qwen4::ple_config::ResolvedPleBacking;
+use crate::qwen4::ple_gguf::MmapGgufPleTable;
 use crate::qwen4::ple_ram::{lookup_ram, lookup_ram_inline_u16};
 use crate::row_cache::{QuantizedRowCache, RowCacheStats};
 use crate::weights::{EmbeddingWeights, WeightStore};
@@ -42,6 +43,10 @@ pub(super) enum PleBacking {
         tables: Vec<MmapVqTable>,
         cache: Mutex<QuantizedRowCache>,
         per_head_layout: bool,
+    },
+    MmapGguf {
+        table: Box<MmapGgufPleTable>,
+        cache: Mutex<QuantizedRowCache>,
     },
 }
 
@@ -190,16 +195,20 @@ impl PleBacking {
     pub(super) const fn is_mmap(&self) -> bool {
         matches!(
             self,
-            Self::Mmap { .. } | Self::MmapFitq { .. } | Self::MmapVq { .. }
+            Self::Mmap { .. } | Self::MmapFitq { .. } | Self::MmapVq { .. } | Self::MmapGguf { .. }
         )
     }
 
     pub(super) fn total_rows(&self) -> usize {
+        if let Self::MmapGguf { table, .. } = self {
+            return table.num_rows();
+        }
         let offsets = match self {
             Self::Ram { shard_offsets, .. }
             | Self::Mmap { shard_offsets, .. }
             | Self::MmapFitq { shard_offsets, .. }
             | Self::MmapVq { shard_offsets, .. } => shard_offsets,
+            Self::MmapGguf { .. } => return 0,
         };
         offsets.last().copied().unwrap_or(0)
     }
@@ -235,7 +244,8 @@ impl PleBacking {
             Self::Ram { .. } => None,
             Self::Mmap { cache, .. }
             | Self::MmapFitq { cache, .. }
-            | Self::MmapVq { cache, .. } => {
+            | Self::MmapVq { cache, .. }
+            | Self::MmapGguf { cache, .. } => {
                 let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 Some(guard.stats())
             }
@@ -253,7 +263,7 @@ impl PleBacking {
         ple_embed_dim: usize,
     ) -> Result<Option<(Vec<u16>, bool)>, ModelError> {
         let max_inline = match self {
-            Self::Ram { .. } => 512,
+            Self::Ram { .. } | Self::MmapGguf { .. } => 512,
             Self::Mmap { .. } | Self::MmapVq { .. } => 32,
             Self::MmapFitq { .. } => 0,
         };
@@ -303,6 +313,11 @@ impl PleBacking {
                     Some(&mut guard),
                     expected_elems,
                 )?))
+            }
+            Self::MmapGguf { table, cache } => {
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                let bf16 = table.gather_inline_bf16(flat_ids, &mut guard, expected_elems)?;
+                Ok(Some((bf16, false)))
             }
         }
     }
@@ -392,6 +407,10 @@ impl PleBacking {
                     Some(&mut guard),
                     Some(&shape),
                 )
+            }
+            Self::MmapGguf { table, cache } => {
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                table.gather_tensor(backend, flat_ids, &mut guard, seq_len, ple_embed_dim)
             }
         }
     }

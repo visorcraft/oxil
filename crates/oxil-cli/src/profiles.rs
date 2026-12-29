@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::process::Command;
 
 use crate::discover::{
     list_dflash_checkpoints, list_mistral5_checkpoints, list_qwen4_checkpoints, sysctl_string,
@@ -696,6 +697,92 @@ fn prompt_opt_in_updates() -> Option<bool> {
     parse_opt_in_updates_input(bytes_read, &line)
 }
 
+/// Parses macOS `vm_stat` output using the same formula as `OxilContext::free_ram_headroom_bytes`
+/// (`total - (wired + compressor + (anonymous - purgeable)) * page_size`).
+#[must_use]
+pub fn parse_vm_stat_available_bytes(total_ram: u64, vm_stat_out: &str) -> Option<u64> {
+    if total_ram == 0 {
+        return None;
+    }
+    let mut page_sz = 16_384u64;
+    let mut wired = None;
+    let mut compressor = None;
+    let mut anon = None;
+    let mut purgeable = 0u64;
+    for line in vm_stat_out.lines() {
+        if let Some(rest) = line.split("page size of ").nth(1)
+            && let Some(sz) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            && sz > 0
+        {
+            page_sz = sz;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(pages) = val.trim().trim_end_matches('.').parse::<u64>().ok() else {
+            continue;
+        };
+        match key.trim() {
+            "Pages wired down" => wired = Some(pages),
+            "Pages occupied by compressor" => compressor = Some(pages),
+            "Anonymous pages" => anon = Some(pages),
+            "Pages purgeable" => purgeable = pages,
+            _ => {}
+        }
+    }
+    let non_purge_anon = anon?.saturating_sub(purgeable);
+    let unavail = wired?
+        .saturating_add(compressor?)
+        .saturating_add(non_purge_anon)
+        .saturating_mul(page_sz);
+    Some(total_ram.saturating_sub(unavail).max(1))
+}
+
+/// Reads live available unified RAM headroom on macOS via `vm_stat`.
+#[must_use]
+pub fn live_available_ram_bytes(total_ram: u64) -> Option<u64> {
+    let out = Command::new("/usr/bin/vm_stat").output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .and_then(|s| parse_vm_stat_available_bytes(total_ram, &s))
+}
+
+/// Reads macOS kernel VM pressure (`1` = normal, `2` = warn, `4` = critical).
+#[must_use]
+pub fn live_vm_pressure_level() -> Option<u32> {
+    sysctl_string("kern.memorystatus_vm_pressure_level")?
+        .trim()
+        .parse()
+        .ok()
+}
+
 #[cfg(test)]
 #[path = "profiles_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod vm_stat_tests {
+    use super::parse_vm_stat_available_bytes;
+
+    #[test]
+    fn parses_macos_vm_stat_headroom_accurately() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let sample = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages wired down:                             262144.
+Pages purgeable:                              131072.
+Anonymous pages:                             1179648.
+Pages occupied by compressor:                 131072.
+";
+        // unavail = (262144 + 131072 + (1179648 - 131072)) * 16384 = 1441792 * 16384 = 22 GiB
+        // 48 GiB - 22 GiB = 26 GiB available!
+        assert_eq!(
+            parse_vm_stat_available_bytes(48 * GIB, sample),
+            Some(26 * GIB)
+        );
+    }
+}

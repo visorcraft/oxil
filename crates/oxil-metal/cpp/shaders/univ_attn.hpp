@@ -210,7 +210,7 @@ kernel void univ_flash_attn_split(
 
   const device OxilBfT* q_ptr = univ_q_row_ptr(q_buf, tok, qh, kvh, gqa, p);
   const float q_scale = p.attn_scale * kLog2E;
-  float qv[8];
+  float qv[16];
   for (uint b = 0u; b < n_blks; ++b) qv[b] = bf_ld(q_ptr[b * 32u + lane]) * q_scale;
 
   const size_t kv_head_bytes = size_t(univ_kv_head_bytes(D, p.kv_mode));
@@ -221,7 +221,7 @@ kernel void univ_flash_attn_split(
 
   float m_ref = -1e30f;
   float l_i = 0.0f;
-  float acc[8];
+  float acc[16];
   for (uint b = 0u; b < n_blks; ++b) acc[b] = 0.0f;
 
   const uint fast_end = (p.tree_active != 0u) ? metal::min(s_end, p.pos_base) : s_end;
@@ -256,9 +256,9 @@ kernel void univ_flash_attn_split(
   }
 
   threadgroup float tg_m[4], tg_l[4];
-  threadgroup float tg_o[4 * 256];
+  threadgroup float tg_o[4 * 512];
   if (lane == 0u) { tg_m[sg] = (m_ref <= -1e29f) ? -1e30f : (m_ref * kLn2); tg_l[sg] = l_i; }
-  for (uint b = 0u; b < n_blks; ++b) tg_o[sg * 256u + b * 32u + lane] = acc[b];
+  for (uint b = 0u; b < n_blks; ++b) tg_o[sg * 512u + b * 32u + lane] = acc[b];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sg == 0u) {
@@ -275,8 +275,8 @@ kernel void univ_flash_attn_split(
       device OxilBfT* dst = direct_out + out_off;
       for (uint b = 0u; b < n_blks; ++b) {
         const uint d = b * 32u + lane;
-        const float sv = w[0] * tg_o[0u * 256u + d] + w[1] * tg_o[1u * 256u + d]
-                       + w[2] * tg_o[2u * 256u + d] + w[3] * tg_o[3u * 256u + d];
+        const float sv = w[0] * tg_o[0u * 512u + d] + w[1] * tg_o[1u * 512u + d]
+                       + w[2] * tg_o[2u * 512u + d] + w[3] * tg_o[3u * 512u + d];
         dst[d] = oxil_attn_out_st(sv * inv_l, attn_gate, out_off + size_t(d), p.has_attn_gate);
       }
     } else {
@@ -285,8 +285,8 @@ kernel void univ_flash_attn_split(
       device float* dst = partial_out + base_idx * size_t(D);
       for (uint b = 0u; b < n_blks; ++b) {
         const uint d = b * 32u + lane;
-        dst[d] = w[0] * tg_o[0u * 256u + d] + w[1] * tg_o[1u * 256u + d]
-               + w[2] * tg_o[2u * 256u + d] + w[3] * tg_o[3u * 256u + d];
+        dst[d] = w[0] * tg_o[0u * 512u + d] + w[1] * tg_o[1u * 512u + d]
+               + w[2] * tg_o[2u * 512u + d] + w[3] * tg_o[3u * 512u + d];
       }
     }
   }
@@ -315,7 +315,7 @@ kernel void univ_flash_attn_reduce(
     if (partial_l[head_base + s] > 0.0f) sm = metal::max(sm, partial_m[head_base + s]);
   }
   float sl = 0.0f;
-  float acc[8];
+  float acc[16];
   for (uint b = 0u; b < n_blks; ++b) acc[b] = 0.0f;
   if (sm > -1e29f) {
     for (uint s = sg; s < p.num_splits; s += 4u) {
@@ -329,9 +329,9 @@ kernel void univ_flash_attn_reduce(
     }
   }
   threadgroup float tg_m[4], tg_l[4];
-  threadgroup float tg_o[4 * 256];
+  threadgroup float tg_o[4 * 512];
   if (lane == 0u) { tg_m[sg] = sm; tg_l[sg] = sl; }
-  for (uint b = 0u; b < n_blks; ++b) tg_o[sg * 256u + b * 32u + lane] = acc[b];
+  for (uint b = 0u; b < n_blks; ++b) tg_o[sg * 512u + b * 32u + lane] = acc[b];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sg == 0u) {
@@ -347,8 +347,8 @@ kernel void univ_flash_attn_reduce(
     device OxilBfT* dst = direct_out + out_off;
     for (uint b = 0u; b < n_blks; ++b) {
       const uint d = b * 32u + lane;
-      const float sv = w[0] * tg_o[0u * 256u + d] + w[1] * tg_o[1u * 256u + d]
-                     + w[2] * tg_o[2u * 256u + d] + w[3] * tg_o[3u * 256u + d];
+      const float sv = w[0] * tg_o[0u * 512u + d] + w[1] * tg_o[1u * 512u + d]
+                     + w[2] * tg_o[2u * 512u + d] + w[3] * tg_o[3u * 512u + d];
       dst[d] = oxil_attn_out_st(sv * inv_l, attn_gate, out_off + size_t(d), p.has_attn_gate);
     }
   }

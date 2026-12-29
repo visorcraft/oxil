@@ -1,4 +1,5 @@
 #import "oxil_qwen4_prefill.hpp"
+#import "oxil_qwen4_ggml.hpp"
 #import "oxil_attn_nax.hpp"
 #import "oxil_qgemm.hpp"
 #import "oxil_qgemm_a9_reg.hpp"
@@ -69,6 +70,10 @@ void encode_q4_embed_prefill(
     OxilCommandStream& stream, const Qwen4PlanDesc& plan,
     const BufRef& tok_ids_shared, std::uint32_t M, const BufRef& hyper_out) {
   const bool f16 = plan.act_is_f16;
+  if (plan.embed_tokens.kind == 6u) {
+    encode_q4_ggml_embed_buf(stream, plan.embed_tokens, tok_ids_shared, M, plan.hidden_size, plan.hc_count, hyper_out, f16);
+    return;
+  }
   Q4EmbedBufParams ep{M, plan.hidden_size, plan.hc_count, plan.embed_tokens.bits,
       plan.embed_tokens.group_size, plan.embed_tokens.is_f16 ? 1u : 0u, 0u, 0u};
   const BufRef w{plan.embed_tokens.w_buf, plan.embed_tokens.w_off, 0};
@@ -393,6 +398,10 @@ void encode_q4_moe_prefill(
     OxilCommandStream& stream, OxilArena& arena, const Qwen4PlanDesc& plan,
     const Qwen4LayerDesc& ly, const Qwen4PrefillScratch& psc, std::uint32_t M) {
   if (M == 1u) { encode_q4_moe_block(stream, arena, plan, ly, psc.l1_sc, 1u); return; }
+  if (ly.moe.rt_gate_up.kind == 6u || ly.moe.rt_down.kind == 6u) {
+    encode_q4_ggml_moe_prefill(stream, arena, plan, ly, psc, M);
+    return;
+  }
   const auto& m = ly.moe;
   const std::uint32_t H = plan.hidden_size, NI = m.intermediate_size, sh_ni = m.sh_gate_up.out_features / 2u;
   const bool f16 = plan.act_is_f16;

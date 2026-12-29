@@ -1,4 +1,5 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_qwen4_ggml.hpp"
 #import "oxil_nax_reg.hpp"
 #import "oxil_qgemm.hpp"
 #import "oxil_qgemm_a9_reg.hpp"
@@ -117,6 +118,7 @@ void encode_q4_linear(
     bool reuse_prescaled,
     std::uint32_t y_stride,
     std::uint32_t y_col_off) {
+  if (lin.kind == 6u) { encode_q4_ggml_linear(stream, arena, lin, x, y, m, x_is_f16, y_is_f16); return; }
   if (lin.kind == 2u || lin.kind == 3u) {
     encode_q4_fitq_linear(stream, lin, x, y, m, sc.fitq_x_rot, sc.fitq_partial, x_is_f16, y_is_f16);
     return;
@@ -490,6 +492,7 @@ void encode_q4_moe_block(
     const Qwen4ScratchRefs& sc,
     std::uint32_t L) {
   const auto& m = ly.moe;
+  if (m.rt_gate_up.kind == 6u || m.rt_down.kind == 6u) { encode_q4_ggml_moe_block(stream, arena, plan, ly, sc, L); return; }
   if (m.rt_gate_up.kind == 2u || m.rt_down.kind == 2u) {
     encode_q4_fitq_moe_block(stream, arena, plan, ly, sc, L);
     return;

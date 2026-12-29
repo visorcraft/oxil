@@ -5,16 +5,20 @@
 //!    long-context prefill chunks from starving active decoding streams down to `< 1 tok/s`).
 //! 3. Warm `DFlashKvRing` handoff & conservative cold-batch `accept_ema` seeding.
 
+use std::sync::atomic::Ordering;
+
 use oxil_backend::{ComputeBackend, TokenId};
 use oxil_kv::ChunkReuseMode;
-use oxil_models::{ChunkedPrefillDone, ChunkedPrefillDriver, DFlashKvRing};
+use oxil_models::{ChunkedPrefillDone, ChunkedPrefillDriver, DFlashKvRing, Qwen4Tokenizer};
 
+use crate::batch_slot::{ActiveSlot, finalize_slot};
 use crate::batch_spec::sync_or_init_dflash_ring;
+use crate::decode_dispatch::run_decode_loop_yieldable;
 use crate::hot_pool::PoolDecision;
 use crate::hot_prefill::planned_ssd_prefix_tokens;
 use crate::runtime::WorkerRuntime;
 use crate::telemetry::CacheSummary;
-use crate::types::EngineError;
+use crate::types::{EngineError, GenerationEvent};
 use crate::worker::WorkerJob;
 
 /// Number of decode steps executed per prefill micro-chunk while at least one stream is decoding
@@ -294,6 +298,162 @@ pub(crate) fn rough_prompt_tokens_estimate(job: &WorkerJob, max_ctx: usize) -> u
         .map(|m| m.content.len() + m.reasoning_content.as_deref().map_or(0, str::len))
         .sum();
     (chars / 3).saturating_add(64).min(max_ctx)
+}
+
+/// Checks for premature bare EOS on tool turns or `<think>` repetition loops on a batched slot,
+/// substituting a recovery bridge (`</think>` or `\n`) with zero KV rollback.
+pub(crate) fn try_recover_batched_token(
+    tokenizer: &Qwen4Tokenizer,
+    slot: &mut ActiveSlot,
+    sampled: TokenId,
+) -> Option<bool> {
+    if !slot.job.req.tools.is_empty()
+        && tokenizer.is_eos(sampled)
+        && !slot.emitter.has_visible_output_or_tool()
+        && !slot.did_empty_eos_recovery
+        && slot.remaining_tokens() > 1
+    {
+        slot.did_empty_eos_recovery = true;
+        slot.sampler.unrecord_token(sampled);
+        let bridge = if slot.emitter.is_in_think() {
+            tokenizer.think_close_id()
+        } else {
+            tokenizer.encode_segment("\n", false).first().copied()
+        };
+        if let Some(emit_tok) = bridge {
+            slot.exclude_eos_next_step = true;
+            tracing::warn!(
+                req_id = slot.job.req.id.0,
+                was_in_think = slot.emitter.is_in_think(),
+                "recovered from premature empty EOS on batched tool-enabled turn"
+            );
+            slot.sampler.record_external_token(emit_tok);
+            slot.next_input_token = emit_tok;
+            let keep = slot.emitter.push_token(tokenizer, emit_tok);
+            return Some(keep && slot.remaining_tokens() > 0);
+        }
+    }
+
+    if slot
+        .think_loop_guard
+        .observe(sampled, slot.emitter.is_in_think())
+        && slot.remaining_tokens() > 1
+        && let Some(close_tok) = tokenizer.think_close_id()
+    {
+        slot.sampler.unrecord_token(sampled);
+        slot.sampler.record_external_token(close_tok);
+        slot.next_input_token = close_tok;
+        tracing::warn!(
+            req_id = slot.job.req.id.0,
+            completion_tokens = slot.emitter.completion_tokens,
+            "recovered from <think> repetition loop on batched turn"
+        );
+        return Some(slot.emitter.push_token(tokenizer, close_tok) && slot.remaining_tokens() > 0);
+    }
+
+    None
+}
+
+/// Runs a lone active batch slot on the fast `B == 1` `DFlash2` yieldable loop, preserving
+/// `<think>` repetition-loop protection and clean re-promotion if a concurrent peer arrives.
+pub(crate) fn run_demoted_dflash_slot(
+    rt: &mut WorkerRuntime,
+    mut slot: ActiveSlot,
+) -> Option<ActiveSlot> {
+    let df = rt.dflash.as_ref()?;
+    let mut ring = crate::batch_spec::take_synced_dflash_ring(
+        df,
+        slot.dflash_ring.take(),
+        slot.committed_tokens.len(),
+    );
+    slot.pending_draft.clear();
+    let mut sampling = slot.job.req.sampling.clone();
+    sampling.seed = Some(slot.sampler.rng_state());
+    let (rem, can_batch, cancel) = (
+        slot.remaining_tokens(),
+        rt.max_batch_size > 1,
+        slot.job.req.cancel.clone(),
+    );
+    let mut think_loop_hit = false;
+    let res = run_decode_loop_yieldable(
+        &rt.backend,
+        &rt.model,
+        Some(df),
+        Some(&mut ring),
+        None,
+        None,
+        &mut slot.cache,
+        &sampling,
+        &mut slot.sampler,
+        slot.next_input_token,
+        None,
+        rem,
+        &mut slot.committed_tokens,
+        |tok| {
+            let keep = slot.emitter.push_token(&rt.tokenizer, tok);
+            if keep
+                && slot
+                    .think_loop_guard
+                    .observe(tok, slot.emitter.is_in_think())
+            {
+                think_loop_hit = true;
+                return false;
+            }
+            keep
+        },
+        || cancel.is_cancelled(),
+        || can_batch && rt.pending_chats.load(Ordering::Acquire) > 0,
+    );
+    oxil_backend::oxil_metal::clear_transient_residency();
+    match res {
+        Ok(out) => {
+            if let Some(s) = out.prng_state {
+                slot.sampler.set_rng_state(s);
+            }
+            if let Some(stats) = out.stats {
+                slot.mtp_stats = Some(stats);
+            }
+            if think_loop_hit
+                && slot.remaining_tokens() > 1
+                && !slot.is_cancelled()
+                && let Some(close_tok) = rt.tokenizer.think_close_id()
+            {
+                slot.did_empty_eos_recovery = true;
+                slot.sampler.record_external_token(close_tok);
+                tracing::warn!(
+                    req_id = slot.job.req.id.0,
+                    "recovered from <think> loop on demoted DFlash2 turn"
+                );
+                if slot.emitter.push_token(&rt.tokenizer, close_tok) && slot.remaining_tokens() > 0
+                {
+                    slot.next_input_token = close_tok;
+                    drop(ring);
+                    return Some(slot);
+                }
+            }
+            if out.yielded
+                && slot.remaining_tokens() > 0
+                && !slot.is_cancelled()
+                && slot.emitter.finish_reason.is_none()
+            {
+                slot.next_input_token = out.next_input_token;
+                slot.dflash_ring = Some(ring);
+                return Some(slot);
+            }
+            drop(ring);
+            finalize_slot(rt, slot, false);
+            None
+        }
+        Err(err) => {
+            drop(ring);
+            let tx = slot.job.events_tx;
+            drop(slot.cache);
+            drop(slot.active_guard);
+            drop(slot.inflight_guard);
+            let _ = tx.send(GenerationEvent::Error(err));
+            None
+        }
+    }
 }
 
 #[cfg(test)]

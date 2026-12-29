@@ -106,6 +106,10 @@ fn apply_batch_step_preserves_row_alignment_after_early_eos() -> Result<(), oxil
         default_top_k: 0,
         default_min_p: 0.0,
         layer_schedule: Vec::new(),
+        enable_moe: false,
+        num_experts: 0,
+        top_k_experts: 0,
+        moe_intermediate_size: 0,
     };
 
     let (tx0, rx0) = mpsc::unbounded_channel();

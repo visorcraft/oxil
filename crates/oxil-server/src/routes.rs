@@ -446,7 +446,13 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         },
         version: env!("CARGO_PKG_VERSION"),
         mlx_version: state.mlx_version.clone(),
-        model_format: loaded_model.as_ref().map(|_| "mlx"),
+        model_format: loaded_model.as_ref().map(|_| {
+            if oxil_models::is_qwen4_gguf(&state.model_dir) {
+                "gguf"
+            } else {
+                "mlx"
+            }
+        }),
         loaded_model,
         mtp_loaded,
         dflash_loaded,

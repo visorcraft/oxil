@@ -45,6 +45,8 @@ struct UnivShardMeta {
   bool skip_nocopy = false;
 };
 
+}  // namespace
+
 struct UnivAlignedSlabAlloc {
   id<MTLBuffer> cur = nil;
   std::size_t cursor = 0u;
@@ -78,6 +80,8 @@ struct UnivAlignedSlabAlloc {
     return OxilArena::wrap(cur, off, nbytes);
   }
 };
+
+namespace {
 
 std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
   const std::size_t n = desc.shard_paths.size();
@@ -115,13 +119,20 @@ std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
     add_b(d.out_scale, std::uint64_t(d.rows) * 2ULL);
   };
   const std::uint64_t hb = std::uint64_t(desc.hidden_size) * 2ULL;
-  const std::uint64_t db = std::uint64_t(desc.head_dim) * 2ULL;
   add_l(desc.embed_tokens); add_b(desc.final_norm, hb); add_l(desc.lm_head);
   for (const auto& ld : desc.layers) {
+    const std::uint64_t ldb = std::uint64_t(ld.head_dim > 0u ? ld.head_dim : desc.head_dim) * 2ULL;
     add_b(ld.input_norm, hb); add_b(ld.post_attn_norm, hb); add_b(ld.pre_ffn_norm, hb);
-    add_b(ld.post_ffn_norm, hb); add_b(ld.q_norm, db); add_b(ld.k_norm, db);
+    add_b(ld.post_ffn_norm, hb); add_b(ld.q_norm, ldb); add_b(ld.k_norm, ldb);
+    add_b(ld.layer_scalar, 2ULL);
     add_l(ld.q_proj); add_l(ld.k_proj); add_l(ld.v_proj); add_l(ld.o_proj);
     add_l(ld.attn_gate_proj); add_l(ld.gate_proj); add_l(ld.up_proj); add_l(ld.down_proj);
+    if (ld.moe.enabled) {
+      add_l(ld.moe.router_proj); add_b(ld.moe.router_scale, hb);
+      add_b(ld.moe.per_expert_scale, std::uint64_t(ld.moe.num_experts) * 2ULL);
+      add_b(ld.moe.pre_ffn_norm_2, hb); add_b(ld.moe.post_ffn_norm_1, hb); add_b(ld.moe.post_ffn_norm_2, hb);
+      add_l(ld.moe.gate_exps); add_l(ld.moe.up_exps); add_l(ld.moe.gate_up_exps); add_l(ld.moe.down_exps);
+    }
   }
   if (desc.dflash.enabled) {
     const auto& d = desc.dflash;
@@ -315,8 +326,8 @@ void compile_univ_psos(UnivEngineImpl& eng) {
   const std::string ops_src = build_univ_ops_source(bf16_hw);
   eng.psos.embed = gp("univ_embed", ops_src, "univ_embed_tokens");
   eng.psos.rmsnorm = gp("univ_rmsnorm", ops_src, "univ_rmsnorm_or_res");
-  eng.psos.post_res_prenorm = gp("univ_post_res_prenorm_v3", ops_src, "univ_post_res_and_prenorm");
-  eng.psos.qk_prep = gp("univ_qk_prep_v4", ops_src, "univ_qk_prep_and_kv_write");
+  eng.psos.post_res_prenorm = gp("univ_post_res_prenorm_v4", ops_src, "univ_post_res_and_prenorm");
+  eng.psos.qk_prep = gp("univ_qk_prep_v5", ops_src, "univ_qk_prep_and_kv_write");
   eng.psos.gated_elem = gp("univ_gated_elem_v2", ops_src, "univ_gated_elem");
   eng.psos.tap_copy = gp("univ_tap_copy", ops_src, "univ_tap_copy");
   eng.psos.logits_f32 = gp("univ_logits_f32", ops_src, "univ_logits_to_f32");
@@ -324,12 +335,12 @@ void compile_univ_psos(UnivEngineImpl& eng) {
   eng.psos.kv_path_commit_indirect = gp("univ_kv_path_commit_ind_v1", ops_src, "univ_kv_path_commit_indirect");
 
   const std::string attn_src = build_univ_attn_source(bf16_hw);
-  eng.psos.attn_split = gp("univ_attn_split_v3", attn_src, "univ_flash_attn_split");
+  eng.psos.attn_split = gp("univ_attn_split_v4", attn_src, "univ_flash_attn_split");
   eng.psos.attn_gqa_m1 = gp("univ_attn_gqa_m1_v9", attn_src, "univ_flash_attn_gqa_m1");
   eng.psos.attn_mma = gp("univ_attn_mma_v5", attn_src, "univ_flash_attn_mma");
   eng.psos.attn_prefill = gp("univ_attn_prefill_v5", attn_src, "univ_flash_attn_prefill_bq64");
   eng.psos.attn_prefill_bq32 = gp("univ_attn_prefill_bq32_v3", attn_src, "univ_flash_attn_prefill_bq32");
-  eng.psos.attn_reduce = gp("univ_attn_reduce_v4", attn_src, "univ_flash_attn_reduce");
+  eng.psos.attn_reduce = gp("univ_attn_reduce_v5", attn_src, "univ_flash_attn_reduce");
   eng.psos.attn_plan_splits = gp("univ_attn_plan_splits_v1", attn_src, "oxil_attn_plan_splits");
   eng.psos.attn_gqa_m1_indirect = gp("univ_attn_gqa_m1_ind_v1", attn_src, "univ_flash_attn_gqa_m1_indirect");
   eng.psos.attn_reduce_indirect = gp("univ_attn_reduce_ind_v1", attn_src, "oxil_attn_reduce_indirect");
@@ -359,15 +370,17 @@ void compile_univ_psos(UnivEngineImpl& eng) {
       eng.psos.df_pair_scores = gp("univ_df_pair_scores_v2", df_src, "univ_df_pair_scores");
     }
   }
+  compile_univ_moe_psos(eng);
   univ_compile_ggml_embed_psos(eng);
   ctx.flush_binary_archive();
 }
 
 void UnivEngineImpl::ensure_attn_partials(std::uint32_t m, std::uint32_t splits, bool flat_target) {
   if (splits == 0u || (!flat_target && splits <= 1u)) return;
+  const std::uint32_t hd = std::max(head_dim, max_head_dim);
   if (attn_partial_out != nil && attn_partial_m != nil && attn_partial_l != nil) {
     if (flat_target) {
-      const std::size_t need_po = std::size_t(m) * num_heads * splits * head_dim * 4u;
+      const std::size_t need_po = std::size_t(m) * num_heads * splits * hd * 4u;
       const std::size_t need_ml = std::size_t(m) * num_heads * splits * 4u;
       if (attn_partial_out.length >= need_po && attn_partial_m.length >= need_ml) return;
     } else if (attn_partial_cap_m >= m && attn_partial_cap_splits >= splits) {
@@ -378,14 +391,14 @@ void UnivEngineImpl::ensure_attn_partials(std::uint32_t m, std::uint32_t splits,
   id<MTLDevice> dev = OxilContext::instance().device();
   std::size_t po_bytes = 0u, ml_bytes = 0u;
   if (flat_target) {
-    const std::size_t need_po = ((std::size_t(m) * num_heads * splits * head_dim * 4u) + 255u) & ~std::size_t(255u);
+    const std::size_t need_po = ((std::size_t(m) * num_heads * splits * hd * 4u) + 255u) & ~std::size_t(255u);
     const std::size_t need_ml = ((std::size_t(m) * num_heads * splits * 4u) + 255u) & ~std::size_t(255u);
     po_bytes = std::max<std::size_t>(attn_partial_out ? attn_partial_out.length : 0u, need_po);
     ml_bytes = std::max<std::size_t>(attn_partial_m ? attn_partial_m.length : 0u, need_ml);
   } else {
     const std::uint32_t cm = std::max(m, std::max(attn_partial_cap_m, 16u));
     const std::uint32_t cs = std::max(splits, std::max(attn_partial_cap_splits, 8u));
-    const std::size_t row_po = ((std::size_t(num_heads) * cs * head_dim * 4u) + 255u) & ~std::size_t(255u);
+    const std::size_t row_po = ((std::size_t(num_heads) * cs * hd * 4u) + 255u) & ~std::size_t(255u);
     const std::size_t row_ml = ((std::size_t(num_heads) * cs * 4u) + 255u) & ~std::size_t(255u);
     po_bytes = std::max<std::size_t>(attn_partial_out ? attn_partial_out.length : 0u, std::size_t(cm) * row_po);
     ml_bytes = std::max<std::size_t>(attn_partial_m ? attn_partial_m.length : 0u, std::size_t(cm) * row_ml);
@@ -536,8 +549,20 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     eng->lm_head = map_linear(*eng, eng->shards, slab, dev, desc.lm_head);
 
     eng->layers.reserve(desc.layers.size());
+    eng->max_head_dim = desc.head_dim;
+    eng->max_q_dim = desc.num_heads * desc.head_dim;
+    eng->max_kv_dim = desc.num_kv_heads * desc.head_dim;
     for (const auto& ld : desc.layers) {
       UnivGpuLayer gl;
+      gl.head_dim = (ld.head_dim > 0u) ? ld.head_dim : desc.head_dim;
+      gl.num_kv_heads = (ld.num_kv_heads > 0u) ? ld.num_kv_heads : desc.num_kv_heads;
+      gl.rotary_dim = ld.rotary_dim;
+      gl.v_norm_weightless = ld.v_norm_weightless;
+      gl.layer_scalar = univ_read_scalar_f32(eng->shards, ld.layer_scalar, 1.0f);
+      eng->max_head_dim = std::max(eng->max_head_dim, gl.head_dim);
+      eng->max_q_dim = std::max(eng->max_q_dim, desc.num_heads * gl.head_dim);
+      eng->max_kv_dim = std::max(eng->max_kv_dim, gl.num_kv_heads * gl.head_dim);
+      if (gl.head_dim != desc.head_dim || gl.num_kv_heads != desc.num_kv_heads) eng->has_hetero_kv = true;
       gl.input_norm = map_norm(eng->shards, slab, dev, ld.input_norm, desc.hidden_size);
       gl.post_attn_norm = map_norm(eng->shards, slab, dev, ld.post_attn_norm, desc.hidden_size);
       gl.pre_ffn_norm = map_norm(eng->shards, slab, dev, ld.pre_ffn_norm, desc.hidden_size);
@@ -545,11 +570,12 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       gl.q_proj = map_linear(*eng, eng->shards, slab, dev, ld.q_proj); gl.k_proj = map_linear(*eng, eng->shards, slab, dev, ld.k_proj);
       gl.v_proj = map_linear(*eng, eng->shards, slab, dev, ld.v_proj); gl.o_proj = map_linear(*eng, eng->shards, slab, dev, ld.o_proj);
       gl.attn_gate_proj = map_linear(*eng, eng->shards, slab, dev, ld.attn_gate_proj);
-      gl.q_norm = map_norm(eng->shards, slab, dev, ld.q_norm, desc.head_dim);
-      gl.k_norm = map_norm(eng->shards, slab, dev, ld.k_norm, desc.head_dim);
+      gl.q_norm = map_norm(eng->shards, slab, dev, ld.q_norm, gl.head_dim);
+      gl.k_norm = map_norm(eng->shards, slab, dev, ld.k_norm, gl.head_dim);
       gl.gate_proj = map_linear(*eng, eng->shards, slab, dev, ld.gate_proj);
       gl.up_proj = map_linear(*eng, eng->shards, slab, dev, ld.up_proj);
       gl.down_proj = map_linear(*eng, eng->shards, slab, dev, ld.down_proj);
+      univ_map_layer_moe(*eng, eng->shards, slab, dev, ld.moe, desc.hidden_size, gl.moe, &map_linear, &map_norm);
       gl.rope_theta = ld.rope_theta; gl.sliding_window = ld.sliding_window;
       gl.is_sliding = ld.is_sliding; gl.has_rope = ld.has_rope;
       if (gl.is_sliding) eng->has_sliding_layers = true;
@@ -641,10 +667,11 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       const std::uint64_t cap_toks = ly.is_sliding
           ? std::max<std::uint64_t>(1024ULL, std::uint64_t(ly.sliding_window) + eng->sliding_slack)
           : 4096ULL;
+      const std::uint64_t lhd = ly.head_dim;
       const std::uint64_t head_b = (eng->kv_mode == 0u || (ly.is_sliding && eng->kv_mode == 1u))
-          ? (std::uint64_t(eng->head_dim) * 2ULL)
-          : ((std::uint64_t(eng->head_dim) / 2ULL) + (std::uint64_t(eng->head_dim) / 32ULL) * 4ULL);
-      kv_floor_bytes += 2ULL * std::uint64_t(eng->num_kv_heads) * cap_toks * head_b;
+          ? (lhd * 2ULL)
+          : ((lhd / 2ULL) + (lhd / 32ULL) * 4ULL);
+      kv_floor_bytes += 2ULL * std::uint64_t(ly.num_kv_heads) * cap_toks * head_b;
     }
     const std::uint64_t extra_transient_bytes = estimate_universal_runtime_residency_bytes(
         eng->dflash.enabled, df_ring_bytes, kv_floor_bytes);

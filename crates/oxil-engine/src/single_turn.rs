@@ -253,6 +253,8 @@ pub(crate) fn run_single_turn(
         job.events_tx.clone(),
     );
     let keep_going = emitter.push_token(&rt.tokenizer, first_tok);
+    let mut think_loop_guard = crate::think_loop_guard::ThinkLoopGuard::new();
+    let _ = think_loop_guard.observe(first_tok, emitter.is_in_think());
     let remaining = max_tokens.saturating_sub(1);
     let t_dec = Instant::now();
     let can_batch = rt.max_batch_size > 1 && !has_mongrel_kv;
@@ -305,6 +307,7 @@ pub(crate) fn run_single_turn(
             batch_steps: 0,
             did_empty_eos_recovery: false,
             exclude_eos_next_step: false,
+            think_loop_guard,
             dflash_ring,
             accept_ema: 3.0,
             pending_draft: Vec::new(),
@@ -429,7 +432,6 @@ pub(crate) fn run_single_turn(
         let has_tools = !job.req.tools.is_empty();
         let mut spec_emitted = Vec::new();
         let mut empty_eos_triggered = false;
-        let mut think_loop_guard = crate::think_loop_guard::ThinkLoopGuard::new();
         let mut think_loop_triggered = false;
         let outcome = match run_decode_loop_yieldable(
             &rt.backend,
@@ -618,6 +620,7 @@ pub(crate) fn run_single_turn(
             batch_steps: 0,
             did_empty_eos_recovery: recovery_desynced,
             exclude_eos_next_step: false,
+            think_loop_guard,
             dflash_ring,
             accept_ema: 3.0,
             pending_draft: Vec::new(),

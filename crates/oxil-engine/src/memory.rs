@@ -439,6 +439,27 @@ pub fn default_memory_ceiling(physical_bytes: u64) -> ByteBudget {
     ByteBudget(ceiling)
 }
 
+/// Tightens [`default_memory_ceiling`] when other running apps already hold significant RAM at
+/// startup (`available_bytes` from `host_statistics64`; `0` = unavailable -> unchanged base).
+#[must_use]
+pub fn default_memory_ceiling_for_headroom(
+    physical_bytes: u64,
+    available_bytes: u64,
+) -> ByteBudget {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let base = default_memory_ceiling(physical_bytes);
+    if physical_bytes == 0 || available_bytes == 0 {
+        return base;
+    }
+    let reserve = if physical_bytes <= 12 * GIB {
+        (physical_bytes / 4).max(2 * GIB)
+    } else {
+        (physical_bytes / 12).clamp(3 * GIB, 6 * GIB)
+    };
+    let avail_cap = available_bytes.saturating_sub(reserve).max(4 * GIB);
+    ByteBudget(base.as_bytes().min(avail_cap))
+}
+
 /// Computes the default [`crate::hot_pool::HotSessionPool`] RAM budget scaled by unified RAM tier.
 ///
 /// Tightens the budget on 24–36 GiB Macs so hot session state + rewind checkpoints never crowd
@@ -720,5 +741,30 @@ mod tests {
         }
         assert_eq!(simulated_profile_ram_bytes(""), None);
         assert_eq!(simulated_profile_ram_bytes("unknown-tier"), None);
+    }
+
+    #[test]
+    fn auto_ceiling_tightens_when_other_apps_occupy_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Unavailable headroom (0) preserves static base ceiling.
+        assert_eq!(
+            default_memory_ceiling_for_headroom(48 * GIB, 0),
+            default_memory_ceiling(48 * GIB)
+        );
+        // Idle 48 GiB Mac (~45 GiB available): stays at full base ceiling (~40.8 GiB).
+        assert_eq!(
+            default_memory_ceiling_for_headroom(48 * GIB, 45 * GIB),
+            default_memory_ceiling(48 * GIB)
+        );
+        // Busy 48 GiB Mac with ~16 GiB held by browser/IDE (32 GiB available): tightens to 28 GiB!
+        assert_eq!(
+            default_memory_ceiling_for_headroom(48 * GIB, 32 * GIB),
+            ByteBudget(28 * GIB)
+        );
+        // Heavily loaded host never drops below the 4 GiB floor.
+        assert_eq!(
+            default_memory_ceiling_for_headroom(24 * GIB, 5 * GIB),
+            ByteBudget(4 * GIB)
+        );
     }
 }

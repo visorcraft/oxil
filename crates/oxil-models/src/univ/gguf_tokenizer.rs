@@ -31,9 +31,11 @@ fn select_pretokenizer(gf: &GgufFile, family: UnivFamily) -> PretokenizerKind {
         UnivFamily::MuseGlimmer | UnivFamily::Llama | UnivFamily::Mistral => {
             PretokenizerKind::O200k
         }
-        UnivFamily::Qwen2 | UnivFamily::Qwen3 | UnivFamily::Gemma2 | UnivFamily::Gemma3 => {
-            PretokenizerKind::Qwen4
-        }
+        UnivFamily::Qwen2
+        | UnivFamily::Qwen3
+        | UnivFamily::Gemma2
+        | UnivFamily::Gemma3
+        | UnivFamily::Gemma4 => PretokenizerKind::Qwen4,
     }
 }
 
@@ -56,6 +58,11 @@ fn looks_like_special_symbol(sym: &str) -> bool {
                 | "<eos>"
                 | "<end_of_turn>"
                 | "<start_of_turn>"
+                | "<turn|>"
+                | "<channel|>"
+                | "<tool|>"
+                | "<tool_call|>"
+                | "<tool_response|>"
                 | "<think>"
                 | "</think>"
                 | "<tool_call>"
