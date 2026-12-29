@@ -1,0 +1,416 @@
+//! Top-level MongrelKV page loader and hydrated plan types.
+
+use mongrelkv::{
+    HybridRecurrentQuant, MHSP_INDEXER_RING_ENTRIES, MongrelKvScope, PageFormat,
+    escape_standard_cache_salt, f32_to_bf16, f32_to_f16,
+};
+
+use crate::OxilMongrelKvError;
+use crate::arch::OxilTargetArchitecture;
+use crate::hydrate_hybrid::{hydrate_chsp_page, hydrate_mhsp_page};
+use crate::hydrate_io::load_file_bundle;
+use crate::hydrate_mkkv::hydrate_mkkv_pages;
+use crate::policy::MongrelKvServerConfig;
+use crate::request::MongrelKvPageSpec;
+
+/// Cryptographic prefix-cache isolation token attached to every hydrated MongrelKV session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheIsolationToken {
+    /// Canonical `mongrelkv:<sha256>` salt computed via [`mongrelkv::compute_prefix_cache_isolation_salt`].
+    pub salt: String,
+    /// Must bypass all standard prefix-cache lookups.
+    pub bypass_prefix_cache: bool,
+    /// Must skip inserting the resulting live session into standard prefix caches.
+    pub skip_cache_insert: bool,
+    /// Must skip recording chunks into persistent NVMe `HypicStore`.
+    pub skip_ssd_hypic: bool,
+}
+
+/// Escapes any standard request `cache_salt` attempting to spoof the reserved `mongrelkv:` prefix.
+#[must_use]
+pub fn escape_standard_cache_key(salt: &str) -> String {
+    escape_standard_cache_salt(salt)
+}
+
+/// Hydrated FP32 K/V tensors for one populated attention layer of a sparse `MKKV` prefix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseMkkvLayerHydration {
+    /// Zero-based decoder layer index.
+    pub layer_id: u16,
+    /// Per-head dimension.
+    pub head_dim: u16,
+    /// True for global full-attention layers, false for local SWA layers.
+    pub is_global: bool,
+    /// Dequantized (and RoPE-rebased when `pos_offset > 0`) keys in `[n_kv_heads, total_tokens, head_dim]` order.
+    pub k_h_t_d: Vec<f32>,
+    /// Dequantized values in `[n_kv_heads, total_tokens, head_dim]` order.
+    pub v_h_t_d: Vec<f32>,
+}
+
+/// Complete hydrated plan for one or more sparse `MKKV` v1/v2 pages targeting a `Universal` model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseMkkvHydration {
+    /// Canonical `MKKV` scope shared across all composed pages.
+    pub scope: MongrelKvScope,
+    /// Number of KV heads per layer.
+    pub n_kv_heads: u16,
+    /// Starting token position of the first page (`0` for standard prefix injection).
+    pub start_pos: u32,
+    /// Total tokens across all composed pages (`end_pos = start_pos + total_tokens`).
+    pub total_tokens: u32,
+    /// Populated layers (for `fa_5_11_17_23`, strictly `{5, 11, 17, 23}`).
+    pub layers: Vec<SparseMkkvLayerHydration>,
+    /// Sliding-window layers intentionally left completely empty / unpolluted.
+    pub unpopulated_swa_layers: Vec<u16>,
+    /// Number of prefix positions over which SWA layers must remain unpopulated (empty-SWA semantics).
+    pub swa_skip_tokens: u32,
+    /// Prefix-cache isolation token.
+    pub isolation: CacheIsolationToken,
+}
+
+/// Hydrated QSA full-attention layer state from a Qwen4 `MHSP` v1/v2 page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4QsaHydration {
+    /// Zero-based decoder layer index.
+    pub layer_id: u16,
+    /// True if this row is the auxiliary MTP attention layer (`layer_type == 3`).
+    pub is_mtp: bool,
+    /// Dequantized FP32 keys in OXIL's `[n_kv_heads, n_pos, head_dim]` layout.
+    pub k_h_t_d: Vec<f32>,
+    /// Dequantized FP32 values in OXIL's `[n_kv_heads, n_pos, head_dim]` layout.
+    pub v_h_t_d: Vec<f32>,
+    /// 64-entry raw QSA indexer ring `[64, idx_hd]` (if present in page).
+    pub indexer_ring: Option<Vec<f32>>,
+    /// Pooled QSA indexer keys `[n_pool, idx_hd]` (if present in page).
+    pub pooled_index_keys: Option<Vec<f32>>,
+    /// Pool compression stride (`idx_kpool`).
+    pub pool_stride: u32,
+    /// Complete pooled block count (`n_pos / pool_stride`).
+    pub n_pool: u32,
+}
+
+/// Hydrated GDN linear-attention layer state from a Qwen4 `MHSP` v1/v2 page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4GdnHydration {
+    /// Zero-based decoder layer index.
+    pub layer_id: u16,
+    /// Trailing `gdn_dconv - 1` causal conv frames `[gdn_dconv - 1, gdn_c]` (FP32).
+    pub conv_state: Option<Vec<f32>>,
+    /// FP32 recurrent delta-rule state `[gdn_nv, gdn_dv, gdn_dk]` (restored once from v2 disk-quant).
+    pub recurrent_state: Option<Vec<f32>>,
+}
+
+/// Complete hydrated state for a Qwen4 `MHSP` v1/v2 page ready for `Qwen4Cache` injection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4MhspHydration {
+    /// Wire version (`1` = FP32, `2` = disk-quantized recurrent state restored to FP32).
+    pub version: u16,
+    /// Disk recurrent quantization kind (`Fp32`, `Int8Group32`, or `Bf16`).
+    pub recurrent_quant: HybridRecurrentQuant,
+    /// Number of prefix tokens captured in this state page.
+    pub n_pos: u32,
+    /// Maximum context length recorded in the page envelope.
+    pub tmax: u32,
+    /// Number of QSA KV heads.
+    pub n_kv_heads: u32,
+    /// Per-head QSA dimension.
+    pub head_dim: u32,
+    /// QSA indexer head dimension.
+    pub idx_hd: u32,
+    /// Layer index owning the PLE dilated conv state.
+    pub ple_index: u32,
+    /// Hyper-connection stream count.
+    pub hc: u32,
+    /// Hidden width.
+    pub hidden: u32,
+    /// GDN conv dimension `2 * nk * dk + nv * dv`.
+    pub gdn_c: u32,
+    /// GDN causal conv kernel width.
+    pub gdn_dconv: u32,
+    /// GDN value head count.
+    pub gdn_nv: u32,
+    /// GDN value head dim.
+    pub gdn_dv: u32,
+    /// GDN key head dim.
+    pub gdn_dk: u32,
+    /// PLE conv kernel size.
+    pub ple_conv_k: u32,
+    /// PLE n-gram order.
+    pub ple_ngram: u32,
+    /// Hydrated QSA (and optional MTP) attention layers.
+    pub qsa_layers: Vec<Qwen4QsaHydration>,
+    /// Hydrated GDN recurrent layers.
+    pub gdn_layers: Vec<Qwen4GdnHydration>,
+    /// PLE dilated conv state `[(ple_conv_k - 1) * ple_ngram, hc * hidden]` (FP32).
+    pub ple_conv: Vec<f32>,
+    /// Trailing token history converted to `i64` for OXIL's `GdnLayerCache.ple_token_history`.
+    pub ple_token_history: Vec<i64>,
+    /// Final hidden state `[hc, hidden]` for MTP next-token seeding.
+    pub last_h_nextn: Vec<f32>,
+    /// Prefix-cache isolation token.
+    pub isolation: CacheIsolationToken,
+}
+
+/// Hydrated Mamba-2 SSM layer state from a Cascade 3 `CHSP` v1/v2 page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CascadeMambaHydration {
+    /// Zero-based Mamba-2 layer ordinal.
+    pub mamba_idx: usize,
+    /// Causal conv state `[ssm_conv_kernel - 1, conv_dim]` (FP32).
+    pub conv_state: Vec<f32>,
+    /// FP32 SSM recurrent state `[ssm_n_heads, ssm_head_dim, ssm_state_size]` (restored once from v2).
+    pub ssm_state: Vec<f32>,
+}
+
+/// Hydrated attention layer KV from a Cascade 3 `CHSP` v1/v2 page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CascadeAttnHydration {
+    /// Zero-based attention layer ordinal.
+    pub attn_idx: usize,
+    /// Dequantized FP32 keys in `[n_kv_heads, n_pos, head_dim]` order.
+    pub k_h_t_d: Vec<f32>,
+    /// Dequantized FP32 values in `[n_kv_heads, n_pos, head_dim]` order.
+    pub v_h_t_d: Vec<f32>,
+}
+
+/// Complete hydrated state for a Cascade 3 `CHSP` v1/v2 page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CascadeChspHydration {
+    /// Wire version (`1` = FP32, `2` = disk-quantized SSM restored to FP32).
+    pub version: u16,
+    /// Disk recurrent quantization kind (`Fp32`, `Int8Group32`, or `Bf16`).
+    pub recurrent_quant: HybridRecurrentQuant,
+    /// Number of prefix tokens captured in this state page.
+    pub n_pos: u32,
+    /// Maximum context length recorded in the page envelope.
+    pub tmax: u32,
+    /// Number of attention KV heads.
+    pub n_kv_heads: u32,
+    /// Attention per-head dimension.
+    pub head_dim: u32,
+    /// Rotated RoPE dims (`0` = pure NoPE, preserved verbatim).
+    pub rope_dim: u32,
+    /// Mamba-2 layers with FP32-restored SSM states.
+    pub mamba_layers: Vec<CascadeMambaHydration>,
+    /// Attention layers with FP32 dequantized KV.
+    pub attn_layers: Vec<CascadeAttnHydration>,
+    /// Final hidden state `[hidden]` (FP32).
+    pub last_hidden: Vec<f32>,
+    /// Prefix-cache isolation token.
+    pub isolation: CacheIsolationToken,
+}
+
+/// Unified hydrated prefix plan returned after all security, provenance, and geometry checks pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HydratedPrefixPlan {
+    /// Sparse (or multi-scope) `MKKV` v1/v2 attention KV hydration for `Universal` models.
+    SparseMkkv(SparseMkkvHydration),
+    /// Qwen4 `MHSP` v1/v2 hybrid recurrent + QSA hydration for `Qwen4` models.
+    Qwen4Mhsp(Box<Qwen4MhspHydration>),
+    /// Cascade 3 `CHSP` v1/v2 hybrid Mamba-2 + NoPE/attention hydration for `Cascade 3` models.
+    CascadeChsp(Box<CascadeChspHydration>),
+}
+
+impl HydratedPrefixPlan {
+    /// Returns the prefix-cache isolation token for this plan.
+    #[must_use]
+    pub const fn isolation(&self) -> &CacheIsolationToken {
+        match self {
+            Self::SparseMkkv(p) => &p.isolation,
+            Self::Qwen4Mhsp(p) => &p.isolation,
+            Self::CascadeChsp(p) => &p.isolation,
+        }
+    }
+
+    /// Number of prefix tokens injected by this plan.
+    #[must_use]
+    pub const fn prefix_tokens(&self) -> u32 {
+        match self {
+            Self::SparseMkkv(p) => p.total_tokens,
+            Self::Qwen4Mhsp(p) => p.n_pos,
+            Self::CascadeChsp(p) => p.n_pos,
+        }
+    }
+}
+
+/// Loads, confines, verifies, decodes, dequantizes, and (when needed) RoPE-rebases `specs`
+/// against `config` and `target`.
+pub fn load_and_hydrate_pages(
+    config: &MongrelKvServerConfig,
+    target: &OxilTargetArchitecture,
+    specs: &[MongrelKvPageSpec],
+    request_system_prompt_sha256: Option<&str>,
+) -> Result<HydratedPrefixPlan, OxilMongrelKvError> {
+    if specs.is_empty() {
+        return Err(OxilMongrelKvError::InvalidRequest(
+            "at least one MongrelKV page spec is required".into(),
+        ));
+    }
+    if specs.len() > config.max_pages_per_request {
+        return Err(OxilMongrelKvError::InvalidRequest(format!(
+            "requested {} pages exceeds max_pages_per_request ({})",
+            specs.len(),
+            config.max_pages_per_request
+        )));
+    }
+    let first = load_file_bundle(config, &specs[0])?;
+    let format = PageFormat::detect(&first.blob)?;
+    match format {
+        PageFormat::Mkkv => {
+            let OxilTargetArchitecture::Universal(univ) = target else {
+                return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
+                    "MKKV pages are unsupported on '{}' target (only Universal hybrid/attention models support MKKV)",
+                    target.label()
+                )));
+            };
+            let mut bundles = Vec::with_capacity(specs.len());
+            bundles.push(first);
+            for spec in &specs[1..] {
+                let b = load_file_bundle(config, spec)?;
+                let f = PageFormat::detect(&b.blob)?;
+                if f != PageFormat::Mkkv {
+                    return Err(OxilMongrelKvError::InvalidRequest(format!(
+                        "cannot mix {} page with MKKV in `mongrel_kv_pages`",
+                        f.as_str()
+                    )));
+                }
+                bundles.push(b);
+            }
+            hydrate_mkkv_pages(config, univ, specs, &bundles, request_system_prompt_sha256)
+        }
+        PageFormat::Mhsp => {
+            let OxilTargetArchitecture::Qwen4Moe(q4) = target else {
+                return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
+                    "MHSP Qwen4 hybrid-state pages are unsupported on '{}' target",
+                    target.label()
+                )));
+            };
+            validate_single_hybrid_spec(specs, "MHSP")?;
+            hydrate_mhsp_page(config, q4, &specs[0], &first, request_system_prompt_sha256)
+        }
+        PageFormat::Chsp => {
+            let OxilTargetArchitecture::Cascade3(c3) = target else {
+                return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
+                    "CHSP Cascade 3 Mamba-2 hybrid-state pages are unsupported on '{}' target",
+                    target.label()
+                )));
+            };
+            validate_single_hybrid_spec(specs, "CHSP")?;
+            hydrate_chsp_page(config, c3, &specs[0], &first, request_system_prompt_sha256)
+        }
+    }
+}
+
+fn validate_single_hybrid_spec(
+    specs: &[MongrelKvPageSpec],
+    label: &str,
+) -> Result<(), OxilMongrelKvError> {
+    if specs.len() > 1 {
+        return Err(OxilMongrelKvError::InvalidRequest(format!(
+            "{label} hybrid recurrent-state pages cannot be composed in multi-page `mongrel_kv_pages`"
+        )));
+    }
+    if let Some(off) = specs[0].pos_offset()
+        && off != 0
+    {
+        return Err(OxilMongrelKvError::Validation(format!(
+            "{label} hybrid recurrent-state pages require pos_offset=0 (got {off})"
+        )));
+    }
+    Ok(())
+}
+
+/// Extracts the `rem = n_pos % stride.max(1)` unpooled trailing raw indexer keys from a
+/// canonical 64-entry circular `MHSP` `indexer_ring` (`slot = (n_pos - rem + m) & 63`).
+pub fn extract_mhsp_raw_index_tail(
+    ring: &[f32],
+    n_pos: usize,
+    stride: usize,
+    idx_hd: usize,
+) -> Result<Vec<f32>, OxilMongrelKvError> {
+    let expected_ring = MHSP_INDEXER_RING_ENTRIES
+        .checked_mul(idx_hd)
+        .ok_or_else(|| OxilMongrelKvError::Validation("MHSP indexer ring size overflow".into()))?;
+    if ring.len() != expected_ring {
+        return Err(OxilMongrelKvError::Validation(format!(
+            "MHSP indexer ring length {} != expected {} ({MHSP_INDEXER_RING_ENTRIES} * {idx_hd})",
+            ring.len(),
+            expected_ring
+        )));
+    }
+    let eff_stride = stride.max(1);
+    let rem = n_pos % eff_stride;
+    let mut tail = vec![0.0_f32; rem.saturating_mul(idx_hd)];
+    let base_pos = n_pos - rem;
+    for m in 0..rem {
+        let slot = (base_pos + m) & (MHSP_INDEXER_RING_ENTRIES - 1);
+        let src = slot * idx_hd;
+        let dst = m * idx_hd;
+        tail[dst..dst + idx_hd].copy_from_slice(&ring[src..src + idx_hd]);
+    }
+    Ok(tail)
+}
+
+/// Returns the exact trailing `context_len = ngram_size.saturating_sub(1)` PLE token history
+/// expected by `PleLayer::compute_ngram_ids`, left-padded with `eos_token_id` when
+/// `tok_hist.len() < context_len`.
+#[must_use]
+pub fn trailing_ple_token_history(
+    tok_hist: &[i64],
+    ngram_size: usize,
+    eos_token_id: i64,
+) -> Vec<i64> {
+    let context_len = ngram_size.saturating_sub(1);
+    if context_len == 0 {
+        return Vec::new();
+    }
+    if tok_hist.len() >= context_len {
+        return tok_hist[tok_hist.len() - context_len..].to_vec();
+    }
+    let pad = context_len - tok_hist.len();
+    let mut out = Vec::with_capacity(context_len);
+    out.resize(pad, eos_token_id);
+    out.extend_from_slice(tok_hist);
+    out
+}
+
+/// Converts finite FP32 values into little-endian `F16` (`act_is_f16 == true`) or `BF16`
+/// bytes, failing closed on any non-finite input OR narrowing overflow into `±Inf`/`NaN`.
+pub fn f32_to_act_bytes_checked(
+    values: &[f32],
+    act_is_f16: bool,
+) -> Result<Vec<u8>, OxilMongrelKvError> {
+    let mut raw = Vec::with_capacity(values.len().saturating_mul(2));
+    if act_is_f16 {
+        for (i, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "non-finite FP32 value at index {i} before FP16 narrowing"
+                )));
+            }
+            let bits = f32_to_f16(v);
+            if (bits & 0x7C00) == 0x7C00 {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "FP32 value {v} at index {i} overflows FP16 finite range"
+                )));
+            }
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+    } else {
+        for (i, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "non-finite FP32 value at index {i} before BF16 narrowing"
+                )));
+            }
+            let bits = f32_to_bf16(v);
+            if (bits & 0x7F80) == 0x7F80 {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "FP32 value {v} at index {i} overflows BF16 finite range"
+                )));
+            }
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+    Ok(raw)
+}

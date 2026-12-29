@@ -117,6 +117,8 @@ pub struct LoadedModelInfo {
     pub max_batch_size: usize,
     /// Startup load + `Quest` shader warmup duration in seconds.
     pub load_secs: f64,
+    /// Canonical `Qwen4` geometry descriptor used for fail-closed `MHSP` page validation.
+    pub qwen4_geometry: Option<oxil_mongrelkv::Qwen4TargetGeometry>,
 }
 
 /// High-level chat generation request submitted by `OpenAI` or Anthropic handlers.
@@ -139,6 +141,8 @@ pub struct ChatInferenceRequest {
     pub sampling: SamplingParams,
     /// Optional structured output constraint (`json_object`, `json_schema`, or forced `<tool_call>`).
     pub constraint: Option<StructuredOutputConstraint>,
+    /// Optional validated MongrelKV prefix hydration plan (`None` = standard zero-overhead path).
+    pub mongrel_kv: Option<oxil_mongrelkv::HydratedPrefixPlan>,
     /// Cooperative cancellation token triggered on HTTP disconnect.
     pub cancel: CancellationToken,
 }
@@ -241,6 +245,15 @@ pub enum EngineError {
     /// Malformed or semantically invalid client request (HTTP 400).
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    /// Malformed or rejected client request carrying an explicit machine-readable error code (HTTP 400).
+    #[error("{message}")]
+    CodedInvalidRequest {
+        /// Stable machine-readable error code for JSON error envelopes.
+        code: &'static str,
+        /// Human-readable diagnostic message.
+        message: String,
+    },
 
     /// Request was cancelled by client disconnect or model unload.
     #[error("request {0:?} cancelled")]

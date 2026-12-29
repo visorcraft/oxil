@@ -241,6 +241,7 @@ pub(crate) fn init_runtime(
         decode_backend,
         max_batch_size,
         load_secs: t0.elapsed().as_secs_f64(),
+        qwen4_geometry: Some(model.mongrelkv_geometry()),
     };
     let runtime = WorkerRuntime {
         backend,

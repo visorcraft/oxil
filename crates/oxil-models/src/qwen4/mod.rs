@@ -34,6 +34,7 @@ mod hypic_ops;
 mod hypic_probe;
 mod hypic_stream;
 mod moe;
+mod mongrelkv;
 mod mrope;
 mod mtp;
 mod mtp_decode;
@@ -93,6 +94,10 @@ pub use direct_batch::{BatchDecodeOut, BatchLogitsMode, DIRECT_BATCH_MAX_STREAMS
 pub use hot_mtp::{HotMtpSnap, HotMtpState};
 pub use hot_snap::HotSessionSnapshot;
 pub use hypic::{HypicPrefillReport, HypicRecordStats};
+pub use mongrelkv::{
+    hydrate_qwen4_cache_from_mhsp, prefill_qwen4_from_mhsp, qwen4_target_geometry,
+    scrub_qwen4_cache,
+};
 pub use mrope::{
     MropePositions, VisualGrid, build_mrope_positions, compute_interleaved_mrope_cos_sin,
 };

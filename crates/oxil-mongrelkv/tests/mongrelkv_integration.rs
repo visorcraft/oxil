@@ -1,0 +1,2085 @@
+//! End-to-end conformance, security, architecture, pool, prefix-cache isolation, and Axum
+//! HTTP integration tests for `oxil-mongrelkv`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use mongrelkv::{
+    BaseFingerprint, CascadeStatePage, KvQuantKind, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN,
+    MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_KV,
+    MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope, Qwen4StatePage, RopeStyle,
+    encode_mkkv_v2_with_options, quantize_mkkv_tensor, rebase_rope_keys_f32, sha256_hex,
+};
+use oxil_mongrelkv::{
+    CascadeCpuCache, CascadeTargetGeometry, HydratedPrefixPlan, IsolatedPrefixCache,
+    LayerAttentionKind, MongrelKvPageObject, MongrelKvPageSpec, MongrelKvProps,
+    MongrelKvRequestInput, MongrelKvServerConfig, OxilMongrelKvError, OxilTargetArchitecture,
+    Qwen4CpuCache, Qwen4TargetGeometry, SparseKvCpuPool, UniversalTargetGeometry,
+    compute_system_prompt_sha256_from_openai_json, escape_standard_cache_key,
+    extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, handle_delete_page, handle_put_page,
+    load_and_hydrate_pages, mongrel_kv_error_response, resolve_anthropic_mongrel_kv,
+    resolve_openai_mongrel_kv, trailing_ple_token_history,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "oxil_mongrelkv_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn conformance_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("MONGRELKV_CONFORMANCE_DIR") {
+        return PathBuf::from(env_dir);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../mongrelkv/conformance")
+}
+
+fn load_vectors_json() -> Result<(PathBuf, Value), Box<dyn std::error::Error>> {
+    let dir = conformance_dir();
+    let raw = fs::read_to_string(dir.join("vectors.json"))?;
+    let val: Value = serde_json::from_str(&raw)?;
+    Ok((dir, val))
+}
+
+fn f32_le_sha256(vals: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    sha256_hex(&bytes)
+}
+
+fn htd_to_thd(htd: &[f32], n_kv: usize, n_tokens: usize, hd: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; htd.len()];
+    for t in 0..n_tokens {
+        for h in 0..n_kv {
+            let src = (h * n_tokens + t) * hd;
+            let dst = (t * n_kv + h) * hd;
+            out[dst..dst + hd].copy_from_slice(&htd[src..src + hd]);
+        }
+    }
+    out
+}
+
+fn read_f32_file(path: &Path) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let bytes = fs::read(path)?;
+    if !bytes.len().is_multiple_of(4) {
+        return Err(format!("f32 fixture '{}' length not divisible by 4", path.display()).into());
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
+}
+
+#[test]
+fn conformance_all_11_positive_vectors_hydrate_bit_exact() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (conf_dir, vectors) = load_vectors_json()?;
+    let positive = vectors["positive"]
+        .as_array()
+        .ok_or("missing positive array in vectors.json")?;
+    assert_eq!(positive.len(), 11);
+
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir.clone()])?;
+    cfg.strict_bolt_geometry = true;
+
+    let mut mkkv_count = 0usize;
+    let mut mhsp_count = 0usize;
+    let mut chsp_count = 0usize;
+
+    for entry in positive {
+        let id = entry["id"].as_str().ok_or("missing id")?;
+        let fmt = entry["format"].as_str().ok_or("missing format")?;
+        let rel_path = entry["path"].as_str().ok_or("missing path")?;
+        let expected_crc = u32::try_from(entry["crc32"].as_u64().ok_or("missing crc32")?)?;
+        let expected_sha = entry["sha256"].as_str().ok_or("missing sha256")?.to_owned();
+
+        let spec = MongrelKvPageSpec::Object(MongrelKvPageObject {
+            path: rel_path.to_owned(),
+            page_handle: None,
+            manifest_path: None,
+            raw_path: None,
+            pos_offset: None,
+            expected_crc32: Some(expected_crc),
+            expected_sha256: Some(expected_sha),
+            expected_system_prompt_sha256: None,
+            expected_base_fingerprint: None,
+            tenant_id: Some(format!("tenant-{id}")),
+        });
+
+        match fmt {
+            "MKKV" => {
+                mkkv_count += 1;
+                let bolt = UniversalTargetGeometry::bolt_e4b_default();
+                let target = OxilTargetArchitecture::Universal(bolt.clone());
+                let plan = load_and_hydrate_pages(&cfg, &target, &[spec], None)?;
+                let HydratedPrefixPlan::SparseMkkv(sparse) = plan else {
+                    return Err(format!("{id}: expected SparseMkkv plan").into());
+                };
+                assert!(sparse.isolation.salt.starts_with("mongrelkv:"));
+                assert!(sparse.isolation.bypass_prefix_cache);
+                assert!(sparse.isolation.skip_cache_insert);
+                assert!(sparse.isolation.skip_ssd_hypic);
+
+                // Reassemble flat K then V across layers in [T, H, D] order to match vectors.json hash.
+                let mut all_f32 = Vec::new();
+                for layer in &sparse.layers {
+                    let k_thd = htd_to_thd(
+                        &layer.k_h_t_d,
+                        usize::from(sparse.n_kv_heads),
+                        sparse.total_tokens as usize,
+                        usize::from(layer.head_dim),
+                    );
+                    let v_thd = htd_to_thd(
+                        &layer.v_h_t_d,
+                        usize::from(sparse.n_kv_heads),
+                        sparse.total_tokens as usize,
+                        usize::from(layer.head_dim),
+                    );
+                    all_f32.extend_from_slice(&k_thd);
+                    all_f32.extend_from_slice(&v_thd);
+                }
+                let expected_dq_sha = entry["dequant_f32_le_sha256"]
+                    .as_str()
+                    .ok_or("missing dequant_f32_le_sha256")?;
+                assert_eq!(
+                    f32_le_sha256(&all_f32),
+                    expected_dq_sha,
+                    "{id}: dequantized f32 SHA-256 mismatch"
+                );
+                let first8 = entry["dequant_f32_first8"]
+                    .as_array()
+                    .ok_or("missing dequant_f32_first8")?;
+                for (i, v) in first8.iter().enumerate() {
+                    let exp = v.as_f64().ok_or("first8 not f64")?;
+                    assert_eq!(
+                        f64::from(all_f32[i]).to_bits(),
+                        exp.to_bits(),
+                        "{id}: first8[{i}] bit mismatch"
+                    );
+                }
+
+                // Inject into SparseKvCpuPool and verify SWA non-pollution + zero-scrub.
+                let mut pool = SparseKvCpuPool::new(&bolt);
+                pool.inject_sparse(&sparse)?;
+                assert_eq!(pool.logical_pos, sparse.total_tokens);
+                assert_eq!(pool.swa_skip_tokens, sparse.total_tokens);
+                if entry["scope"].as_str() == Some("fa_5_11_17_23") {
+                    assert_eq!(sparse.unpopulated_swa_layers.len(), 20);
+                    for &swa_id in &sparse.unpopulated_swa_layers {
+                        let slot = &pool.layers[usize::from(swa_id)];
+                        assert!(!slot.is_global);
+                        assert_eq!(slot.populated_tokens, 0);
+                        assert_eq!(slot.k.len(), 0);
+                        assert_eq!(slot.v.len(), 0);
+                    }
+                    for &gid in &[5u16, 11, 17, 23] {
+                        let slot = &pool.layers[usize::from(gid)];
+                        assert!(slot.is_global);
+                        assert_eq!(slot.populated_tokens, sparse.total_tokens);
+                        assert_eq!(
+                            slot.k.len(),
+                            usize::from(sparse.n_kv_heads) * (sparse.total_tokens as usize) * 512
+                        );
+                    }
+                }
+                pool.scrub();
+                assert_eq!(pool.logical_pos, 0);
+                assert!(pool.layers.iter().all(|l| l.k.is_empty() && l.v.is_empty()));
+
+                // Verify atomic two-phase staging: a corrupted NaN layer must leave pool unmodified.
+                let mut bad_sparse = sparse.clone();
+                bad_sparse.layers[0].k_h_t_d[0] = f32::NAN;
+                assert!(pool.inject_sparse(&bad_sparse).is_err());
+                assert_eq!(pool.logical_pos, 0);
+                assert!(pool.layers.iter().all(|l| l.k.is_empty() && l.v.is_empty()));
+            }
+            "MHSP" => {
+                mhsp_count += 1;
+                let raw = fs::read(conf_dir.join(rel_path))?;
+                let decoded = Qwen4StatePage::decode(&raw)?;
+                let target =
+                    OxilTargetArchitecture::Qwen4Moe(Qwen4TargetGeometry::from_mhsp_page(&decoded));
+                let plan = load_and_hydrate_pages(&cfg, &target, &[spec], None)?;
+                let HydratedPrefixPlan::Qwen4Mhsp(mhsp) = plan else {
+                    return Err(format!("{id}: expected Qwen4Mhsp plan").into());
+                };
+                let mut kv_all = Vec::new();
+                for q in &mhsp.qsa_layers {
+                    let k_thd = htd_to_thd(
+                        &q.k_h_t_d,
+                        mhsp.n_kv_heads as usize,
+                        mhsp.n_pos as usize,
+                        mhsp.head_dim as usize,
+                    );
+                    let v_thd = htd_to_thd(
+                        &q.v_h_t_d,
+                        mhsp.n_kv_heads as usize,
+                        mhsp.n_pos as usize,
+                        mhsp.head_dim as usize,
+                    );
+                    kv_all.extend_from_slice(&k_thd);
+                    kv_all.extend_from_slice(&v_thd);
+                }
+                let mut state_all = Vec::new();
+                for g in &mhsp.gdn_layers {
+                    if let Some(ref st) = g.recurrent_state {
+                        state_all.extend_from_slice(st);
+                    }
+                }
+                assert_eq!(
+                    f32_le_sha256(&kv_all),
+                    entry["decoded_kv_f32_le_sha256"]
+                        .as_str()
+                        .ok_or("missing kv sha")?,
+                    "{id}: MHSP KV SHA-256 mismatch"
+                );
+                assert_eq!(
+                    f32_le_sha256(&state_all),
+                    entry["decoded_state_f32_le_sha256"]
+                        .as_str()
+                        .ok_or("missing state sha")?,
+                    "{id}: MHSP GDN recurrent state SHA-256 mismatch"
+                );
+                assert_eq!(
+                    f32_le_sha256(&mhsp.ple_conv),
+                    entry["ple_conv_f32_le_sha256"]
+                        .as_str()
+                        .ok_or("missing ple sha")?,
+                    "{id}: MHSP PLE conv SHA-256 mismatch"
+                );
+
+                let mut cache = Qwen4CpuCache::default();
+                cache.hydrate_from_mhsp(&mhsp)?;
+                assert_eq!(cache.offset, mhsp.n_pos);
+                assert_eq!(cache.gdn_states.len(), mhsp.gdn_layers.len());
+                assert_eq!(cache.qsa_states.len(), mhsp.qsa_layers.len());
+                cache.scrub();
+                assert_eq!(cache.offset, 0);
+                assert!(cache.gdn_states.is_empty());
+                assert!(cache.qsa_states.is_empty());
+            }
+            "CHSP" => {
+                chsp_count += 1;
+                let raw = fs::read(conf_dir.join(rel_path))?;
+                let decoded = CascadeStatePage::decode(&raw)?;
+                let target = OxilTargetArchitecture::Cascade3(
+                    CascadeTargetGeometry::from_chsp_page(&decoded),
+                );
+                let plan = load_and_hydrate_pages(&cfg, &target, &[spec], None)?;
+                let HydratedPrefixPlan::CascadeChsp(chsp) = plan else {
+                    return Err(format!("{id}: expected CascadeChsp plan").into());
+                };
+                assert_eq!(
+                    chsp.rope_dim, 0,
+                    "{id}: pure-NoPE rope_dim=0 must be preserved"
+                );
+                let mut kv_all = Vec::new();
+                for a in &chsp.attn_layers {
+                    let k_thd = htd_to_thd(
+                        &a.k_h_t_d,
+                        chsp.n_kv_heads as usize,
+                        chsp.n_pos as usize,
+                        chsp.head_dim as usize,
+                    );
+                    let v_thd = htd_to_thd(
+                        &a.v_h_t_d,
+                        chsp.n_kv_heads as usize,
+                        chsp.n_pos as usize,
+                        chsp.head_dim as usize,
+                    );
+                    kv_all.extend_from_slice(&k_thd);
+                    kv_all.extend_from_slice(&v_thd);
+                }
+                let mut ssm_all = Vec::new();
+                for m in &chsp.mamba_layers {
+                    ssm_all.extend_from_slice(&m.ssm_state);
+                }
+                assert_eq!(
+                    f32_le_sha256(&kv_all),
+                    entry["decoded_kv_f32_le_sha256"]
+                        .as_str()
+                        .ok_or("missing chsp kv sha")?,
+                    "{id}: CHSP KV SHA-256 mismatch"
+                );
+                assert_eq!(
+                    f32_le_sha256(&ssm_all),
+                    entry["decoded_ssm_f32_le_sha256"]
+                        .as_str()
+                        .ok_or("missing chsp ssm sha")?,
+                    "{id}: CHSP SSM SHA-256 mismatch"
+                );
+                assert_eq!(
+                    f32_le_sha256(&chsp.last_hidden),
+                    entry["last_hidden_f32_le_sha256"]
+                        .as_str()
+                        .ok_or("missing last_hidden sha")?,
+                    "{id}: CHSP last_hidden SHA-256 mismatch"
+                );
+
+                let mut cache = CascadeCpuCache::default();
+                cache.hydrate_from_chsp(&chsp)?;
+                assert_eq!(cache.offset, chsp.n_pos);
+                assert_eq!(cache.rope_dim, 0);
+                assert_eq!(cache.mamba_states.len(), chsp.mamba_layers.len());
+                cache.scrub();
+                assert_eq!(cache.offset, 0);
+                assert_eq!(cache.mamba_states.len(), 0);
+            }
+            other => return Err(format!("unexpected format {other}").into()),
+        }
+    }
+
+    assert_eq!((mkkv_count, mhsp_count, chsp_count), (5, 3, 3));
+    Ok(())
+}
+
+#[test]
+fn conformance_all_24_negative_vectors_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let (conf_dir, vectors) = load_vectors_json()?;
+    let negative = vectors["negative"]
+        .as_array()
+        .ok_or("missing negative array in vectors.json")?;
+    assert!(negative.len() >= 24);
+
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir.clone()])?;
+    cfg.strict_bolt_geometry = true;
+
+    let mhsp_ref = Qwen4StatePage::decode(&fs::read(conf_dir.join("positive/mhsp_v1.mhsp"))?)?;
+    let chsp_ref = CascadeStatePage::decode(&fs::read(conf_dir.join("positive/chsp_v1.chsp"))?)?;
+    let bolt_target =
+        OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+    let q4_target =
+        OxilTargetArchitecture::Qwen4Moe(Qwen4TargetGeometry::from_mhsp_page(&mhsp_ref));
+    let c3_target =
+        OxilTargetArchitecture::Cascade3(CascadeTargetGeometry::from_chsp_page(&chsp_ref));
+
+    for entry in negative {
+        let id = entry["id"].as_str().ok_or("missing id")?;
+        let fmt = entry["format"].as_str().ok_or("missing format")?;
+        let rel_path = entry["path"].as_str().ok_or("missing path")?;
+        let target = match fmt {
+            "MHSP" => &q4_target,
+            "CHSP" => &c3_target,
+            _ => &bolt_target,
+        };
+        let spec = MongrelKvPageSpec::from_path(rel_path);
+        let res = load_and_hydrate_pages(&cfg, target, &[spec], None);
+        assert!(
+            res.is_err(),
+            "negative conformance vector '{id}' MUST fail closed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn conformance_rope_vectors_and_multipage_mkkv_rebasing() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (conf_dir, vectors) = load_vectors_json()?;
+    let rope_vecs = vectors["rope"]
+        .as_array()
+        .ok_or("missing rope array in vectors.json")?;
+    assert_eq!(rope_vecs.len(), 3);
+
+    for entry in rope_vecs {
+        let id = entry["id"].as_str().ok_or("missing id")?;
+        let input = read_f32_file(&conf_dir.join(entry["input_f32_path"].as_str().ok_or("in")?))?;
+        let expected =
+            read_f32_file(&conf_dir.join(entry["expected_f32_path"].as_str().ok_or("out")?))?;
+        let head_dim = usize::try_from(entry["head_dim"].as_u64().ok_or("hd")?)?;
+        let rope_dim = usize::try_from(entry["rope_dim"].as_u64().ok_or("rd")?)?;
+        let delta_pos = i128::from(entry["delta_pos"].as_i64().ok_or("dp")?);
+        let rope_base = entry["rope_base"].as_f64().ok_or("rb")?;
+        let freq_scale = entry["freq_scale"].as_f64().ok_or("fs")?;
+        let style = match entry["style"].as_str().ok_or("style")? {
+            "gemma4_proportional" => RopeStyle::Gemma4Proportional,
+            "neox" => RopeStyle::NeoX,
+            "norm" => RopeStyle::Norm,
+            other => return Err(format!("unknown rope style {other}").into()),
+        };
+        let actual = rebase_rope_keys_f32(
+            &input, head_dim, delta_pos, rope_dim, rope_base, style, freq_scale, None, false, 0.0,
+        )?;
+        assert_eq!(
+            f32_le_sha256(&actual),
+            entry["expected_sha256"].as_str().ok_or("exp sha")?,
+            "{id}: RoPE output SHA-256 mismatch"
+        );
+        assert_eq!(actual.len(), expected.len());
+        let unrot = entry["unrotated_exact_ranges"]
+            .as_array()
+            .ok_or("missing unrotated_exact_ranges")?;
+        for vec_idx in 0..(input.len() / head_dim) {
+            let base = vec_idx * head_dim;
+            for r in unrot {
+                let s = usize::try_from(r[0].as_u64().ok_or("r0")?)?;
+                let e = usize::try_from(r[1].as_u64().ok_or("r1")?)?;
+                for d in s..e {
+                    assert_eq!(
+                        actual[base + d].to_bits(),
+                        input[base + d].to_bits(),
+                        "{id}: unrotated dim {d} modified"
+                    );
+                }
+            }
+        }
+    }
+
+    // Compose two sparse global-only mixed v2 pages sequentially ([0..4) + [4..8)).
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir])?;
+    let bolt = UniversalTargetGeometry::bolt_e4b_default();
+    let target = OxilTargetArchitecture::Universal(bolt.clone());
+    let spec_a = MongrelKvPageSpec::from_path("positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+    let spec_b = MongrelKvPageSpec::from_path("positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+
+    let HydratedPrefixPlan::SparseMkkv(single) =
+        load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec_a), None)?
+    else {
+        return Err("expected SparseMkkv".into());
+    };
+    let HydratedPrefixPlan::SparseMkkv(composed) =
+        load_and_hydrate_pages(&cfg, &target, &[spec_a.clone(), spec_b.clone()], None)?
+    else {
+        return Err("expected composed SparseMkkv".into());
+    };
+    assert_eq!(composed.total_tokens, 8);
+    assert_eq!(composed.unpopulated_swa_layers.len(), 20);
+
+    // Check head 0, layer 0 (id=5): tokens [0..4) identical to single, tokens [4..8) RoPE-rebased
+    // on rotated dims [0..64) and [256..320), bit-exact on unrotated dims [64..256) and [320..512).
+    let hd = 512usize;
+    let s_k = &single.layers[0].k_h_t_d;
+    let c_k = &composed.layers[0].k_h_t_d;
+    for t in 0..4 {
+        assert_eq!(&c_k[t * hd..(t + 1) * hd], &s_k[t * hd..(t + 1) * hd]);
+    }
+    let mut rotated_diff = false;
+    for d in 0..64 {
+        if c_k[4 * hd + d].to_bits() != s_k[d].to_bits() {
+            rotated_diff = true;
+            break;
+        }
+    }
+    assert!(
+        rotated_diff,
+        "second page rotated dims must be RoPE-rebased"
+    );
+    for d in 64..256 {
+        assert_eq!(c_k[4 * hd + d].to_bits(), s_k[d].to_bits());
+    }
+    for d in 320..512 {
+        assert_eq!(c_k[4 * hd + d].to_bits(), s_k[d].to_bits());
+    }
+
+    // Fail-closed: non-contiguous gap on page[1], local SWA layer rebasing, and K-norm-after-RoPE.
+    let bad_gap = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "positive/mkkv_v2_mixed_l23q8_restq4.mkkv".to_owned(),
+        page_handle: None,
+        manifest_path: None,
+        raw_path: None,
+        pos_offset: Some(12),
+        expected_crc32: None,
+        expected_sha256: None,
+        expected_system_prompt_sha256: None,
+        expected_base_fingerprint: None,
+        tenant_id: None,
+    });
+    assert!(load_and_hydrate_pages(&cfg, &target, &[spec_a, bad_gap], None).is_err());
+
+    let local_shift = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "positive/mkkv_v1_fa_plus_22_int4.mkkv".to_owned(),
+        page_handle: None,
+        manifest_path: None,
+        raw_path: None,
+        pos_offset: Some(4),
+        expected_crc32: None,
+        expected_sha256: None,
+        expected_system_prompt_sha256: None,
+        expected_base_fingerprint: None,
+        tenant_id: None,
+    });
+    assert!(load_and_hydrate_pages(&cfg, &target, &[local_shift], None).is_err());
+
+    let mut knorm_bolt = bolt;
+    knorm_bolt.has_k_norm_after_rope = true;
+    let knorm_target = OxilTargetArchitecture::Universal(knorm_bolt);
+    assert!(load_and_hydrate_pages(&cfg, &knorm_target, &[spec_b.clone(), spec_b], None).is_err());
+    Ok(())
+}
+
+#[test]
+fn conformance_security_bound_bundle_and_all_5_negative_security_checks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (conf_dir, vectors) = load_vectors_json()?;
+    let security_section = &vectors["security"];
+
+    // 1. Golden HMAC-SHA256 verification.
+    let golden = &security_section["hmac_golden"];
+    let golden_raw = fs::read(conf_dir.join(golden["manifest_path"].as_str().ok_or("mp")?))?;
+    let golden_m: MemoryPageManifest = serde_json::from_slice(&golden_raw)?;
+    assert_eq!(
+        golden_m.manifest_hmac_hex.as_deref(),
+        golden["expected_hmac_hex"].as_str()
+    );
+    golden_m.verify_hmac(
+        golden["hmac_key_utf8"]
+            .as_str()
+            .ok_or("hmac_key_utf8")?
+            .as_bytes(),
+    )?;
+
+    // 2. Full bound bundle via MongrelKvServerConfig + auto model_dir base_fingerprint load.
+    let bb = &security_section["bound_bundle"];
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir.clone()])?;
+    cfg.set_manifest_hmac_key(
+        bb["hmac_key_utf8"]
+            .as_str()
+            .ok_or("key")?
+            .as_bytes()
+            .to_vec(),
+    )?;
+    cfg.require_manifest = true;
+    cfg.require_checksum = true;
+    cfg.require_system_prompt_sha256 = true;
+    cfg.require_base_fingerprint = true;
+    let loaded_fp = cfg.load_model_dir_base_fingerprint(&conf_dir.join("security"))?;
+    assert!(loaded_fp.is_some());
+    assert_eq!(
+        cfg.expected_base_fingerprint.as_deref(),
+        bb["expected_vo_basis_sha256"].as_str()
+    );
+    assert_eq!(cfg.expected_is_oscar_rv_folded, Some(true));
+
+    let sys_sha = bb["expected_system_prompt_sha256"]
+        .as_str()
+        .ok_or("sys_sha")?;
+    let vo_sha = bb["expected_vo_basis_sha256"].as_str().ok_or("vo_sha")?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+    let spec = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: bb["page_path"].as_str().ok_or("pp")?.to_owned(),
+        page_handle: None,
+        manifest_path: Some(bb["manifest_path"].as_str().ok_or("mp")?.to_owned()),
+        raw_path: Some(bb["raw_path"].as_str().ok_or("rp")?.to_owned()),
+        pos_offset: Some(0),
+        expected_crc32: Some(u32::try_from(bb["expected_crc32"].as_u64().ok_or("crc")?)?),
+        expected_sha256: Some(
+            bb["expected_page_sha256"]
+                .as_str()
+                .ok_or("psha")?
+                .to_owned(),
+        ),
+        expected_system_prompt_sha256: Some(sys_sha.to_owned()),
+        expected_base_fingerprint: Some(vo_sha.to_owned()),
+        tenant_id: Some("bound-tenant".to_owned()),
+    });
+    let plan = load_and_hydrate_pages(&cfg, &target, &[spec], Some(sys_sha))?;
+    assert_eq!(plan.prefix_tokens(), 4);
+
+    // 3. All 5 negative security checks from vectors.json MUST fail closed.
+    let neg_sec = vectors["negative_security"]
+        .as_array()
+        .ok_or("missing negative_security")?;
+    assert!(neg_sec.len() >= 5);
+    for entry in neg_sec {
+        let id = entry["id"].as_str().ok_or("id")?;
+        match id {
+            "corrupt_crc32" => {
+                let c = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir.clone()])?;
+                let bad = MongrelKvPageSpec::Object(MongrelKvPageObject {
+                    path: entry["page_path"].as_str().ok_or("pp")?.to_owned(),
+                    page_handle: None,
+                    manifest_path: None,
+                    raw_path: None,
+                    pos_offset: None,
+                    expected_crc32: Some(u32::try_from(
+                        entry["expected_crc32"].as_u64().ok_or("crc")?,
+                    )?),
+                    expected_sha256: None,
+                    expected_system_prompt_sha256: None,
+                    expected_base_fingerprint: None,
+                    tenant_id: None,
+                });
+                assert!(load_and_hydrate_pages(&c, &target, &[bad], None).is_err());
+            }
+            "wrong_hmac_key" => {
+                let raw = fs::read(conf_dir.join(entry["manifest_path"].as_str().ok_or("mp")?))?;
+                let m: MemoryPageManifest = serde_json::from_slice(&raw)?;
+                assert!(
+                    m.verify_hmac(
+                        entry["wrong_hmac_key_utf8"]
+                            .as_str()
+                            .ok_or("wk")?
+                            .as_bytes()
+                    )
+                    .is_err()
+                );
+            }
+            "system_prompt_sha256_mismatch" => {
+                let wrong_sys = entry["wrong_system_prompt_sha256"].as_str().ok_or("ws")?;
+                let s = MongrelKvPageSpec::Object(MongrelKvPageObject {
+                    path: entry["page_path"].as_str().ok_or("pp")?.to_owned(),
+                    page_handle: None,
+                    manifest_path: Some(entry["manifest_path"].as_str().ok_or("mp")?.to_owned()),
+                    raw_path: Some(entry["raw_path"].as_str().ok_or("rp")?.to_owned()),
+                    pos_offset: None,
+                    expected_crc32: None,
+                    expected_sha256: None,
+                    expected_system_prompt_sha256: None,
+                    expected_base_fingerprint: None,
+                    tenant_id: None,
+                });
+                assert!(load_and_hydrate_pages(&cfg, &target, &[s], Some(wrong_sys)).is_err());
+            }
+            "base_fingerprint_mismatch" => {
+                let mut bad_cfg = cfg.clone();
+                bad_cfg.expected_base_fingerprint = Some(
+                    entry["wrong_vo_basis_sha256"]
+                        .as_str()
+                        .ok_or("wb")?
+                        .to_owned(),
+                );
+                let s = MongrelKvPageSpec::Object(MongrelKvPageObject {
+                    path: entry["page_path"].as_str().ok_or("pp")?.to_owned(),
+                    page_handle: None,
+                    manifest_path: Some(entry["manifest_path"].as_str().ok_or("mp")?.to_owned()),
+                    raw_path: Some(entry["raw_path"].as_str().ok_or("rp")?.to_owned()),
+                    pos_offset: None,
+                    expected_crc32: None,
+                    expected_sha256: None,
+                    expected_system_prompt_sha256: None,
+                    expected_base_fingerprint: None,
+                    tenant_id: None,
+                });
+                assert!(load_and_hydrate_pages(&bad_cfg, &target, &[s], Some(sys_sha)).is_err());
+            }
+            "manifest_less_provenance_bypass" => {
+                // Copy bound_page.mkkv into an isolated temp dir WITHOUT its manifest sidecar.
+                let tmp = TempDirGuard::new("manifestless")?;
+                fs::copy(
+                    conf_dir.join(entry["page_path"].as_str().ok_or("pp")?),
+                    tmp.path().join("orphan.mkkv"),
+                )?;
+                let mut c =
+                    MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+                c.expected_system_prompt_sha256 = Some(
+                    entry["expected_system_prompt_sha256"]
+                        .as_str()
+                        .ok_or("es")?
+                        .to_owned(),
+                );
+                c.expected_base_fingerprint = Some(
+                    entry["expected_vo_basis_sha256"]
+                        .as_str()
+                        .ok_or("ev")?
+                        .to_owned(),
+                );
+                let s = MongrelKvPageSpec::from_path("orphan.mkkv");
+                assert!(
+                    load_and_hydrate_pages(&c, &target, &[s], Some(sys_sha)).is_err(),
+                    "manifest-less provenance bypass MUST fail closed"
+                );
+            }
+            "unbound_hmac_manifest" => {
+                let mut c = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir.clone()])?;
+                c.set_manifest_hmac_key(
+                    entry["hmac_key_utf8"]
+                        .as_str()
+                        .ok_or("hk")?
+                        .as_bytes()
+                        .to_vec(),
+                )?;
+                let s = MongrelKvPageSpec::Object(MongrelKvPageObject {
+                    path: entry["page_path"].as_str().ok_or("pp")?.to_owned(),
+                    page_handle: None,
+                    manifest_path: Some(entry["manifest_path"].as_str().ok_or("mp")?.to_owned()),
+                    raw_path: Some(entry["raw_path"].as_str().ok_or("rp")?.to_owned()),
+                    ..MongrelKvPageObject::default()
+                });
+                assert!(load_and_hydrate_pages(&c, &target, &[s], None).is_err());
+            }
+            "unknown_field_manifest" | "duplicate_key_manifest" => {
+                let raw = fs::read(conf_dir.join(entry["manifest_path"].as_str().ok_or("mp")?))?;
+                assert!(mongrelkv::parse_manifest_json(&raw).is_err());
+            }
+            other => return Err(format!("unexpected negative_security id {other}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_architecture_matrix_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir.clone()])?;
+
+    let mhsp_ref = Qwen4StatePage::decode(&fs::read(conf_dir.join("positive/mhsp_v1.mhsp"))?)?;
+    let chsp_ref = CascadeStatePage::decode(&fs::read(conf_dir.join("positive/chsp_v1.chsp"))?)?;
+
+    let bolt = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+    let q4 = OxilTargetArchitecture::Qwen4Moe(Qwen4TargetGeometry::from_mhsp_page(&mhsp_ref));
+    let c3 = OxilTargetArchitecture::Cascade3(CascadeTargetGeometry::from_chsp_page(&chsp_ref));
+    let m5 = OxilTargetArchitecture::Mistral5 {
+        model_id: "Mistral-5-NemoChonk".to_owned(),
+    };
+
+    let mkkv = MongrelKvPageSpec::from_path("positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+    let mhsp = MongrelKvPageSpec::from_path("positive/mhsp_v2_int8_g32.mhsp");
+    let chsp = MongrelKvPageSpec::from_path("positive/chsp_v2_int8_g32.chsp");
+
+    // CHSP MUST fail closed UnsupportedArchitecture on Qwen4, Universal, and Mistral5.
+    for target in [&q4, &bolt, &m5] {
+        let err = load_and_hydrate_pages(&cfg, target, std::slice::from_ref(&chsp), None);
+        assert!(matches!(
+            err,
+            Err(OxilMongrelKvError::UnsupportedArchitecture(_))
+        ));
+    }
+    // MHSP MUST fail closed UnsupportedArchitecture on Universal, Mistral5, and Cascade3.
+    for target in [&bolt, &m5, &c3] {
+        let err = load_and_hydrate_pages(&cfg, target, std::slice::from_ref(&mhsp), None);
+        assert!(matches!(
+            err,
+            Err(OxilMongrelKvError::UnsupportedArchitecture(_))
+        ));
+    }
+    // MKKV MUST fail closed UnsupportedArchitecture on Qwen4, Mistral5, and Cascade3.
+    for target in [&q4, &m5, &c3] {
+        let err = load_and_hydrate_pages(&cfg, target, std::slice::from_ref(&mkkv), None);
+        assert!(matches!(
+            err,
+            Err(OxilMongrelKvError::UnsupportedArchitecture(_))
+        ));
+    }
+    // Multi-page MHSP / CHSP and non-zero pos_offset on MHSP / CHSP MUST fail closed.
+    assert!(load_and_hydrate_pages(&cfg, &q4, &[mhsp.clone(), mhsp], None).is_err());
+    assert!(load_and_hydrate_pages(&cfg, &c3, &[chsp.clone(), chsp], None).is_err());
+    let shifted_mhsp = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "positive/mhsp_v1.mhsp".to_owned(),
+        page_handle: None,
+        manifest_path: None,
+        raw_path: None,
+        pos_offset: Some(8),
+        expected_crc32: None,
+        expected_sha256: None,
+        expected_system_prompt_sha256: None,
+        expected_base_fingerprint: None,
+        tenant_id: None,
+    });
+    assert!(load_and_hydrate_pages(&cfg, &q4, &[shifted_mhsp], None).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn filesystem_security_rejects_traversal_symlinks_and_fifos_without_blocking()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let conf_dir = conformance_dir();
+    let root = TempDirGuard::new("fs_sec")?;
+    let allowed = root.path().join("allowed");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&allowed)?;
+    fs::create_dir_all(&outside)?;
+
+    let valid_src = conf_dir.join("positive/mkkv_v1_bf16.mkkv");
+    let outside_page = outside.join("secret.mkkv");
+    fs::copy(&valid_src, &outside_page)?;
+
+    // 1. Direct symlink inside allowed pointing outside.
+    symlink(&outside_page, allowed.join("link_escape.mkkv"))?;
+    // 2. Intermediate directory symlink inside allowed pointing outside.
+    symlink(&outside, allowed.join("sub_escape"))?;
+    // 3. Valid page paired with a symlinked manifest sidecar.
+    fs::copy(&valid_src, allowed.join("with_bad_manifest.mkkv"))?;
+    fs::write(outside.join("bad.manifest.json"), b"{}")?;
+    symlink(
+        outside.join("bad.manifest.json"),
+        allowed.join("with_bad_manifest.mkkv.manifest.json"),
+    )?;
+    // 4. Non-regular FIFO named pipe inside allowed (O_NONBLOCK must fail without hanging!).
+    let fifo_path = allowed.join("hang.mkkv");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes())?;
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![allowed])?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    for bad_path in [
+        "../outside/secret.mkkv",
+        outside_page.to_str().ok_or("utf8")?,
+        "link_escape.mkkv",
+        "sub_escape/secret.mkkv",
+        "with_bad_manifest.mkkv",
+        "hang.mkkv",
+        "bad\0name.mkkv",
+    ] {
+        let res = load_and_hydrate_pages(
+            &cfg,
+            &target,
+            &[MongrelKvPageSpec::from_path(bad_path)],
+            None,
+        );
+        assert!(
+            matches!(res, Err(OxilMongrelKvError::Security(_))),
+            "path '{bad_path}' MUST fail closed with Security error (got {res:?})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn prefix_cache_isolation_and_spoofing_resistance() -> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir])?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    let spec_a = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "positive/mkkv_v2_mixed_l23q8_restq4.mkkv".to_owned(),
+        page_handle: None,
+        manifest_path: None,
+        raw_path: None,
+        pos_offset: None,
+        expected_crc32: None,
+        expected_sha256: None,
+        expected_system_prompt_sha256: None,
+        expected_base_fingerprint: None,
+        tenant_id: Some("tenant-alpha".to_owned()),
+    });
+    let spec_b = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "positive/mkkv_v2_mixed_l23q8_restq4.mkkv".to_owned(),
+        page_handle: None,
+        manifest_path: None,
+        raw_path: None,
+        pos_offset: None,
+        expected_crc32: None,
+        expected_sha256: None,
+        expected_system_prompt_sha256: None,
+        expected_base_fingerprint: None,
+        tenant_id: Some("tenant-beta".to_owned()),
+    });
+    let plan_a = load_and_hydrate_pages(&cfg, &target, &[spec_a], None)?;
+    let plan_b = load_and_hydrate_pages(&cfg, &target, &[spec_b], None)?;
+    assert_ne!(plan_a.isolation().salt, plan_b.isolation().salt);
+
+    let tokens = vec![101u32, 202, 303, 404];
+    let mut cache = IsolatedPrefixCache::default();
+    cache.insert_standard("default", tokens.clone(), "standard-session".to_owned());
+    // Attempting to spoof a `mongrelkv:` salt on a standard request is escaped to `standard:mongrelkv:...`.
+    let spoofed = escape_standard_cache_key(&plan_a.isolation().salt);
+    assert!(spoofed.starts_with("standard:mongrelkv:"));
+    cache.insert_standard(
+        &plan_a.isolation().salt,
+        tokens.clone(),
+        "spoofed-standard".to_owned(),
+    );
+    assert_eq!(cache.standard_len(), 2);
+    assert_eq!(cache.lookup_mongrelkv(plan_a.isolation(), &tokens), None);
+    cache.insert_mongrelkv(plan_a.isolation(), tokens.clone(), "injected".to_owned());
+    assert_eq!(cache.mongrelkv_len(), 0);
+    assert_eq!(cache.standard_len(), 2);
+    assert_eq!(
+        cache.lookup_standard("default", &tokens),
+        Some("standard-session")
+    );
+    Ok(())
+}
+
+struct TestHttpState {
+    config: Option<MongrelKvServerConfig>,
+    target: OxilTargetArchitecture,
+}
+
+fn parse_mk_input(body: &Value) -> Result<MongrelKvRequestInput, OxilMongrelKvError> {
+    let mongrel_kv_page = match body.get("mongrel_kv_page") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| OxilMongrelKvError::InvalidRequest(e.to_string()))?,
+        ),
+        _ => None,
+    };
+    let mongrel_kv_pages = match body.get("mongrel_kv_pages") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| OxilMongrelKvError::InvalidRequest(e.to_string()))?,
+        ),
+        _ => None,
+    };
+    Ok(MongrelKvRequestInput {
+        mongrel_kv_page,
+        mongrel_kv_pages,
+    })
+}
+
+async fn openai_test_handler(
+    State(st): State<Arc<TestHttpState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let input: MongrelKvRequestInput = match parse_mk_input(&body) {
+        Ok(i) => i,
+        Err(e) => return mongrel_kv_error_response(&e),
+    };
+    let msgs = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    match resolve_openai_mongrel_kv(st.config.as_ref(), &st.target, &input, &msgs) {
+        Ok(Some(plan)) => (
+            StatusCode::OK,
+            Json(json!({
+                "injected": true,
+                "prefix_tokens": plan.prefix_tokens(),
+                "isolation_salt": plan.isolation().salt,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::OK, Json(json!({ "injected": false }))).into_response(),
+        Err(err) => mongrel_kv_error_response(&err),
+    }
+}
+
+async fn anthropic_test_handler(
+    State(st): State<Arc<TestHttpState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let input: MongrelKvRequestInput = match parse_mk_input(&body) {
+        Ok(i) => i,
+        Err(e) => return mongrel_kv_error_response(&e),
+    };
+    let msgs = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    match resolve_anthropic_mongrel_kv(
+        st.config.as_ref(),
+        &st.target,
+        &input,
+        body.get("system"),
+        &msgs,
+    ) {
+        Ok(Some(plan)) => (
+            StatusCode::OK,
+            Json(json!({
+                "injected": true,
+                "prefix_tokens": plan.prefix_tokens(),
+                "isolation_salt": plan.isolation().salt,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::OK, Json(json!({ "injected": false }))).into_response(),
+        Err(err) => mongrel_kv_error_response(&err),
+    }
+}
+
+async fn post_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+    payload: &Value,
+) -> Result<(u16, Value), Box<dyn std::error::Error>> {
+    let body = serde_json::to_string(payload)?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(req.as_bytes()).await?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await?;
+    let text = String::from_utf8(resp)?;
+    let (head, raw_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or("missing HTTP status code")?;
+    let parsed: Value = serde_json::from_str(raw_body)?;
+    Ok((status, parsed))
+}
+
+#[tokio::test]
+async fn axum_http_routes_enforce_disabled_security_and_system_prompt_binding()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    // 1. Disabled server (`config = None`): standard requests pass (200), MongrelKV fails closed (400).
+    let disabled_state = Arc::new(TestHttpState {
+        config: None,
+        target: target.clone(),
+    });
+    let disabled_router = Router::new()
+        .route("/v1/chat/completions", post(openai_test_handler))
+        .route("/v1/messages", post(anthropic_test_handler))
+        .with_state(disabled_state);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let disabled_addr = listener.local_addr()?;
+    let srv_disabled = tokio::spawn(async move {
+        let _ = axum::serve(listener, disabled_router).await;
+    });
+
+    let (st_ok, body_ok) = post_json(
+        disabled_addr,
+        "/v1/chat/completions",
+        &json!({ "messages": [{ "role": "user", "content": "hello" }] }),
+    )
+    .await?;
+    assert_eq!(st_ok, 200);
+    assert_eq!(body_ok["injected"], false);
+
+    let (st_dis, body_dis) = post_json(
+        disabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{ "role": "user", "content": "hello" }],
+            "mongrel_kv_page": "positive/mkkv_v1_bf16.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_dis, 400);
+    assert_eq!(body_dis["error"]["code"], "mongrel_kv_disabled");
+    srv_disabled.abort();
+
+    // 2. Enabled server with a temp bound page tied to a known system prompt text.
+    let tmp = TempDirGuard::new("axum_http")?;
+    let page_bytes = fs::read(conf_dir.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv"))?;
+    let raw_bytes = b"synthetic raw memory payload".to_vec();
+    fs::write(tmp.path().join("mem.mkkv"), &page_bytes)?;
+    fs::write(tmp.path().join("mem.raw"), &raw_bytes)?;
+
+    let sys_text = "You are OXIL assistant.";
+    let sys_sha = compute_system_prompt_sha256_from_openai_json(&[json!({
+        "role": "system",
+        "content": sys_text
+    })])?;
+    let mut manifest = MemoryPageManifest {
+        content_hash: sha256_hex(&raw_bytes),
+        checksum: mongrelkv::compute_combined_page_checksum(&raw_bytes, Some(&page_bytes)),
+        system_prompt_sha256: Some(sys_sha.clone()),
+        layer_set: vec![5, 11, 17, 23],
+        quantization: "mixed_v2".to_owned(),
+        payload_reference: "mem.mkkv".to_owned(),
+        ..MemoryPageManifest::default()
+    };
+    manifest.sign_hmac(b"test-axum-hmac-key")?;
+    fs::write(
+        tmp.path().join("mem.mkkv.manifest.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    // Also copy a CHSP page into the allowlisted dir to test HTTP 400 UnsupportedArchitecture.
+    fs::copy(
+        conf_dir.join("positive/chsp_v1.chsp"),
+        tmp.path().join("cascade.chsp"),
+    )?;
+
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    cfg.set_manifest_hmac_key(b"test-axum-hmac-key".to_vec())?;
+    cfg.require_manifest = true;
+    cfg.require_checksum = true;
+    cfg.require_system_prompt_sha256 = true;
+
+    let enabled_state = Arc::new(TestHttpState {
+        config: Some(cfg),
+        target,
+    });
+    let enabled_router = Router::new()
+        .route("/v1/chat/completions", post(openai_test_handler))
+        .route("/v1/messages", post(anthropic_test_handler))
+        .route("/v1/responses", post(responses_test_handler))
+        .with_state(enabled_state);
+    let listener2 = TcpListener::bind("127.0.0.1:0").await?;
+    let enabled_addr = listener2.local_addr()?;
+    let srv_enabled = tokio::spawn(async move {
+        let _ = axum::serve(listener2, enabled_router).await;
+    });
+
+    // Valid OpenAI request with matching system prompt -> 200.
+    let (status_openai, payload_openai) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [
+                { "role": "system", "content": sys_text },
+                { "role": "user", "content": "What did we discuss?" }
+            ],
+            "mongrel_kv_page": "mem.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(status_openai, 200);
+    assert_eq!(payload_openai["injected"], true);
+    assert_eq!(payload_openai["prefix_tokens"], 4);
+
+    // Valid Anthropic request with matching system blocks -> 200.
+    let (st_an, body_an) = post_json(
+        enabled_addr,
+        "/v1/messages",
+        &json!({
+            "system": [{ "type": "text", "text": sys_text }],
+            "messages": [{ "role": "user", "content": "What did we discuss?" }],
+            "mongrel_kv_page": "mem.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_an, 200);
+    assert_eq!(body_an["injected"], true);
+
+    // Mismatched system prompt -> 400.
+    let (st_bad_sys, _) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [
+                { "role": "system", "content": "Tampered system prompt" },
+                { "role": "user", "content": "hi" }
+            ],
+            "mongrel_kv_page": "mem.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_bad_sys, 400);
+
+    // Omitted system prompt (hashes empty string) -> 400.
+    let (st_empty_sys, _) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "mongrel_kv_page": "mem.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_empty_sys, 400);
+
+    // Non-text part inside system message (OpenAI & Anthropic) -> 400.
+    let (st_nontext_oa, _) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [
+                { "role": "system", "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } }] },
+                { "role": "user", "content": "hi" }
+            ],
+            "mongrel_kv_page": "mem.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_nontext_oa, 400);
+
+    let (st_nontext_an, _) = post_json(
+        enabled_addr,
+        "/v1/messages",
+        &json!({
+            "system": [{ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }],
+            "messages": [{ "role": "user", "content": "hi" }],
+            "mongrel_kv_page": "mem.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_nontext_an, 400);
+
+    // Unknown field in mongrel_kv_page object (`deny_unknown_fields`) -> 400.
+    let (st_unk, _) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{ "role": "system", "content": sys_text }, { "role": "user", "content": "hi" }],
+            "mongrel_kv_page": { "path": "mem.mkkv", "expected_system_prompt_hash": sys_sha }
+        }),
+    )
+    .await?;
+    assert_eq!(st_unk, 400);
+
+    // Path traversal -> 400.
+    let (st_trav, body_trav) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{ "role": "system", "content": sys_text }, { "role": "user", "content": "hi" }],
+            "mongrel_kv_page": "../escape.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_trav, 400);
+    assert_eq!(body_trav["error"]["code"], "mongrel_kv_security_error");
+
+    // CHSP sent to Universal target -> 400 UnsupportedArchitecture.
+    let (st_arch, body_arch) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{ "role": "system", "content": sys_text }, { "role": "user", "content": "hi" }],
+            "mongrel_kv_page": "cascade.chsp"
+        }),
+    )
+    .await?;
+    assert_eq!(st_arch, 400);
+    assert_eq!(
+        body_arch["error"]["code"],
+        "unsupported_mongrel_kv_architecture"
+    );
+
+    // Client-smuggled expected_system_prompt_sha256 conflicting with actual request prompt -> 400.
+    let (st_smuggle, _) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{ "role": "system", "content": "Different prompt" }, { "role": "user", "content": "hi" }],
+            "mongrel_kv_page": {
+                "path": "mem.mkkv",
+                "expected_system_prompt_sha256": sys_sha
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(st_smuggle, 400);
+
+    // Mutually exclusive mongrel_kv_page + mongrel_kv_pages -> 400.
+    let (st_both, body_both) = post_json(
+        enabled_addr,
+        "/v1/chat/completions",
+        &json!({
+            "messages": [{ "role": "system", "content": sys_text }, { "role": "user", "content": "hi" }],
+            "mongrel_kv_page": "mem.mkkv",
+            "mongrel_kv_pages": ["mem.mkkv"]
+        }),
+    )
+    .await?;
+    assert_eq!(st_both, 400);
+    assert_eq!(body_both["error"]["code"], "invalid_mongrel_kv_request");
+
+    // Valid /v1/responses request using `instructions` as system prompt -> 200.
+    let (st_resp, body_resp) = post_json(
+        enabled_addr,
+        "/v1/responses",
+        &json!({
+            "instructions": sys_text,
+            "input": "Summarize the page.",
+            "mongrel_kv_page": "mem.mkkv"
+        }),
+    )
+    .await?;
+    assert_eq!(st_resp, 200);
+    assert_eq!(body_resp["injected"], true);
+
+    srv_enabled.abort();
+    Ok(())
+}
+
+async fn responses_test_handler(
+    State(st): State<Arc<TestHttpState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let input: MongrelKvRequestInput = match parse_mk_input(&body) {
+        Ok(i) => i,
+        Err(e) => return mongrel_kv_error_response(&e),
+    };
+    let mut msgs = Vec::new();
+    if let Some(instr) = body.get("instructions").and_then(Value::as_str)
+        && !instr.is_empty()
+    {
+        msgs.push(json!({ "role": "system", "content": instr }));
+    }
+    match resolve_openai_mongrel_kv(st.config.as_ref(), &st.target, &input, &msgs) {
+        Ok(Some(plan)) => (
+            StatusCode::OK,
+            Json(json!({
+                "injected": true,
+                "prefix_tokens": plan.prefix_tokens(),
+                "isolation_salt": plan.isolation().salt,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::OK, Json(json!({ "injected": false }))).into_response(),
+        Err(err) => mongrel_kv_error_response(&err),
+    }
+}
+
+#[test]
+fn mhsp_circular_indexer_ring_and_ple_history_window_regression()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Build a 64-entry circular indexer ring with unique values per slot (idx_hd = 2).
+    let idx_hd = 2usize;
+    let mut ring = vec![0.0_f32; MHSP_INDEXER_RING_ENTRIES * idx_hd];
+    for slot in 0..MHSP_INDEXER_RING_ENTRIES {
+        #[allow(clippy::cast_precision_loss)]
+        let base = (slot as f32) * 10.0;
+        ring[slot * idx_hd] = base + 1.0;
+        ring[slot * idx_hd + 1] = base + 2.0;
+    }
+
+    // n_pos = 10, stride = 4 -> rem = 2, unpooled positions 8 and 9 live at ring slots 8 and 9.
+    let tail_10 = extract_mhsp_raw_index_tail(&ring, 10, 4, idx_hd)?;
+    assert_eq!(tail_10, vec![81.0, 82.0, 91.0, 92.0]);
+
+    // n_pos = 65, stride = 4 -> rem = 1, unpooled position 64 wraps around to ring slot 0.
+    let tail_65 = extract_mhsp_raw_index_tail(&ring, 65, 4, idx_hd)?;
+    assert_eq!(tail_65, vec![1.0, 2.0]);
+
+    // n_pos = 8, stride = 4 -> rem = 0, empty tail.
+    let tail_8 = extract_mhsp_raw_index_tail(&ring, 8, 4, idx_hd)?;
+    assert_eq!(tail_8, Vec::<f32>::new());
+
+    // PLE token history must ALWAYS match context_len = ngram_size - 1.
+    let eos = 248_044_i64;
+    assert_eq!(
+        trailing_ple_token_history(&[10, 20, 30, 40, 50], 3, eos),
+        vec![40, 50]
+    );
+    assert_eq!(trailing_ple_token_history(&[99], 3, eos), vec![eos, 99]);
+    assert_eq!(trailing_ple_token_history(&[], 3, eos), vec![eos, eos]);
+
+    // Verify Qwen4CpuCache applies exact circular ring extraction & PLE window.
+    let conf_dir = conformance_dir();
+    let raw = fs::read(conf_dir.join("positive/mhsp_v1.mhsp"))?;
+    let page = Qwen4StatePage::decode(&raw)?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir])?;
+    let target = OxilTargetArchitecture::Qwen4Moe(Qwen4TargetGeometry::from_mhsp_page(&page));
+    let plan = load_and_hydrate_pages(
+        &cfg,
+        &target,
+        &[MongrelKvPageSpec::Path("positive/mhsp_v1.mhsp".to_owned())],
+        None,
+    )?;
+    let HydratedPrefixPlan::Qwen4Mhsp(mut mhsp) = plan else {
+        return Err("expected Qwen4Mhsp".into());
+    };
+    mhsp.n_pos = 65;
+    mhsp.idx_hd = 2;
+    mhsp.ple_ngram = 3;
+    mhsp.ple_token_history = vec![101, 102, 103, 104];
+    mhsp.qsa_layers[0].pool_stride = 4;
+    mhsp.qsa_layers[0].indexer_ring = Some(ring);
+    let mut cpu_cache = Qwen4CpuCache::default();
+    cpu_cache.hydrate_from_mhsp_with_eos(&mhsp, eos)?;
+    assert_eq!(cpu_cache.ple_token_history, vec![103, 104]);
+    let qsa_slot = &cpu_cache.qsa_states[&mhsp.qsa_layers[0].layer_id];
+    assert_eq!(qsa_slot.raw_index_tail_len, 1);
+    assert_eq!(qsa_slot.raw_index_tail, vec![1.0, 2.0]);
+    Ok(())
+}
+
+#[test]
+fn mkkv_captured_token_origin_rope_rebasing_and_swa_reject()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("mkkv_p_orig")?;
+    let fa_bytes = fs::read(conf_dir.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv"))?;
+    let full_bytes = fs::read(conf_dir.join("positive/mkkv_v1_fa_plus_22_int4.mkkv"))?;
+    fs::write(tmp.path().join("fa.mkkv"), &fa_bytes)?;
+    fs::write(tmp.path().join("full.mkkv"), &full_bytes)?;
+
+    let manifest = MemoryPageManifest {
+        captured_token_origin: Some(64),
+        ..MemoryPageManifest::default()
+    };
+    fs::write(
+        tmp.path().join("fa.mkkv.manifest.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    fs::write(
+        tmp.path().join("full.mkkv.manifest.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let bolt = UniversalTargetGeometry::bolt_e4b_default();
+    let target = OxilTargetArchitecture::Universal(bolt.clone());
+
+    // Baseline without P_orig (captured at 0, injected at 0 -> delta = 0).
+    let cfg_conf = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir])?;
+    let HydratedPrefixPlan::SparseMkkv(base_zero) = load_and_hydrate_pages(
+        &cfg_conf,
+        &target,
+        &[MongrelKvPageSpec::Path(
+            "positive/mkkv_v2_mixed_l23q8_restq4.mkkv".to_owned(),
+        )],
+        None,
+    )?
+    else {
+        return Err("expected SparseMkkv".into());
+    };
+
+    // P_orig = 64, pos_offset = 64 -> delta_pos = 0 (NO double rotation; bit-exact with base_zero).
+    let HydratedPrefixPlan::SparseMkkv(same_origin) = load_and_hydrate_pages(
+        &cfg,
+        &target,
+        &[MongrelKvPageSpec::Object(MongrelKvPageObject {
+            path: "fa.mkkv".to_owned(),
+            page_handle: None,
+            manifest_path: None,
+            raw_path: None,
+            pos_offset: Some(64),
+            expected_crc32: None,
+            expected_sha256: None,
+            expected_system_prompt_sha256: None,
+            expected_base_fingerprint: None,
+            tenant_id: None,
+        })],
+        None,
+    )?
+    else {
+        return Err("expected SparseMkkv".into());
+    };
+    assert_eq!(same_origin.layers[0].k_h_t_d, base_zero.layers[0].k_h_t_d);
+
+    // P_orig = 64, pos_offset = 0 -> delta_pos = -64 (negative RoPE rebasing).
+    let HydratedPrefixPlan::SparseMkkv(neg_shift) = load_and_hydrate_pages(
+        &cfg,
+        &target,
+        &[MongrelKvPageSpec::Object(MongrelKvPageObject {
+            path: "fa.mkkv".to_owned(),
+            page_handle: None,
+            manifest_path: None,
+            raw_path: None,
+            pos_offset: Some(0),
+            expected_crc32: None,
+            expected_sha256: None,
+            expected_system_prompt_sha256: None,
+            expected_base_fingerprint: None,
+            tenant_id: None,
+        })],
+        None,
+    )?
+    else {
+        return Err("expected SparseMkkv".into());
+    };
+    let n_kv = usize::from(base_zero.n_kv_heads);
+    let n_tok = base_zero.total_tokens as usize;
+    let hd = usize::from(base_zero.layers[0].head_dim);
+    let base_thd = htd_to_thd(&base_zero.layers[0].k_h_t_d, n_kv, n_tok, hd);
+    let expected_neg_thd = rebase_rope_keys_f32(
+        &base_thd,
+        hd,
+        -64,
+        bolt.global_rope_dim,
+        bolt.global_rope_base,
+        bolt.rope_style,
+        1.0,
+        None,
+        false,
+        0.0,
+    )?;
+    let actual_neg_thd = htd_to_thd(&neg_shift.layers[0].k_h_t_d, n_kv, n_tok, hd);
+    assert_eq!(actual_neg_thd, expected_neg_thd);
+    assert_ne!(actual_neg_thd, base_thd);
+
+    // P_orig = 64, pos_offset = 0 on a Full0To23 page with local SWA layers -> delta_pos = -64 FAILS CLOSED.
+    let swa_res = load_and_hydrate_pages(
+        &cfg,
+        &target,
+        &[MongrelKvPageSpec::Path("full.mkkv".to_owned())],
+        None,
+    );
+    assert!(matches!(swa_res, Err(OxilMongrelKvError::Validation(_))));
+    Ok(())
+}
+
+#[test]
+fn mhsp_partial_layers_and_act_narrowing_overflow_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let base = Qwen4StatePage::decode(&fs::read(conf_dir.join("positive/mhsp_v1.mhsp"))?)?;
+    let target = OxilTargetArchitecture::Qwen4Moe(Qwen4TargetGeometry::from_mhsp_page(&base));
+    let tmp = TempDirGuard::new("mhsp_partial")?;
+
+    // 1. QSA layer missing INDEXER on n_pos > 0 must fail closed.
+    let mut no_idx = base.clone();
+    for layer in &mut no_idx.layers {
+        if layer.row.layer_type == MHSP_LAYER_TYPE_QSA {
+            layer.row.presence = MHSP_PRESENCE_KV;
+            layer.indexer = None;
+        }
+    }
+    fs::write(tmp.path().join("no_idx.mhsp"), no_idx.encode()?)?;
+
+    // 2. GDN layer missing CONV state on n_pos > 0 must fail closed.
+    let mut no_conv = base.clone();
+    for layer in &mut no_conv.layers {
+        if layer.row.layer_type == MHSP_LAYER_TYPE_GDN {
+            layer.row.presence = MHSP_PRESENCE_GDN;
+            if let Some(g) = layer.gdn.as_mut() {
+                g.conv_state = None;
+            }
+        }
+    }
+    fs::write(tmp.path().join("no_conv.mhsp"), no_conv.encode()?)?;
+
+    // 3. GDN layer missing recurrent state on n_pos > 0 must fail closed.
+    let mut no_rec = base;
+    for layer in &mut no_rec.layers {
+        if layer.row.layer_type == MHSP_LAYER_TYPE_GDN {
+            layer.row.presence = MHSP_PRESENCE_CONV;
+            if let Some(g) = layer.gdn.as_mut() {
+                g.state = None;
+            }
+        }
+    }
+    fs::write(tmp.path().join("no_rec.mhsp"), no_rec.encode()?)?;
+
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    for name in ["no_idx.mhsp", "no_conv.mhsp", "no_rec.mhsp"] {
+        let res = load_and_hydrate_pages(
+            &cfg,
+            &target,
+            &[MongrelKvPageSpec::Path(name.to_owned())],
+            None,
+        );
+        assert!(matches!(res, Err(OxilMongrelKvError::Validation(_))));
+    }
+
+    // 4. FP16 narrowing overflow (> 65504) and non-finite inputs fail closed.
+    assert!(f32_to_act_bytes_checked(&[70_000.0_f32], true).is_err());
+    assert!(f32_to_act_bytes_checked(&[-70_000.0_f32], true).is_err());
+    assert!(f32_to_act_bytes_checked(&[f32::NAN], false).is_err());
+    assert!(f32_to_act_bytes_checked(&[f32::INFINITY], false).is_err());
+    assert_eq!(f32_to_act_bytes_checked(&[1.5, -2.25], true)?.len(), 4);
+    assert_eq!(f32_to_act_bytes_checked(&[1.5, -2.25], false)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn mkkv_cross_tenant_manifest_salt_and_multimodal_reject() -> Result<(), Box<dyn std::error::Error>>
+{
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("mkkv_p1_4")?;
+    let fa_bytes = fs::read(conf_dir.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv"))?;
+    fs::write(tmp.path().join("p1.mkkv"), &fa_bytes)?;
+    fs::write(tmp.path().join("p2.mkkv"), &fa_bytes)?;
+
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    // 1. Cross-tenant multi-page composition MUST fail closed.
+    let res_tenant = load_and_hydrate_pages(
+        &cfg,
+        &target,
+        &[
+            MongrelKvPageSpec::Object(MongrelKvPageObject {
+                path: "p1.mkkv".to_owned(),
+                page_handle: None,
+                manifest_path: None,
+                raw_path: None,
+                pos_offset: Some(0),
+                expected_crc32: None,
+                expected_sha256: None,
+                expected_system_prompt_sha256: None,
+                expected_base_fingerprint: None,
+                tenant_id: Some("tenant-a".to_owned()),
+            }),
+            MongrelKvPageSpec::Object(MongrelKvPageObject {
+                path: "p2.mkkv".to_owned(),
+                page_handle: None,
+                manifest_path: None,
+                raw_path: None,
+                pos_offset: None,
+                expected_crc32: None,
+                expected_sha256: None,
+                expected_system_prompt_sha256: None,
+                expected_base_fingerprint: None,
+                tenant_id: Some("tenant-b".to_owned()),
+            }),
+        ],
+        None,
+    );
+    assert!(matches!(res_tenant, Err(OxilMongrelKvError::Security(_))));
+
+    // 2. Manifest-backed base_fingerprint / system_prompt_sha256 enter isolation salt.
+    let m1 = MemoryPageManifest {
+        base_fingerprint: Some(BaseFingerprint {
+            vo_basis_sha256: Some("a".repeat(64)),
+            ..BaseFingerprint::default()
+        }),
+        ..MemoryPageManifest::default()
+    };
+    let m2 = MemoryPageManifest {
+        base_fingerprint: Some(BaseFingerprint {
+            vo_basis_sha256: Some("b".repeat(64)),
+            ..BaseFingerprint::default()
+        }),
+        ..MemoryPageManifest::default()
+    };
+    fs::write(
+        tmp.path().join("p1.mkkv.manifest.json"),
+        serde_json::to_vec(&m1)?,
+    )?;
+    fs::write(
+        tmp.path().join("p2.mkkv.manifest.json"),
+        serde_json::to_vec(&m2)?,
+    )?;
+    let plan1 = load_and_hydrate_pages(
+        &cfg,
+        &target,
+        &[MongrelKvPageSpec::Path("p1.mkkv".to_owned())],
+        None,
+    )?;
+    let plan2 = load_and_hydrate_pages(
+        &cfg,
+        &target,
+        &[MongrelKvPageSpec::Path("p2.mkkv".to_owned())],
+        None,
+    )?;
+    assert_ne!(plan1.isolation().salt, plan2.isolation().salt);
+
+    // 3. Multimodal + MongrelKV fails closed on both OpenAI and Anthropic helpers.
+    let input = MongrelKvRequestInput {
+        mongrel_kv_page: Some(MongrelKvPageSpec::Path("p1.mkkv".to_owned())),
+        mongrel_kv_pages: None,
+    };
+    let mm_openai = vec![json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "describe" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } }
+        ]
+    })];
+    let res_mm_oai = resolve_openai_mongrel_kv(Some(&cfg), &target, &input, &mm_openai);
+    assert!(matches!(
+        res_mm_oai,
+        Err(OxilMongrelKvError::InvalidRequest(_))
+    ));
+
+    let mm_anth = vec![json!({
+        "role": "user",
+        "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }
+        ]
+    })];
+    let res_mm_anth = resolve_anthropic_mongrel_kv(Some(&cfg), &target, &input, None, &mm_anth);
+    assert!(matches!(
+        res_mm_anth,
+        Err(OxilMongrelKvError::InvalidRequest(_))
+    ));
+    Ok(())
+}
+
+fn encode_base64_for_test(input: &[u8]) -> String {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHA[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHA[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHA[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHA[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn non_bolt_mkkv_coverage_duplicates_and_local_swa_stacking_guards()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("non_bolt_guards")?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+
+    // 1. Non-Bolt 24-layer model with n_kv_heads=4, global_head_dim=128, local_head_dim=64.
+    let mut non_bolt_kinds = vec![LayerAttentionKind::SlidingWindow { window: 256 }; 24];
+    for lid in [5usize, 11, 17, 23] {
+        non_bolt_kinds[lid] = LayerAttentionKind::Global;
+    }
+    let non_bolt_geom = UniversalTargetGeometry {
+        family: "custom_gemma_4h_128d".to_owned(),
+        num_layers: 24,
+        num_kv_heads: 4,
+        global_head_dim: 128,
+        local_head_dim: 64,
+        global_rope_dim: 64,
+        global_rope_base: 100_000.0,
+        rope_style: RopeStyle::NeoX,
+        layer_kinds: non_bolt_kinds,
+        has_k_norm_after_rope: false,
+        max_context_tokens: 8192,
+    };
+    let non_bolt_target = OxilTargetArchitecture::Universal(non_bolt_geom.clone());
+
+    let n_tokens = 2u32;
+    let n_kv_heads = 4u16;
+    let hd = 128u16;
+    let elems = (n_tokens as usize) * usize::from(n_kv_heads) * usize::from(hd);
+    let mut non_bolt_layers = Vec::new();
+    for lid in [5u16, 11, 17, 23] {
+        let k: Vec<f32> = (0..elems)
+            .map(|i| f32::from(u16::try_from((i + usize::from(lid)) % 1024).unwrap_or(0)) * 0.001)
+            .collect();
+        let v: Vec<f32> = (0..elems)
+            .map(|i| -f32::from(u16::try_from((i + usize::from(lid)) % 1024).unwrap_or(0)) * 0.001)
+            .collect();
+        let (k_data, k_scales_f16) = quantize_mkkv_tensor(&k, KvQuantKind::Int8Group32)?;
+        let (v_data, v_scales_f16) = quantize_mkkv_tensor(&v, KvQuantKind::Int8Group32)?;
+        non_bolt_layers.push(MkkvLayer {
+            layer_id: lid,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let non_bolt_page = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads,
+        is_mixed_v2: true,
+        layers: non_bolt_layers.clone(),
+    };
+    let valid_blob = encode_mkkv_v2_with_options(&non_bolt_page, false)?;
+    fs::write(tmp.path().join("custom_valid.mkkv"), &valid_blob)?;
+    let plan = load_and_hydrate_pages(
+        &cfg,
+        &non_bolt_target,
+        &[MongrelKvPageSpec::Path("custom_valid.mkkv".to_owned())],
+        None,
+    )?;
+    let HydratedPrefixPlan::SparseMkkv(mkkv) = plan else {
+        return Err("expected SparseMkkv".into());
+    };
+    assert_eq!(mkkv.total_tokens, 2);
+    assert_eq!(mkkv.n_kv_heads, 4);
+    assert_eq!(mkkv.unpopulated_swa_layers.len(), 20);
+
+    // 2. Incomplete global coverage (only 3 of 4 global layers) MUST fail closed!
+    let partial_global = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 32,
+        n_tokens,
+        n_kv_heads,
+        is_mixed_v2: true,
+        layers: non_bolt_layers[..3].to_vec(),
+    };
+    assert!(matches!(
+        non_bolt_geom.validate_mkkv_page(&partial_global, 0),
+        Err(OxilMongrelKvError::UnsupportedArchitecture(_))
+    ));
+
+    // 3. Duplicate layer_id MUST fail closed!
+    let dup_layer = non_bolt_layers[0].clone();
+    let dup_page = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 32,
+        n_tokens,
+        n_kv_heads,
+        is_mixed_v2: true,
+        layers: vec![dup_layer.clone(), dup_layer],
+    };
+    assert!(matches!(
+        non_bolt_geom.validate_mkkv_page(&dup_page, 0),
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+
+    // 4. Multi-page stacking with local SWA layers MUST fail closed!
+    let conf_dir = conformance_dir();
+    let swa_bytes = fs::read(conf_dir.join("positive/mkkv_v1_fa_plus_22_int4.mkkv"))?;
+    fs::write(tmp.path().join("swa1.mkkv"), &swa_bytes)?;
+    fs::write(tmp.path().join("swa2.mkkv"), &swa_bytes)?;
+    let bolt_target =
+        OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+    let res_swa_stack = load_and_hydrate_pages(
+        &cfg,
+        &bolt_target,
+        &[
+            MongrelKvPageSpec::Path("swa1.mkkv".to_owned()),
+            MongrelKvPageSpec::Path("swa2.mkkv".to_owned()),
+        ],
+        None,
+    );
+    assert!(matches!(
+        res_swa_stack,
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn hybrid_captured_token_origin_and_non_ascending_mhsp_validation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("hybrid_origin")?;
+    let mhsp_bytes = fs::read(conf_dir.join("positive/mhsp_v2_int8_g32.mhsp"))?;
+    let chsp_bytes = fs::read(conf_dir.join("positive/chsp_v2_int8_g32.chsp"))?;
+
+    let mut mhsp = Qwen4StatePage::decode(&mhsp_bytes)?;
+    mhsp.layers.reverse();
+    let q4_geom = Qwen4TargetGeometry::from_mhsp_page(&mhsp);
+    // Reversed layer table must still reconstruct exact indexed layer_types and validate!
+    q4_geom.validate_mhsp_page(&mhsp)?;
+
+    // Reject captured_token_origin != 0 on MHSP and CHSP!
+    fs::write(tmp.path().join("q4.mhsp"), &mhsp_bytes)?;
+    fs::write(tmp.path().join("c3.chsp"), &chsp_bytes)?;
+    let bad_manifest = MemoryPageManifest {
+        captured_token_origin: Some(4),
+        ..MemoryPageManifest::default()
+    };
+    fs::write(
+        tmp.path().join("q4.mhsp.manifest.json"),
+        serde_json::to_vec(&bad_manifest)?,
+    )?;
+    fs::write(
+        tmp.path().join("c3.chsp.manifest.json"),
+        serde_json::to_vec(&bad_manifest)?,
+    )?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let q4_target = OxilTargetArchitecture::Qwen4Moe(q4_geom);
+    let chsp = CascadeStatePage::decode(&chsp_bytes)?;
+    let c3_target = OxilTargetArchitecture::Cascade3(CascadeTargetGeometry::from_chsp_page(&chsp));
+
+    assert!(matches!(
+        load_and_hydrate_pages(
+            &cfg,
+            &q4_target,
+            &[MongrelKvPageSpec::Path("q4.mhsp".to_owned())],
+            None,
+        ),
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+    assert!(matches!(
+        load_and_hydrate_pages(
+            &cfg,
+            &c3_target,
+            &[MongrelKvPageSpec::Path("c3.chsp".to_owned())],
+            None,
+        ),
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn page_cache_put_delete_props_and_tenant_isolated_handle_hydration()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("page_cache_http")?;
+    let cfg = Arc::new(MongrelKvServerConfig::from_allowed_dirs(vec![
+        tmp.path().to_path_buf(),
+    ])?);
+    let bolt_target =
+        OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    // 1. /props reflects disabled vs enabled capability flags accurately.
+    let props_disabled =
+        MongrelKvProps::for_target(Some("bolt-e4b".to_owned()), Some(&bolt_target), None);
+    assert!(!props_disabled.supports_mongrel_kv);
+    assert_eq!(props_disabled.mongrel_kv_format, "none");
+
+    let props_enabled = MongrelKvProps::for_target(
+        Some("bolt-e4b".to_owned()),
+        Some(&bolt_target),
+        Some(cfg.as_ref()),
+    );
+    assert!(props_enabled.supports_mongrel_kv);
+    assert!(props_enabled.supports_mongrel_kv_v2);
+    assert!(props_enabled.supports_mongrel_kv_page_cache);
+    assert!(props_enabled.supports_mongrel_kv_binary_put);
+    assert!(props_enabled.supports_mongrel_kv_kv_min_pos);
+    assert!(!props_enabled.supports_mongrel_kv_hybrid);
+    assert_eq!(props_enabled.mongrel_kv_format, "mkkv");
+
+    // 2. Binary PUT + JSON PUT + tenant-isolated handle hydration + DELETE over real Axum handlers.
+    let mkkv_bytes = fs::read(conf_dir.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv"))?;
+    let mut bin_headers = HeaderMap::new();
+    bin_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    bin_headers.insert("x-tenant-id", HeaderValue::from_static("tenant-alpha"));
+    bin_headers.insert("x-mongrelkv-handle", HeaderValue::from_static("handle-bin"));
+
+    // Disabled config fails closed with 400.
+    let disabled_resp = handle_put_page(
+        None,
+        Some(&bolt_target),
+        &bin_headers,
+        &Bytes::from(mkkv_bytes.clone()),
+    );
+    assert_eq!(disabled_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Enabled binary PUT succeeds (200) and stores in tenant-alpha.
+    let ok_resp = handle_put_page(
+        Some(cfg.as_ref()),
+        Some(&bolt_target),
+        &bin_headers,
+        &Bytes::from(mkkv_bytes.clone()),
+    );
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(cfg.page_store().len(), 1);
+
+    // Hydrating handle-bin as tenant-alpha succeeds; hydrating as tenant-beta fails closed!
+    let spec_alpha = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        page_handle: Some("handle-bin".to_owned()),
+        tenant_id: Some("tenant-alpha".to_owned()),
+        ..MongrelKvPageObject::default()
+    });
+    let plan = load_and_hydrate_pages(&cfg, &bolt_target, &[spec_alpha], None)?;
+    assert_eq!(plan.prefix_tokens(), 4);
+
+    let spec_beta = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        page_handle: Some("handle-bin".to_owned()),
+        tenant_id: Some("tenant-beta".to_owned()),
+        ..MongrelKvPageObject::default()
+    });
+    assert!(matches!(
+        load_and_hydrate_pages(&cfg, &bolt_target, &[spec_beta], None),
+        Err(OxilMongrelKvError::InvalidRequest(_))
+    ));
+
+    // JSON PUT with base64 payload succeeds and registers under tenant-beta.
+    let json_body = serde_json::to_vec(&json!({
+        "page_handle": "handle-json",
+        "tenant_id": "tenant-beta",
+        "mongrel_kv_v2_b64": encode_base64_for_test(&mkkv_bytes),
+    }))?;
+    let mut json_headers = HeaderMap::new();
+    json_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let json_resp = handle_put_page(
+        Some(cfg.as_ref()),
+        Some(&bolt_target),
+        &json_headers,
+        &Bytes::from(json_body),
+    );
+    assert_eq!(json_resp.status(), StatusCode::OK);
+    assert_eq!(cfg.page_store().len(), 2);
+
+    // Cross-tenant DELETE returns 404; owning-tenant DELETE returns 200 and evicts!
+    let mut beta_headers = HeaderMap::new();
+    beta_headers.insert("x-tenant-id", HeaderValue::from_static("tenant-beta"));
+    let del_wrong = handle_delete_page(Some(cfg.as_ref()), &beta_headers, "handle-bin");
+    assert_eq!(del_wrong.status(), StatusCode::NOT_FOUND);
+
+    let del_ok = handle_delete_page(Some(cfg.as_ref()), &bin_headers, "handle-bin");
+    assert_eq!(del_ok.status(), StatusCode::OK);
+    assert_eq!(cfg.page_store().len(), 1);
+
+    // Verify Axum Router mount for /props, POST /v1/mongrelkv/pages, DELETE /v1/mongrelkv/pages/{handle}.
+    let state = Arc::new((cfg, bolt_target));
+    let app =
+        Router::new()
+            .route(
+                "/props",
+                get(
+                    |State(st): State<
+                        Arc<(Arc<MongrelKvServerConfig>, OxilTargetArchitecture)>,
+                    >| async move {
+                        Json(MongrelKvProps::for_target(
+                            Some("bolt-e4b".to_owned()),
+                            Some(&st.1),
+                            Some(st.0.as_ref()),
+                        ))
+                    },
+                ),
+            )
+            .route(
+                "/v1/mongrelkv/pages",
+                post(
+                    |State(st): State<
+                        Arc<(Arc<MongrelKvServerConfig>, OxilTargetArchitecture)>,
+                    >,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        handle_put_page(Some(st.0.as_ref()), Some(&st.1), &headers, &body)
+                    },
+                ),
+            )
+            .route(
+                "/v1/mongrelkv/pages/{handle}",
+                delete(
+                    |State(st): State<
+                        Arc<(Arc<MongrelKvServerConfig>, OxilTargetArchitecture)>,
+                    >,
+                     headers: HeaderMap,
+                     AxumPath(h): AxumPath<String>| async move {
+                        handle_delete_page(Some(st.0.as_ref()), &headers, &h)
+                    },
+                ),
+            )
+            .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut stream = TcpStream::connect(addr).await?;
+    stream
+        .write_all(b"GET /props HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut resp_bytes = Vec::new();
+    stream.read_to_end(&mut resp_bytes).await?;
+    let resp_str = String::from_utf8(resp_bytes)?;
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_str.contains("\"supports_mongrel_kv\":true"));
+    assert!(resp_str.contains("\"mongrel_kv_format\":\"mkkv\""));
+    handle.abort();
+    Ok(())
+}

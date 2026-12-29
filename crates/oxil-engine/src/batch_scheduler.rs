@@ -111,6 +111,27 @@ pub(crate) fn run_batch_until_drained(
                 if slots_left == 0 || pending.is_empty() {
                     break;
                 }
+                if pending
+                    .front()
+                    .is_some_and(|p| p.job.req.mongrel_kv.is_some())
+                {
+                    if !active.is_empty() {
+                        break;
+                    }
+                    if let Some(p) = pending.pop_front() {
+                        drop(p.pending_guard);
+                        let ag = ActiveGuard::acquire(std::sync::Arc::clone(&rt.active_requests));
+                        if let Err((err, job, ig, ag, media)) =
+                            crate::single_turn::run_single_turn(rt, p.job, p.inflight_guard, ag)
+                        {
+                            had_any_media |= media;
+                            drop(ag);
+                            drop(ig);
+                            let _ = job.events_tx.send(GenerationEvent::Error(err));
+                        }
+                    }
+                    continue;
+                }
                 if pending.len() >= 2 && slots_left >= 2 {
                     let pack_cap = rt.model.prefill_pack_token_cap(&rt.backend);
                     let tok_lim = if active.len() <= 1 {
@@ -470,7 +491,8 @@ fn coalesce_and_bypass(
         .min(oxil_models::DIRECT_BATCH_MAX_STREAMS);
     let (mut short_q, mut kept) = (VecDeque::new(), VecDeque::with_capacity(pending.len()));
     while let Some(p) = pending.pop_front() {
-        if !collect_message_media(&p.job.req.messages).is_empty() {
+        if p.job.req.mongrel_kv.is_some() || !collect_message_media(&p.job.req.messages).is_empty()
+        {
             kept.push_back(p);
             continue;
         }
@@ -566,6 +588,9 @@ fn gather_packable_prefills(
     let mut group: Vec<InflightPrefill> = Vec::with_capacity(max_streams.min(pending.len()));
     let (mut packed_tokens, mut reserved_bytes, mut parked) = (0usize, 0u64, None);
     while group.len() < max_streams && !pending.is_empty() {
+        if pending[0].job.req.mongrel_kv.is_some() {
+            break;
+        }
         let est_prompt = rough_prompt_tokens_estimate(&pending[0].job, rt.max_context_tokens);
         let est_bytes =
             est_stream_cache_bytes(est_prompt, pending[0].job.req.max_tokens.max(1), rt.kv_mode);

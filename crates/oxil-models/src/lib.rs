@@ -87,7 +87,8 @@ pub use qwen4::{
     compute_interleaved_mrope_cos_sin, compute_logit_oracle_metrics,
     decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_yieldable,
     decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable,
-    plan_qwen4_batch_spec_lens,
+    hydrate_qwen4_cache_from_mhsp, plan_qwen4_batch_spec_lens, prefill_qwen4_from_mhsp,
+    qwen4_target_geometry, scrub_qwen4_cache,
 };
 pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;
@@ -102,7 +103,7 @@ pub use univ::{
     UnivPoolStats, UnivPreparedBatchSlot, UnivSessionManager, UnivStreamEvent, UnivYieldOutcome,
     UniversalConfig, UniversalGenOutcome, UniversalGenParams, UniversalModel,
     default_univ_hot_pool_bytes, default_univ_hot_slots, default_univ_max_batch_size,
-    sample_univ_batch_row,
+    sample_univ_batch_row, universal_target_geometry,
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};

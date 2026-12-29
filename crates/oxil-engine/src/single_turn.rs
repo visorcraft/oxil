@@ -87,6 +87,20 @@ pub(crate) fn run_single_turn(
     };
 
     let has_req_media = !collect_message_media(&job.req.messages).is_empty();
+    if job.req.mongrel_kv.is_some() && has_req_media {
+        return Err((
+            EngineError::CodedInvalidRequest {
+                code: "invalid_mongrel_kv_request",
+                message:
+                    "multimodal media attachments cannot be combined with MongrelKV prefix pages"
+                        .to_owned(),
+            },
+            job,
+            inflight_guard,
+            active_guard,
+            turn_had_media,
+        ));
+    }
     let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
     let pre_level = evaluate_reclaim_pressure(rt, gpu_now, phys_now, 0);
     let pending = rt.reclaim_pending.swap(false, Ordering::AcqRel);
@@ -146,36 +160,41 @@ pub(crate) fn run_single_turn(
         ));
     }
 
+    let has_mongrel_kv = job.req.mongrel_kv.is_some();
     let t_pre = Instant::now();
-    let prefill_res = match mm_prep.as_ref() {
-        Some(prep) => run_multimodal_prefill(
-            &rt.backend,
-            &rt.model,
-            rt.mtp.as_ref(),
-            rt.dflash.as_ref(),
-            &rt.cache_namespace,
-            rt.kv_mode,
-            &mut rt.store,
-            &mut rt.hot_pool,
-            prep,
-            max_tokens,
-        ),
-        None => run_adaptive_prefill(
-            &rt.backend,
-            &rt.model,
-            rt.mtp.as_ref(),
-            rt.dflash.as_ref(),
-            &rt.cache_namespace,
-            rt.kv_mode,
-            &mut rt.store,
-            &mut rt.hot_pool,
-            &chunks,
-            &flat_tokens,
-            max_tokens,
-            &rt.memory_guard,
-            &rt.gpu_active_bytes,
-            rt.base_gpu_bytes,
-        ),
+    let prefill_res = if let Some(plan) = job.req.mongrel_kv.as_ref() {
+        crate::mongrelkv_prefill::run_mongrelkv_prefill(rt, plan, &flat_tokens, max_tokens)
+    } else {
+        match mm_prep.as_ref() {
+            Some(prep) => run_multimodal_prefill(
+                &rt.backend,
+                &rt.model,
+                rt.mtp.as_ref(),
+                rt.dflash.as_ref(),
+                &rt.cache_namespace,
+                rt.kv_mode,
+                &mut rt.store,
+                &mut rt.hot_pool,
+                prep,
+                max_tokens,
+            ),
+            None => run_adaptive_prefill(
+                &rt.backend,
+                &rt.model,
+                rt.mtp.as_ref(),
+                rt.dflash.as_ref(),
+                &rt.cache_namespace,
+                rt.kv_mode,
+                &mut rt.store,
+                &mut rt.hot_pool,
+                &chunks,
+                &flat_tokens,
+                max_tokens,
+                &rt.memory_guard,
+                &rt.gpu_active_bytes,
+                rt.base_gpu_bytes,
+            ),
+        }
     };
     let mut prefill = match prefill_res {
         Ok(p) => p,
@@ -186,7 +205,12 @@ pub(crate) fn run_single_turn(
         t_pre.elapsed().as_secs_f64() * 1_000.0,
         prefill.ssd_hydrate_ms,
     );
-    let mut cache_summary = CacheSummary::from_prefill(&prefill, prompt_tokens, 0, 0);
+    let summary_prompt_tokens = if has_mongrel_kv {
+        prompt_tokens.saturating_add(prefill.prefix_reused)
+    } else {
+        prompt_tokens
+    };
+    let mut cache_summary = CacheSummary::from_prefill(&prefill, summary_prompt_tokens, 0, 0);
     let prefill_snap = prefill.snapshot();
     let mut committed_tokens = flat_tokens.clone();
 
@@ -231,8 +255,13 @@ pub(crate) fn run_single_turn(
     let keep_going = emitter.push_token(&rt.tokenizer, first_tok);
     let remaining = max_tokens.saturating_sub(1);
     let t_dec = Instant::now();
-    let can_batch = rt.max_batch_size > 1;
+    let can_batch = rt.max_batch_size > 1 && !has_mongrel_kv;
     let has_pending_now = || can_batch && rt.pending_chats.load(Ordering::Acquire) > 0;
+    let (spec_dflash, spec_mtp) = if has_mongrel_kv {
+        (None, None)
+    } else {
+        (rt.dflash.as_ref(), rt.mtp.as_ref())
+    };
 
     // Immediate promotion if concurrent arrivals queued while this request was prefilling.
     if keep_going && remaining > 0 && has_pending_now() {
@@ -294,9 +323,9 @@ pub(crate) fn run_single_turn(
             let outcome = match run_decode_loop_yieldable(
                 &rt.backend,
                 &rt.model,
-                rt.dflash.as_ref(),
+                spec_dflash,
                 prefill.dflash_ring.as_mut(),
-                rt.mtp.as_ref(),
+                spec_mtp,
                 prefill.mtp_state.as_mut(),
                 &mut prefill.cache,
                 &job.req.sampling,
@@ -405,9 +434,9 @@ pub(crate) fn run_single_turn(
         let outcome = match run_decode_loop_yieldable(
             &rt.backend,
             &rt.model,
-            rt.dflash.as_ref(),
+            spec_dflash,
             prefill.dflash_ring.as_mut(),
-            rt.mtp.as_ref(),
+            spec_mtp,
             prefill.mtp_state.as_mut(),
             &mut prefill.cache,
             &job.req.sampling,
@@ -610,6 +639,9 @@ pub(crate) fn run_single_turn(
     let draft_desynced = (constrained_steps > 0 || recovery_desynced || mtp_stats.is_none())
         && (prefill.mtp_state.is_some() || prefill.dflash_ring.is_some())
         && committed_tokens.len() > flat_tokens.len();
+    if has_mongrel_kv {
+        oxil_models::scrub_qwen4_cache(&mut prefill.cache);
+    }
     if let Err(e) = save_hot_session(
         &rt.backend,
         &mut rt.hot_pool,

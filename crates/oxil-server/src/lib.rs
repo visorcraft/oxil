@@ -12,6 +12,7 @@ mod mistral5_batch_mtp;
 mod mistral5_constrained;
 mod mistral5_routes;
 mod mistral5_sse;
+pub mod mongrelkv;
 mod openai;
 pub mod quantize;
 mod responses;
@@ -25,6 +26,7 @@ mod univ_batch_spec;
 mod univ_routes;
 
 pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
+pub use mongrelkv::MongrelKvCliArgs;
 pub use routes::{
     ApiError, AppState, HealthResponse, ModelSummary, ModelsListResponse, ServerDefaults,
     build_router,

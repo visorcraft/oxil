@@ -157,6 +157,10 @@ struct Cli {
     /// Enable per-commit Metal 4 GPU timing feedback (opt-in; disabled by default for M5 Pro decode speed, Issue #73).
     #[arg(long, default_value_t = false)]
     gpu_timing: bool,
+
+    /// Opt-in MongrelKV binary page allowlist and security verification policy.
+    #[command(flatten)]
+    mongrel_kv: oxil_server::MongrelKvCliArgs,
 }
 
 fn build_server_defaults(cli: &Cli) -> ServerDefaults {
@@ -325,6 +329,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             pool_cfg,
             memory_guard,
             build_server_defaults(&cli),
+            cli.mongrel_kv.build_config(&model_root)?,
         )
         .await;
     }
@@ -389,19 +394,25 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             univ_pool_cfg,
             memory_guard,
             build_server_defaults(&cli),
+            cli.mongrel_kv.build_config(&model_root)?,
         )
         .await;
     }
 
-    let (engine, mlx_version) = if cli.no_load {
+    let (engine, mlx_version, mongrel_kv) = if cli.no_load {
         let backend = MlxBackend::new()?;
         log_metal_runtime_caps(&backend);
-        (None, backend.version())
+        (
+            None,
+            backend.version(),
+            cli.mongrel_kv.build_config(&model_root)?,
+        )
     } else {
         let backend_probe = MlxBackend::new()?;
         log_metal_runtime_caps(&backend_probe);
         let ckpt = resolve_checkpoint_dir(&model_root)?;
         let (ckpt_dir, is_direct_fitq) = oxil_models::split_fitq_file_path(&ckpt);
+        let qwen4_mongrel_kv = cli.mongrel_kv.build_config(ckpt_dir)?;
         let ckpt_is_fitq = is_direct_fitq || has_fitq_file(ckpt_dir);
         let parsed_cfg = ModelConfig::from_dir(ckpt_dir).ok();
         let ckpt_bits = parsed_cfg
@@ -501,7 +512,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             "model loaded and Quest Metal shaders pre-warmed"
         );
         let ver = info_meta.mlx_version.clone();
-        (Some(eng), ver)
+        (Some(eng), ver, qwen4_mongrel_kv)
     };
 
     let defaults = build_server_defaults(&cli);
@@ -532,6 +543,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         engine,
         defaults,
         allow_local_media,
+        mongrel_kv,
     });
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
