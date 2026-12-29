@@ -371,6 +371,12 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
     }
 
     if !cli.no_load && is_inkling2_dir(&model_root) {
+        if cli.mongrel_kv.has_any_flag() {
+            return Err(
+                "Inkling 2 text-only backend does not support MongrelKV flags; remove --enable-mongrel-kv-dir / --mongrel-kv-*"
+                    .into(),
+            );
+        }
         return serve_inkling_checked(
             &model_root,
             &cli.host,
@@ -468,6 +474,12 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         log_metal_runtime_caps(&backend_probe);
         let ckpt = resolve_checkpoint_dir(&model_root)?;
         if is_inkling2_dir(&ckpt) {
+            if cli.mongrel_kv.has_any_flag() {
+                return Err(
+                    "Inkling 2 text-only backend does not support MongrelKV flags; remove --enable-mongrel-kv-dir / --mongrel-kv-*"
+                        .into(),
+                );
+            }
             return serve_inkling_checked(
                 &ckpt,
                 &cli.host,

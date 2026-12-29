@@ -13,9 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxil_backend::TokenId;
-use oxil_engine::{
-    MemoryGuard, current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level,
-};
+use oxil_engine::{MemoryGuard, current_phys_footprint};
 use oxil_models::{
     AudioEnrichOptions, ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt,
     Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
@@ -455,8 +453,8 @@ pub async fn serve_mistral5(
 pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
     crate::mongrelkv::mount_mistral5_mongrelkv_routes(
         Router::new()
-            .route("/health", get(m5_health_handler))
-            .route("/stats", get(m5_health_handler))
+            .route("/health", get(crate::health_diag::m5_health_handler))
+            .route("/stats", get(crate::health_diag::m5_health_handler))
             .route("/v1/models", get(m5_models_handler))
             .route("/v1/models/{*id}", get(m5_get_model_handler))
             .route("/v1/chat/completions", post(m5_chat_handler))
@@ -470,28 +468,6 @@ pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
     .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
     .layer(middleware::from_fn(cors_middleware))
     .with_state(state)
-}
-
-async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<serde_json::Value> {
-    let (pool, batch, phys) = (
-        state.sessions.pool_stats(),
-        state.batch.stats(),
-        current_phys_footprint().as_bytes(),
-    );
-    let p = crate::health_diag::direct_pressure_label(
-        &state.memory_guard,
-        phys,
-        macos_vm_pressure_level(),
-    );
-    Json(crate::health_diag::m5_health_payload(
-        p,
-        &state.model_id,
-        &state.model,
-        phys,
-        current_disk_read_bytes(),
-        &pool,
-        &batch,
-    ))
 }
 
 fn m5_model_summary(state: &Mistral5AppState) -> ModelSummary {

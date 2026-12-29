@@ -58,3 +58,37 @@ pub(crate) fn run_mongrelkv_prefill(
         prior_checkpoints: Vec::new(),
     })
 }
+
+/// If the front pending job carries a MongrelKV page, either waits for active streams to drain
+/// (`Some(false)`) or drains it via the isolated single-turn path (`Some(true)`).
+pub(crate) fn try_run_pending_mongrelkv(
+    rt: &mut WorkerRuntime,
+    pending: &mut std::collections::VecDeque<crate::batch_scheduler::PendingJob>,
+    has_active: bool,
+    had_any_media: &mut bool,
+) -> Option<bool> {
+    if !pending
+        .front()
+        .is_some_and(|p| p.job.req.mongrel_kv.is_some())
+    {
+        return None;
+    }
+    if has_active {
+        return Some(false);
+    }
+    if let Some(p) = pending.pop_front() {
+        drop(p.pending_guard);
+        let ag = crate::worker::ActiveGuard::acquire(std::sync::Arc::clone(&rt.active_requests));
+        if let Err((err, job, ig, ag, media)) =
+            crate::single_turn::run_single_turn(rt, p.job, p.inflight_guard, ag)
+        {
+            *had_any_media |= media;
+            drop(ag);
+            drop(ig);
+            let _ = job
+                .events_tx
+                .send(crate::types::GenerationEvent::Error(err));
+        }
+    }
+    Some(true)
+}

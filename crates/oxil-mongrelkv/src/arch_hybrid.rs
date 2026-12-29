@@ -204,13 +204,19 @@ impl Qwen4TargetGeometry {
                     seen_gdn += 1;
                 }
                 Qwen4LayerKind::Qsa if layer.row.layer_type == MHSP_LAYER_TYPE_QSA => {
-                    if (layer.row.presence & MHSP_PRESENCE_INDEXER) != 0
-                        && (layer.row.pool_stride == 0 || layer.row.pool_stride > 64)
-                    {
-                        return Err(OxilMongrelKvError::Validation(format!(
-                            "MHSP QSA layer {} indexer pool_stride={} outside [1, 64]",
-                            layer.row.layer_id, layer.row.pool_stride
-                        )));
+                    if (layer.row.presence & MHSP_PRESENCE_INDEXER) != 0 {
+                        if layer.row.pool_stride == 0 || layer.row.pool_stride > 64 {
+                            return Err(OxilMongrelKvError::Validation(format!(
+                                "MHSP QSA layer {} indexer pool_stride={} outside [1, 64]",
+                                layer.row.layer_id, layer.row.pool_stride
+                            )));
+                        }
+                        if layer.row.pool_stride != self.idx_kpool {
+                            return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
+                                "MHSP QSA layer {} pool_stride={} disagrees with target idx_kpool={}",
+                                layer.row.layer_id, layer.row.pool_stride, self.idx_kpool
+                            )));
+                        }
                     }
                     seen_qsa += 1;
                 }

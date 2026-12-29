@@ -64,6 +64,20 @@ pub struct MongrelKvCliArgs {
 }
 
 impl MongrelKvCliArgs {
+    /// Returns `true` if any `--enable-mongrel-kv-dir` or `--mongrel-kv-*` CLI flag was passed.
+    #[must_use]
+    pub fn has_any_flag(&self) -> bool {
+        !self.enable_mongrel_kv_dir.is_empty()
+            || self.mongrel_kv_expected_base_fingerprint.is_some()
+            || self.mongrel_kv_expected_system_prompt_sha256.is_some()
+            || self.mongrel_kv_hmac_key_env.is_some()
+            || self.mongrel_kv_require_manifest
+            || self.mongrel_kv_require_checksum
+            || self.mongrel_kv_require_system_prompt_sha256
+            || self.mongrel_kv_require_base_fingerprint
+            || self.mongrel_kv_strict_bolt_geometry
+    }
+
     /// Builds an opt-in [`MongrelKvServerConfig`], returning `Ok(None)` when disabled.
     pub fn build_config(
         &self,
@@ -466,7 +480,7 @@ pub(crate) fn reject_anthropic_thinking_for_mongrel_kv(
 ) -> Result<(), ApiError> {
     if let Some(ref th) = req.thinking {
         let kind = th.kind.trim().to_ascii_lowercase();
-        let enabled = kind != "disabled" && th.budget_tokens != Some(0);
+        let enabled = kind != "disabled" || th.budget_tokens.is_some_and(|b| b > 0);
         if enabled {
             return Err(map_mk_err(&OxilMongrelKvError::InvalidRequest(
                 "Anthropic `thinking` cannot be enabled on MongrelKV prefix turns".into(),
@@ -526,10 +540,13 @@ fn qwen4_target_from_state(state: &AppState) -> (Option<String>, Option<OxilTarg
     match state.engine.as_ref() {
         Some(eng) => {
             let info = eng.model_info();
-            let target = info
-                .qwen4_geometry
-                .clone()
-                .map(OxilTargetArchitecture::Qwen4Moe);
+            let target = if info.kv_mode == oxil_models::KvQuantMode::Bf16 {
+                info.qwen4_geometry
+                    .clone()
+                    .map(OxilTargetArchitecture::Qwen4Moe)
+            } else {
+                None
+            };
             (Some(info.model_id.clone()), target)
         }
         None => (None, None),
@@ -575,11 +592,21 @@ fn univ_target_from_state(state: &UniversalAppState) -> OxilTargetArchitecture {
 
 async fn univ_props_handler(State(state): State<Arc<UniversalAppState>>) -> Json<MongrelKvProps> {
     let target = univ_target_from_state(&state);
-    Json(MongrelKvProps::for_target(
+    let mut props = MongrelKvProps::for_target(
         Some(state.model_id.clone()),
         Some(&target),
         state.mongrel_kv.as_deref(),
-    ))
+    );
+    // DirectUnivEngine validates pages but does not yet expose host-to-GPU KV upload;
+    // advertise honest runtime support on `/props` so clients never expect live injection.
+    props.supports_mongrel_kv = false;
+    props.supports_mongrel_kv_v2 = false;
+    props.supports_mongrel_kv_hybrid = false;
+    props.supports_mongrel_kv_page_cache = false;
+    props.supports_mongrel_kv_binary_put = false;
+    props.supports_mongrel_kv_kv_min_pos = false;
+    props.mongrel_kv_format = "none";
+    Json(props)
 }
 
 async fn univ_put_page_handler(
@@ -651,4 +678,48 @@ pub(crate) fn resolve_mistral5_anthropic(
         anthropic_system_prompt_sha256(req.system.as_ref(), &req.messages),
     )?;
     Ok(())
+}
+
+/// Fails closed when MongrelKV fields are sent to the Inkling 2 OpenAI endpoint.
+pub(crate) fn reject_inkling_mongrelkv_openai(req: &ChatCompletionRequest) -> Result<(), ApiError> {
+    let input = extract_openai_input(req)?;
+    if !input.is_present() {
+        return Ok(());
+    }
+    Err(map_mk_err(&OxilMongrelKvError::UnsupportedArchitecture(
+        "Inkling 2 (`inkling2_loop`) backend does not support MongrelKV prefix hydration".into(),
+    )))
+}
+
+/// Fails closed when MongrelKV fields are sent to the Inkling 2 Anthropic endpoint.
+pub(crate) fn reject_inkling_mongrelkv_anthropic(
+    req: &AnthropicMessagesRequest,
+) -> Result<(), ApiError> {
+    let input = MongrelKvRequestInput {
+        mongrel_kv_page: req.mongrel_kv_page.clone(),
+        mongrel_kv_pages: req.mongrel_kv_pages.clone(),
+    };
+    if !input.is_present() {
+        return Ok(());
+    }
+    Err(map_mk_err(&OxilMongrelKvError::UnsupportedArchitecture(
+        "Inkling 2 (`inkling2_loop`) backend does not support MongrelKV prefix hydration".into(),
+    )))
+}
+
+/// Builds `/props` capability payload for the Inkling 2 router (always disabled).
+#[must_use]
+pub(crate) fn inkling_props(model_id: String, architecture: String) -> MongrelKvProps {
+    MongrelKvProps {
+        model_id: Some(model_id),
+        architecture,
+        supports_mongrel_kv: false,
+        supports_mongrel_kv_v2: false,
+        supports_mongrel_kv_hybrid: false,
+        supports_mongrel_kv_page_cache: false,
+        supports_mongrel_kv_binary_put: false,
+        supports_mongrel_kv_kv_min_pos: false,
+        mongrel_kv_format: "none",
+        cached_pages: 0,
+    }
 }

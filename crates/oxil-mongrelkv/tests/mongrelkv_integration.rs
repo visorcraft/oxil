@@ -2083,3 +2083,30 @@ async fn page_cache_put_delete_props_and_tenant_isolated_handle_hydration()
     handle.abort();
     Ok(())
 }
+
+#[test]
+fn mhsp_pool_stride_mismatch_against_target_idx_kpool_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read(conformance_dir().join("positive/mhsp_v2_int8_g32.mhsp"))?;
+    let mut page = Qwen4StatePage::decode(&raw)?;
+    let target = Qwen4TargetGeometry::from_mhsp_page(&page);
+    target.validate_mhsp_page(&page)?;
+
+    // Mutate a QSA row's pool_stride so it disagrees with header/target idx_kpool.
+    let Some(qsa_row) = page
+        .layers
+        .iter_mut()
+        .find(|l| (l.row.presence & mongrelkv::MHSP_PRESENCE_INDEXER) != 0)
+    else {
+        return Err("positive MHSP fixture missing QSA indexer layer".into());
+    };
+    qsa_row.row.pool_stride = if target.idx_kpool == 4 { 2 } else { 4 };
+    let Err(err) = target.validate_mhsp_page(&page) else {
+        return Err("pool_stride != idx_kpool must fail closed".into());
+    };
+    assert!(matches!(
+        err,
+        OxilMongrelKvError::UnsupportedArchitecture(_)
+    ));
+    Ok(())
+}

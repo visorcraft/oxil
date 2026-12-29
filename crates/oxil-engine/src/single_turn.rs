@@ -641,8 +641,7 @@ pub(crate) fn run_single_turn(
         && committed_tokens.len() > flat_tokens.len();
     if has_mongrel_kv {
         oxil_models::scrub_qwen4_cache(&mut prefill.cache);
-    }
-    if let Err(e) = save_hot_session(
+    } else if let Err(e) = save_hot_session(
         &rt.backend,
         &mut rt.hot_pool,
         prefill.preserve_existing_hot,

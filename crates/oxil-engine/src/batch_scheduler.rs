@@ -8,13 +8,15 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
 use oxil_backend::{ComputeBackend, TokenId};
-use oxil_kv::ChunkReuseMode;
 use oxil_models::{
     BatchLogitsMode, Qwen4Cache, Qwen4MoeModel, apply_preserve_thinking, collect_message_media,
 };
 use tokio::sync::mpsc;
 
-use crate::batch_hot::{DECODE_BURST_WHILE_PREFILLING, decode_first_prefill_budget};
+use crate::batch_hot::{
+    DECODE_BURST_WHILE_PREFILLING, decode_first_prefill_budget, exact_cached_prefix,
+    rough_prompt_tokens_estimate,
+};
 use crate::batch_slot::{
     ActiveSlot, InflightPrefill, PrefillDriverKind, apply_sampled_token, finalize_slot,
     finish_prefill_to_slot, prepare_inflight_prefill, sample_batch_rows, step_inflight_prefill,
@@ -112,26 +114,16 @@ pub(crate) fn run_batch_until_drained(
                 if slots_left == 0 || pending.is_empty() {
                     break;
                 }
-                if pending
-                    .front()
-                    .is_some_and(|p| p.job.req.mongrel_kv.is_some())
-                {
-                    if !active.is_empty() {
-                        break;
+                if let Some(ran) = crate::mongrelkv_prefill::try_run_pending_mongrelkv(
+                    rt,
+                    &mut pending,
+                    !active.is_empty(),
+                    &mut had_any_media,
+                ) {
+                    if ran {
+                        continue;
                     }
-                    if let Some(p) = pending.pop_front() {
-                        drop(p.pending_guard);
-                        let ag = ActiveGuard::acquire(std::sync::Arc::clone(&rt.active_requests));
-                        if let Err((err, job, ig, ag, media)) =
-                            crate::single_turn::run_single_turn(rt, p.job, p.inflight_guard, ag)
-                        {
-                            had_any_media |= media;
-                            drop(ag);
-                            drop(ig);
-                            let _ = job.events_tx.send(GenerationEvent::Error(err));
-                        }
-                    }
-                    continue;
+                    break;
                 }
                 if pending.len() >= 2 && slots_left >= 2 {
                     let pack_cap = rt.model.prefill_pack_token_cap(&rt.backend);
@@ -477,19 +469,6 @@ fn job_chunks_and_prefix(rt: &mut WorkerRuntime, job: &WorkerJob) -> (Vec<Vec<To
     (chunks, cached)
 }
 
-fn exact_cached_prefix(rt: &WorkerRuntime, chunks: &[Vec<TokenId>]) -> usize {
-    if chunks.is_empty() {
-        return 0;
-    }
-    let refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
-    rt.store
-        .plan(&rt.cache_namespace, &refs)
-        .iter()
-        .take_while(|p| p.mode == ChunkReuseMode::ExactPrefixBoundary)
-        .map(|p| p.token_len)
-        .sum()
-}
-
 fn make_active_producer(rt: &mut WorkerRuntime, ip: &InflightPrefill) -> Option<ActiveProducer> {
     if !matches!(ip.driver, PrefillDriverKind::Text(_))
         || ip.flat_tokens.len() < MIN_COALESCE_PREFIX_TOKENS
@@ -596,16 +575,6 @@ fn choose_prefill_tick_budget(rt: &WorkerRuntime, active_empty: bool) -> usize {
     } else {
         PREFILL_BUDGET_NORMAL
     }
-}
-
-fn rough_prompt_tokens_estimate(job: &WorkerJob, max_ctx: usize) -> usize {
-    let chars: usize = job
-        .req
-        .messages
-        .iter()
-        .map(|m| m.content.len() + m.reasoning_content.as_deref().map_or(0, str::len))
-        .sum();
-    (chars / 3).saturating_add(64).min(max_ctx)
 }
 
 fn gather_packable_prefills(
