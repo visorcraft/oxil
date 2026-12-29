@@ -1,12 +1,19 @@
 //! Safe Rust wrapper over the pure Direct Metal 4 Mistral 5 (`NemoChonk`) execution engine.
 
-use crate::{MetalError, ffi::raw, ffi_m5::raw_m5};
+use crate::{MetalError, ffi::raw, ffi_m5::raw_m5, ffi_sampling};
 
+pub use ffi_sampling::{GpuSampleEvalOut, GpuSampleRowDescFfi};
 pub use raw::{
     M5BlockDesc, M5DraftOut, M5EngineInitDesc, M5ExpertDesc, M5FitqExpertDesc, M5LinearDesc,
     M5MemStats, M5MtpDesc, M5StepOut, M5TensorRef,
 };
-pub use raw_m5::M5StateLayout;
+pub use raw_m5::{M5HyprexStats, M5StateLayout};
+
+/// Runs the standalone HYPREX v1 unit + multi-slab + `PrefillBypass` self-test.
+pub fn hyprex_selftest() -> Result<(), MetalError> {
+    raw_m5::oxil_metal_hyprex_selftest()?;
+    Ok(())
+}
 
 /// Compiles all 27 Mistral 5 Metal 3/4 shaders into the binary archive and runs the MXFP4 kernel self-test.
 #[must_use]
@@ -260,6 +267,43 @@ impl Mistral5MetalEngine {
         )?)
     }
 
+    /// Runs a zero-readback GPU-sampled forward pass (`1` row for solo, `1..=4` rows for MTP verify
+    /// with exact Leviathan speculative acceptance). Eliminates `1-4 MB` FP32 logits readback and
+    /// CPU 262K softmax/sort.
+    pub fn forward_sampled(
+        &self,
+        tokens: &[u32],
+        save_spec_snapshots: bool,
+        sync_mtp_prefill: bool,
+        sample_rows: &[GpuSampleRowDescFfi],
+    ) -> Result<GpuSampleEvalOut, MetalError> {
+        Ok(ffi_sampling::raw_sampling::oxil_metal_m5_forward_sampled(
+            self.handle,
+            tokens,
+            save_spec_snapshots,
+            sync_mtp_prefill,
+            sample_rows,
+        )?)
+    }
+
+    /// Executes one zero-readback GPU-sampled continuous-batching decode step across `B` (`1..=32`)
+    /// isolated slots (supports heterogeneous greedy + sampled rows in one pass).
+    pub fn forward_batch_sampled(
+        &self,
+        slot_ids: &[u32],
+        tokens: &[u32],
+        sample_rows: &[GpuSampleRowDescFfi],
+    ) -> Result<GpuSampleEvalOut, MetalError> {
+        Ok(
+            ffi_sampling::raw_sampling::oxil_metal_m5_forward_batch_sampled(
+                self.handle,
+                slot_ids,
+                tokens,
+                sample_rows,
+            )?,
+        )
+    }
+
     /// Executes one shared-weight speculative MTP verify step across `B` (`1..=4`) isolated slots x
     /// `verify_len` (`2..=4`) tokens per slot, returning `[B * verify_len]` argmax token IDs and
     /// optionally copying `[B * verify_len * vocab_size]` FP32 logits.
@@ -314,6 +358,11 @@ impl Mistral5MetalEngine {
     /// Returns live memory usage, KV positions, and Metal 4 status.
     pub fn mem_stats(&self) -> Result<M5MemStats, MetalError> {
         Ok(raw::oxil_metal_m5_mem_stats(self.handle)?)
+    }
+
+    /// Returns live HYPREX v1 tiered expert cache stats (active=false when full model fits in RAM).
+    pub fn hyprex_stats(&self) -> Result<M5HyprexStats, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_hyprex_stats(self.handle)?)
     }
 
     /// Copies the last committed post-norm hidden state `[dim]` into `out_hidden` (FP32).
@@ -518,6 +567,14 @@ mod tests {
         assert!(
             selftest(),
             "Mistral 5 Metal 4 shader compilation + MXFP4 selftest failed"
+        );
+    }
+
+    #[test]
+    fn m5_hyprex_arena_multislab_and_bypass_selftest() {
+        assert!(
+            hyprex_selftest().is_ok(),
+            "HYPREX v1 multi-slab / DLFU / PrefillBypass selftest failed"
         );
     }
 

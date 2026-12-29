@@ -126,4 +126,17 @@ GpuSampleEvalOut oxil_metal_gpu_sample_eval(
     std::uint32_t mask_words_per_row,
     bool prefer_metal4);
 
+GpuSampleEvalOut oxil_metal_m5_forward_sampled(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> tokens,
+    bool save_spec_snapshots,
+    bool sync_mtp_prefill,
+    rust::Slice<const GpuSampleRowDescFfi> sample_rows);
+
+GpuSampleEvalOut oxil_metal_m5_forward_batch_sampled(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens,
+    rust::Slice<const GpuSampleRowDescFfi> sample_rows);
+
 }  // namespace oxil::metal

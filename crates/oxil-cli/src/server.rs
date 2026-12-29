@@ -43,6 +43,10 @@ pub struct ServerConfig {
     pub chunk_tokens: usize,
     /// `NVMe` SSD cache quota in GiB (default `12`).
     pub ssd_max_gb: u64,
+    /// HYPREX SSD-tiered MoE expert caching policy (`auto` or `off`).
+    pub hyprex: String,
+    /// Optional explicit HYPREX RAM budget cap in GiB (`None` = auto).
+    pub hyprex_budget_gb: Option<f64>,
     /// `NVMe` SSD cache + PID/log directory.
     pub cache_dir: PathBuf,
     /// Optional memory ceiling override in GiB (`None` = auto ~85% unified RAM).
@@ -128,6 +132,14 @@ impl ServerConfig {
             .and_then(|s| s.parse().ok())
             .or(saved.ssd_max_gb)
             .unwrap_or(12);
+        let hyprex = env_str("OXIL_HYPREX")
+            .or_else(|| (parse_env_bool("OXIL_NO_HYPREX") == Some(true)).then(|| "off".to_owned()))
+            .or(saved.hyprex)
+            .map_or_else(|| "auto".to_owned(), |s| s.trim().to_ascii_lowercase());
+        let hyprex_budget_gb = env_str("OXIL_HYPREX_BUDGET_GB")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1024.0)
+            .or(saved.hyprex_budget_gb);
         let cache_dir = env_str("OXIL_SSD_CACHE_DIR")
             .or(saved.ssd_cache_dir)
             .map_or_else(
@@ -166,6 +178,8 @@ impl ServerConfig {
             vision,
             chunk_tokens,
             ssd_max_gb,
+            hyprex,
+            hyprex_budget_gb,
             cache_dir,
             memory_ceiling_gib,
             allow_local_media,
@@ -459,6 +473,13 @@ pub(crate) fn dflash_matches_model(
         return false;
     };
     let Ok(m_raw) = fs::read_to_string(model_dir.join("config.json")) else {
+        if let Some(mh) = crate::gguf_pull::inspect_gguf_hidden_size(model_dir)
+            && let Some(dh) = df_val
+                .get("hidden_size")
+                .and_then(serde_json::Value::as_u64)
+        {
+            return mh == dh;
+        }
         return true;
     };
     let Ok(m_val) = serde_json::from_str::<serde_json::Value>(&m_raw) else {
@@ -508,6 +529,20 @@ pub(crate) fn dflash_matches_model(
     true
 }
 
+fn is_inkling2_dir(dir: &std::path::Path) -> bool {
+    let Ok(raw) = fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let mt = val
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    matches!(mt, "inkling2" | "inkling2_loop" | "inkling2_loop_text")
+}
+
 pub(crate) fn build_server_args(
     cfg: &ServerConfig,
     extra_args: &[String],
@@ -533,23 +568,32 @@ pub(crate) fn build_server_args(
             cfg.cache_dir.to_string_lossy().into_owned(),
         ]);
     }
-    let is_m5 = is_mistral5_dir(&model_dir);
-    if !is_m5 && !has_cli_flag(extra_args, "--ple-offload") {
+    let skip_qwen_flags = is_mistral5_dir(&model_dir) || is_inkling2_dir(&model_dir);
+    if !skip_qwen_flags && !has_cli_flag(extra_args, "--ple-offload") {
         args.extend(["--ple-offload".to_owned(), cfg.ple_offload.clone()]);
     }
-    if !is_m5 && !has_cli_flag(extra_args, "--ple-cache-mb") {
+    if !skip_qwen_flags && !has_cli_flag(extra_args, "--ple-cache-mb") {
         args.extend(["--ple-cache-mb".to_owned(), cfg.ple_cache_mb.to_string()]);
     }
     if !has_cli_flag(extra_args, "--vision") {
         args.extend(["--vision".to_owned(), cfg.vision.clone()]);
     }
-    if !is_m5
+    if !has_cli_flag(extra_args, "--hyprex") {
+        args.extend(["--hyprex".to_owned(), cfg.hyprex.clone()]);
+    }
+    if cfg.hyprex != "off"
+        && !has_cli_flag(extra_args, "--hyprex-budget-gb")
+        && let Some(gb) = cfg.hyprex_budget_gb
+    {
+        args.extend(["--hyprex-budget-gb".to_owned(), format!("{gb}")]);
+    }
+    if !skip_qwen_flags
         && cfg.no_dflash
         && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
     {
         args.push("--no-dflash".to_owned());
-    } else if !is_m5
+    } else if !skip_qwen_flags
         && !cfg.no_dflash
         && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
@@ -717,12 +761,35 @@ mod tests {
             )
             .is_ok()
         );
-        let cfg =
-            ServerConfig::from_env(None, None, Some(qwen4_dir), Some(glimmer_df), false, false);
+        let cfg = ServerConfig::from_env(
+            None,
+            None,
+            Some(qwen4_dir),
+            Some(glimmer_df.clone()),
+            false,
+            false,
+        );
         let args = build_server_args(&cfg, &[]).unwrap_or_default();
         assert!(
             !args.iter().any(|a| a == "--dflash-dir"),
             "incompatible Glimmer block_size=16 drafter must not be forwarded to Qwen4: {args:?}"
+        );
+        let ink_dir = root.join("Inkling-2-Mini-MLX-4bit");
+        assert!(std::fs::create_dir_all(&ink_dir).is_ok());
+        assert!(
+            std::fs::write(
+                ink_dir.join("config.json"),
+                r#"{"model_type":"inkling2_loop","hidden_size":2304}"#
+            )
+            .is_ok()
+        );
+        let ink_cfg =
+            ServerConfig::from_env(None, None, Some(ink_dir), Some(glimmer_df), false, false);
+        let ink_args = build_server_args(&ink_cfg, &[]).unwrap_or_default();
+        assert!(
+            !ink_args
+                .iter()
+                .any(|a| a == "--dflash-dir" || a == "--ple-offload")
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -340,7 +340,7 @@ void encode_q4_qsa_branch(
        tree.mask_packed[4], tree.mask_packed[5], tree.mask_packed[6], tree.mask_packed[7]}};
   Q4QsaNaxParams nax_ap{};
   std::memcpy(&nax_ap, &ap, sizeof(nax_ap));
-  const bool used_qsa_nax = stream.using_metal4() && oxil_attn_nax_prefill_ok() &&
+  const bool used_qsa_nax = stream.nax_enabled() && oxil_attn_nax_prefill_ok() &&
       qa.head_dim == 256u && qa.compress_ratio == 4u && (L >= 2u || !has_sparse) &&
       encode_qwen4_qsa_attn_nax(
           stream, sc.qsa_q, k_main, lc.kv_is_tq4 ? k_sc : k_main,

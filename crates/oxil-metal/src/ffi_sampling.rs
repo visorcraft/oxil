@@ -217,6 +217,21 @@ pub mod raw_sampling {
             vocab_sub_n: u32,
             prefer_metal4: bool,
         ) -> Result<DFlashBatchStepOut>;
+
+        fn oxil_metal_m5_forward_sampled(
+            handle: u64,
+            tokens: &[u32],
+            save_spec_snapshots: bool,
+            sync_mtp_prefill: bool,
+            sample_rows: &[GpuSampleRowDescFfi],
+        ) -> Result<GpuSampleEvalOut>;
+
+        fn oxil_metal_m5_forward_batch_sampled(
+            handle: u64,
+            slot_ids: &[u32],
+            tokens: &[u32],
+            sample_rows: &[GpuSampleRowDescFfi],
+        ) -> Result<GpuSampleEvalOut>;
     }
 }
 

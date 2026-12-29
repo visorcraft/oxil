@@ -208,7 +208,7 @@ impl Qwen4MoeModel {
             true,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
 
         self.commit_direct_metadata(cache, &[token], &[0]);
@@ -266,7 +266,7 @@ impl Qwen4MoeModel {
             true,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
 
         let Some(&next_id) = step.argmax_tokens.first() else {
@@ -400,7 +400,7 @@ impl Qwen4MoeModel {
             false,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
 
         Ok(Some(DirectVerifyOut {
@@ -494,7 +494,7 @@ impl Qwen4MoeModel {
             prefer_metal4_queue(),
             !reuse_taps,
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         self.commit_direct_metadata(cache, &state.tokens, commit_indices);
         let kept = match (taps_tensor, taps_raw, used_scratch_taps) {
             (None, Some(raw), true) if out.taps_mtl_buf != 0 => Some(DirectCommitTaps::Scratch {

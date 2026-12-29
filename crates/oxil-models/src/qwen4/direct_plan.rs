@@ -456,7 +456,7 @@ impl Qwen4MoeModel {
                 || ne != ne2
                 || ne > 512
                 || moe.top_k == 0
-                || moe.top_k > 8
+                || moe.top_k > 16
                 || ne < moe.top_k
                 || gu_out != 2 * ni
                 || !ni_ok
@@ -524,6 +524,7 @@ impl Qwen4MoeModel {
                     rt_down: rt_dn,
                     sh_gate_up: sh_gu,
                     sh_down: sh_dn,
+                    hyprex_tiered_idx: moe.hyprex_tiered_idx(),
                 },
             });
         }
@@ -538,6 +539,7 @@ impl Qwen4MoeModel {
             final_hc,
             lm_head,
             layers,
+            hyprex_handle: self.hyprex.as_ref().map_or(0, |h| h.raw()),
         };
         if let Ok(mut guard) = self.direct_plan.lock() {
             *guard = Some(DirectQwen4Cache::Ready(Box::new(plan.clone())));

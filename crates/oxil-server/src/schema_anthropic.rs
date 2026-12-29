@@ -63,6 +63,15 @@ pub struct AnthropicMessagesRequest {
     /// Optional ordered MongrelKV binary page list (requires `--enable-mongrel-kv-dir`).
     #[serde(default)]
     pub mongrel_kv_pages: Option<Vec<oxil_mongrelkv::MongrelKvPageSpec>>,
+    /// Optional speculative-decoding request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub speculative: Option<Value>,
+    /// Optional bundled-MTP request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub mtp: Option<Value>,
+    /// Optional DFlash request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub dflash: Option<Value>,
 }
 
 /// Anthropic `output_config` block controlling adaptive reasoning effort and structured output format.

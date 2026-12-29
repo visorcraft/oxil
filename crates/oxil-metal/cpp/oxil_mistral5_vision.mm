@@ -187,7 +187,7 @@ struct Mistral5VisionImpl {
         sp.file_start = m.first;
         const std::size_t clamped_end = std::min(m.second, file_sz);
         sp.map_len = (clamped_end - sp.file_start + page - 1u) & ~(page - 1u);
-        sp.ptr = mmap(nullptr, sp.map_len, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(sp.file_start));
+        sp.ptr = mmap(nullptr, sp.map_len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(sp.file_start));
         close(fd);
         if (sp.ptr == MAP_FAILED) {
           sp.ptr = nullptr;
@@ -207,7 +207,8 @@ struct Mistral5VisionImpl {
       }
       if (!stream) {
         const auto& caps = OxilContext::instance().caps();
-        stream = std::make_unique<OxilCommandStream>(caps.has_metal4_queue && caps.has_residency_set, false);
+        stream = std::make_unique<OxilCommandStream>(
+            caps.has_metal4_queue && caps.has_residency_set, false, 1);
       }
       resident = true;
       res_dirty = true;
@@ -386,7 +387,7 @@ void encode_vit_gemm_raw(
   };
 
   const bool use_nax =
-      s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+      s.nax_enabled() &&
       T >= 5u && (K % 64u) == 0u &&
       (is_fp8 ? (psos.fp8_gemm_nax != nil)
               : (psos.bf16_gemm_nax != nil && (w.offset % 16u) == 0u));

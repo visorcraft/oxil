@@ -1,4 +1,5 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_qwen4_hyprex.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 
 #include <cmath>
@@ -132,6 +133,12 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
       batch_res.clear();
       pinned_scratch_bufs[0] = 0ULL;
       pinned_scratch_bufs[1] = 0ULL;
+      if (OxilContext::instance().m4_poisoned()) {
+        // Quarantine law: the dead submission may still reference the old arena's buffers, so keep
+        // the whole arena alive for the process lifetime instead of releasing it.
+        std::shared_ptr<OxilArena> old_arena(std::move(arena));
+        OxilContext::instance().retire_owned(old_arena);
+      }
     }
     arena = std::make_unique<OxilArena>(OxilContext::instance().device(), alloc_p, alloc_s);
   }
@@ -141,46 +148,56 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
 
 OxilCommandStream& Qwen4Runtime::ensure_kick(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
-  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
-      && !ctx.weight_residency_capped()) {
-    if (!kick_m4) kick_m4 = std::make_unique<OxilCommandStream>(true);
+  if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
+      ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
+    if (!kick_m4) kick_m4 = std::make_unique<OxilCommandStream>(true, true, 1);
     return *kick_m4;
   }
-  if (!kick_m3) kick_m3 = std::make_unique<OxilCommandStream>(false);
+  if (!kick_m3) kick_m3 = std::make_unique<OxilCommandStream>(false, true, 1);
   return *kick_m3;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_body(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
-  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
-      && !ctx.weight_residency_capped()) {
-    if (!body_m4) body_m4 = std::make_unique<OxilCommandStream>(true);
+  if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
+      ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
+    if (!body_m4) body_m4 = std::make_unique<OxilCommandStream>(true, true, 1);
     return *body_m4;
   }
-  if (!body_m3) body_m3 = std::make_unique<OxilCommandStream>(false);
+  if (!body_m3) body_m3 = std::make_unique<OxilCommandStream>(false, true, 1);
   return *body_m3;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_commit_m3() {
-  if (!commit_m3) commit_m3 = std::make_unique<OxilCommandStream>(false, false);
+  if (!commit_m3) commit_m3 = std::make_unique<OxilCommandStream>(false, false, 1);
   return *commit_m3;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_commit_m4() {
-  if (!commit_m4) commit_m4 = std::make_unique<OxilCommandStream>(true, false);
+  if (!commit_m4) commit_m4 = std::make_unique<OxilCommandStream>(true, false, 1);
   return *commit_m4;
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_taps_m4() {
-  if (!taps_m4) taps_m4 = std::make_unique<OxilCommandStream>(true, false);
+  if (!taps_m4) taps_m4 = std::make_unique<OxilCommandStream>(true, false, 1);
   return *taps_m4;
 }
 
+OxilCommandStream& Qwen4Runtime::ensure_hyprex_aux_m4() {
+  if (!hyprex_aux_m4) hyprex_aux_m4 = std::make_unique<OxilCommandStream>(true, true, 1);
+  return *hyprex_aux_m4;
+}
+
 void Qwen4Runtime::wait_commit() {
-  if (taps_m4) taps_m4->wait_and_check_committed();
+  // Lifetime law: after an abandonment/timeout the poisoned Metal 4 streams are never waited again
+  // and transient allocations stay quarantined; the Metal 3 `commit_m3` drain still runs so
+  // demoted work completes normally.
+  const bool poisoned = OxilContext::instance().m4_poisoned();
+  if (hyprex_aux_m4 && !poisoned) hyprex_aux_m4->wait_and_check_committed();
+  if (taps_m4 && !poisoned) taps_m4->wait_and_check_committed();
   if (commit_m3) commit_m3->wait_and_check_committed();
-  if (commit_m4) commit_m4->wait_and_check_committed();
-  transient_res.clear_step();
+  if (commit_m4 && !poisoned) commit_m4->wait_and_check_committed();
+  if (!poisoned) transient_res.clear_step();
 }
 
 void oxil_metal_qwen4_sync() {
@@ -230,7 +247,8 @@ void qwen4_wait_before_m4_commit(OxilCommandStream& stream) {
 void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
   const std::uint64_t cur_epoch = OxilContext::instance().weight_residency_epoch();
   if (pinned_epoch == cur_epoch && pinned_embed == plan.embed_tokens.w_buf &&
-      pinned_lm == plan.lm_head.w_buf && pinned_n_layers == plan.layers.size()) {
+      pinned_lm == plan.lm_head.w_buf && pinned_n_layers == plan.layers.size() &&
+      pinned_hyprex == plan.hyprex_handle) {
     return;
   }
   g_qsa_k_idx_ln_bufs.clear();
@@ -270,10 +288,18 @@ void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
     pin_lin(ly.moe.sh_gate_up);
     pin_lin(ly.moe.sh_down);
   }
+  if (plan.hyprex_handle != 0ULL) {
+    std::vector<id<MTLBuffer>> hx_bufs;
+    q4_hyprex_append_pinned_buffers(plan.hyprex_handle, hx_bufs);
+    for (id<MTLBuffer> b : hx_bufs) {
+      if (b) OxilContext::instance().pin_weight_buffer(b);
+    }
+  }
   OxilContext::instance().commit_weight_residency();
   pinned_embed = plan.embed_tokens.w_buf;
   pinned_lm = plan.lm_head.w_buf;
   pinned_n_layers = plan.layers.size();
+  pinned_hyprex = plan.hyprex_handle;
   pinned_epoch = cur_epoch;
   g_qsa_k_idx_epoch = cur_epoch;
 }
@@ -285,7 +311,8 @@ void Qwen4Runtime::attach_transient_residency(
     std::uint64_t extra0,
     std::uint64_t extra1,
     std::uint64_t extra2,
-    std::uint64_t extra3) {
+    std::uint64_t extra3,
+    std::uint64_t hyprex_handle) {
   if (!s0.using_metal4()) return;
   std::vector<id<MTLBuffer>> stable;
   std::vector<id<MTLBuffer>> step;
@@ -304,6 +331,7 @@ void Qwen4Runtime::attach_transient_residency(
   if (body_m4) body_m4->collect_internal_buffers(stable);
   if (commit_m4) commit_m4->collect_internal_buffers(stable);
   if (taps_m4) taps_m4->collect_internal_buffers(stable);
+  if (hyprex_aux_m4) hyprex_aux_m4->collect_internal_buffers(stable);
   if (g_qsa_k_idx_epoch == OxilContext::instance().weight_residency_epoch()) {
     for (std::uint64_t raw : g_qsa_k_idx_ln_bufs) push_raw(stable, raw);
   }
@@ -330,6 +358,9 @@ void Qwen4Runtime::attach_transient_residency(
   push_step(extra1);
   push_step(extra2);
   push_step(extra3);
+  if (hyprex_handle != 0ULL) {
+    q4_hyprex_append_bypass_buffers(hyprex_handle, step);
+  }
   transient_res.attach(s0, s1, stable, step, "oxil.metal.qwen4");
 }
 
@@ -386,8 +417,8 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const bool do_hidden_gather = (hidden_out_buf != 0ULL);
 
     const auto& ctx = OxilContext::instance();
-    const bool use_m4 = prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
-        && !ctx.weight_residency_capped();
+    const bool use_m4 = prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
+        ctx.caps().has_residency_set && !ctx.weight_residency_capped();
     const bool async_commit = !sync_wait;
     OxilCommandStream& stream = async_commit
         ? (use_m4 ? rt.ensure_commit_m4() : rt.ensure_commit_m3())

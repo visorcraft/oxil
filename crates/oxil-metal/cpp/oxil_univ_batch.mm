@@ -17,11 +17,6 @@ namespace {
 
 inline std::size_t align256_u(std::size_t n) { return (n + 255u) & ~std::size_t(255u); }
 
-struct UnivBatchEmbedParamsHost {
-  std::uint32_t M, H, bits, gs, is_f16, weightless_norm;
-  float eps, embed_scale;
-};
-
 struct UnivBatchRmsParamsHost {
   std::uint32_t M, H;
   float eps;
@@ -191,20 +186,7 @@ void UnivEngineImpl::run_batch_forward(
     attach_residency_slots(bslots, B, false);
 
     // 1. Batched embeddings [B, H].
-    {
-      UnivBatchEmbedParamsHost ep{
-          B, hidden_size, embed_tokens.bits, embed_tokens.gs,
-          embed_tokens.is_f16 ? 1u : 0u, norm_embed_weightless ? 1u : 0u, rms_norm_eps, embed_scale};
-      stream->set_pipeline(psos.embed);
-      stream->set_buffer(tok_ref, 0);
-      stream->set_buffer(embed_tokens.w, 1);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.s : embed_tokens.w, 2);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.b : embed_tokens.w, 3);
-      stream->set_buffer(hidden_a, 4);
-      stream->set_bytes(&ep, sizeof(ep), 5);
-      stream->dispatch(MTLSizeMake(1, B, 1), MTLSizeMake(256, 1, 1));
-      stream->barrier();
-    }
+    encode_univ_embed(*stream, *this, tok_ref, hidden_a, B);
 
     BufRef cur_h = hidden_a, tmp_h = hidden_b;
     const std::uint32_t zc = layer_norms_zero_centered ? 1u : 0u;
@@ -264,7 +246,7 @@ void UnivEngineImpl::run_batch_forward(
               1u, num_heads, num_kv_heads, head_dim, sl.kv_pos, kv.cap,
               ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u,
               neg_log2_step, rms_norm_eps, qk_scale_factor,
-              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, 0u, 0u,
+              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, interleaved_rope ? 1u : 0u, 0u,
               0u, 0u, {0u, 0u}};
           const BufRef qr = slice_ref(q_buf, r * q_row_b, q_row_b);
           const BufRef kr = slice_ref(k_buf, r * kv_row_b, kv_row_b);
@@ -308,7 +290,7 @@ void UnivEngineImpl::run_batch_forward(
           }
           stream->use_resources(m3_kv_refs, MTLResourceUsageRead);
         }
-        if (!(stream->using_metal4() && oxil_attn_nax_decode_ok() &&
+        if (!(stream->nax_enabled() && oxil_attn_nax_decode_ok() &&
               encode_univ_attn_nax_decode_indirect(*stream, q_buf, attn_out, po, pm, pl, lanes_li, plan_buf, ag_bind, head_dim))) {
           stream->set_pipeline(psos.attn_gqa_m1_indirect);
           stream->set_buffer(q_buf, 0); stream->set_buffer(attn_out, 1);

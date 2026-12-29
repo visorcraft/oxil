@@ -366,7 +366,7 @@ void m5_encode_fitq_moe_routed_tail(
   const bool small_rot1 = ((e.moe_latent_dim % 512u) != 0u);
 
   const bool std_hw = (((e.moe_latent_dim >> 4u) & 31u) == 16u) && (((e.moe_inter_dim >> 4u) & 31u) == 0u);
-  const bool use_nax = use_mma && s.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
+  const bool use_nax = use_mma && s.nax_enabled();
   const bool use_flat = use_nax || use_mma;
   const std::uint32_t exec_tg = use_nax ? 128u : 256u;
   const bool use_dual = (!use_mma && std_hw && T >= 2u);
@@ -680,7 +680,7 @@ void oxil_metal_m5_verify_fitq_moe(
 
     const bool std_hw = (((latent_dim >> 4u) & 31u) == 16u) && (((inter_dim >> 4u) & 31u) == 0u);
     const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
-    const bool use_nax = use_mma && prefer_m4 && ctx.caps().has_metal4_nax;
+    const bool use_nax = use_mma && ctx.caps().has_metal4_nax;
     const bool use_flat = use_nax || use_mma;
     const std::uint32_t exec_tg = use_nax ? 128u : 256u;
     const bool use_dual = (!use_mma && std_hw && t >= 2u);
@@ -692,7 +692,7 @@ void oxil_metal_m5_verify_fitq_moe(
     const auto& w1_s_psos = use_dual ? get_fitq_exec_psos(force_mixed ? -1 : int(w1_code), 0) : w1_psos;
     const auto& w2_s_psos = use_dual ? get_fitq_exec_psos(force_mixed ? -1 : int(w2_code), 0) : w2_psos;
 
-    OxilCommandStream s(prefer_m4, false);
+    OxilCommandStream s(prefer_m4, false, 1);
     s.begin();
 #if OXIL_HAS_METAL32_SDK
     id<MTLResidencySet> rset = nil;

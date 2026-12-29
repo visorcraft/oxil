@@ -131,20 +131,27 @@ fn decode_dynamic_image(bytes: &[u8]) -> Result<DynamicImage, ModelError> {
     if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
         && reader.format().is_some()
     {
-        let (w, h) = reader.into_dimensions().map_err(|e| {
-            ModelError::InvalidShape(format!("failed to inspect image header: {e}"))
-        })?;
-        check_dimensions(w, h)?;
-        match image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|e| ModelError::InvalidShape(format!("image header error: {e}")))?
-            .decode()
-        {
-            Ok(img) => return Ok(img),
+        match reader.into_dimensions() {
+            Ok((w, h)) => {
+                check_dimensions(w, h)?;
+                match image::ImageReader::new(std::io::Cursor::new(bytes))
+                    .with_guessed_format()
+                    .map_err(|e| ModelError::InvalidShape(format!("image header error: {e}")))?
+                    .decode()
+                {
+                    Ok(img) => return Ok(img),
+                    Err(image::ImageError::Unsupported(_)) => {}
+                    Err(e) => {
+                        return Err(ModelError::InvalidShape(format!(
+                            "corrupted image payload: {e}"
+                        )));
+                    }
+                }
+            }
             Err(image::ImageError::Unsupported(_)) => {}
             Err(e) => {
                 return Err(ModelError::InvalidShape(format!(
-                    "corrupted image payload: {e}"
+                    "failed to inspect image header: {e}"
                 )));
             }
         }
@@ -276,5 +283,18 @@ mod tests {
         assert_eq!(chw.len(), 3 * 28 * 28);
         let expected_r = (1.0 - CLIP_MEAN[0]) / CLIP_STD[0];
         assert!((chw[0] - expected_r).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decodes_webp_payload_in_memory() -> Result<(), Box<dyn std::error::Error>> {
+        let mut rgba = RgbaImage::new(28, 28);
+        for px in rgba.pixels_mut() {
+            *px = image::Rgba([64, 128, 192, 255]);
+        }
+        let mut webp_bytes = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(rgba).write_to(&mut webp_bytes, image::ImageFormat::WebP)?;
+        let decoded = decode_dynamic_image(webp_bytes.get_ref())?;
+        assert_eq!((decoded.width(), decoded.height()), (28, 28));
+        Ok(())
     }
 }

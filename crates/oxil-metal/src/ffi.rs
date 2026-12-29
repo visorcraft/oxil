@@ -241,6 +241,7 @@ pub(crate) mod raw {
         rt_down: DFlashLinearDesc,
         sh_gate_up: DFlashLinearDesc,
         sh_down: DFlashLinearDesc,
+        hyprex_tiered_idx: i32,
     }
 
     #[derive(Clone)]
@@ -265,6 +266,7 @@ pub(crate) mod raw {
         final_hc: Qwen4HcDesc,
         lm_head: DFlashLinearDesc,
         layers: Vec<Qwen4LayerDesc>,
+        hyprex_handle: u64,
     }
 
     #[derive(Clone)]

@@ -60,7 +60,7 @@ impl Qwen4MoeModel {
                 "tokens slice must not be empty".into(),
             ));
         }
-        if tokens.len() > 1
+        if (tokens.len() > 1 || self.hyprex_active())
             && probe_layers == 0
             && self.direct_prefill_active(backend)
             && let Some((h, t)) = self.try_forward_prefill_direct(

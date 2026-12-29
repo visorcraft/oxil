@@ -7,7 +7,7 @@
 
 namespace oxil::metal {
 
-// Pure Direct Metal Flat Indirect Grouped M-Tile MoE Prefill (`M = 1..512`, `NE <= 512`, `TOPK <= 8`):
+// Pure Direct Metal Flat Indirect Grouped M-Tile MoE Prefill (`M = 1..512`, `NE <= 512`, `TOPK <= 16`):
 //  1. `oxil_q4_moe_prefill_route`: softmax + exact highest-index-wins top-K + sh_gate extract
 //  2. `oxil_q4_moe_prefill_bucket`: histogram + prefix sum -> `tile_descs[n_tiles]`, `sorted_slots`, indirect args
 //  3. `oxil_q4_moe_prefill_gu_mma`: BM=32, BN_pairs=16 (32 rows), BK=64 MMA + fused SwiGLU (9.4 KB SRAM!)
@@ -61,7 +61,7 @@ kernel void oxil_q4_moe_prefill_route(
   }
   const float inv_s = 1.0f / simd_sum(sm);
   for (uint c = 0u; c < n_vec; ++c) v[c] = (c * 32u + lane < p.NE) ? act_ld(act_st(v[c] * inv_s)) : -1e30f;
-  uint sel_e[8]; float sel_w[8]; float w_sum = 0.0f;
+  uint sel_e[16]; float sel_w[16]; float w_sum = 0.0f;
   for (uint j = 0u; j < p.TOPK; ++j) {
     float bv = -1e30f; uint bi = 0u; bool has = false;
     for (uint c = 0u; c < n_vec; ++c) {

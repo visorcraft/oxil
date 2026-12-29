@@ -443,7 +443,7 @@ kernel void oxil_q4_moe_down_combine_l1(
   const device uint8_t* w_base = is_shared ? sh_w : rt_w;
   const device ushort* s_base = is_shared ? sh_s : rt_s;
   const device ushort* b_base = is_shared ? sh_b : rt_b;
-  threadgroup float part[9][8];
+  threadgroup float part[17][8];
 
   if (p.dn_q4_fast != 0u) {
     // 8 rows/TG (4 rows/half x 2 halves) half-SIMD across ALL 2/3/4/6/8-bit: 2x fewer 9-SG barriers, 4x act reuse!

@@ -83,21 +83,40 @@ M5ScratchLayout compute_scratch_layout(
   const std::size_t sk = (is_batch_decode || T < 16u) ? 16u : 1u;
   const std::size_t dsa_q_dim = std::size_t(e.n_heads) * e.head_dim;
   const std::size_t moe_lat_all = std::size_t(e.moe_top_k) * e.moe_latent_dim;
-  L.ws0 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * dsa_q_dim * 2u));
+  const std::size_t idx_q_bytes = std::size_t(T) * e.dsa_idx_heads * e.dsa_idx_dim * 2u;
+  const std::size_t ffn_wide = std::max<std::size_t>(e.hidden_dim, e.moe_inter_dim);
+  const std::size_t moe_tile_desc_b = (std::size_t(T) * e.moe_top_k + e.moe_num_experts) * 8u;
+  const std::size_t moe_tile_slots_b = std::size_t(T) * e.moe_top_k * 4u;
+  const std::size_t gdp_out_b = std::size_t(T) * std::max<std::size_t>(4096u, H * 64u) * 2u;
+  L.ws0 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * dsa_q_dim * 2u),
+      std::size_t(T) * e.moe_latent_dim * 2u));
   L.ws1 = alloc(std::max<std::size_t>(
-      std::max<std::size_t>(std::size_t(T) * H * HH * 128u * 2u, std::size_t(T) * e.hidden_dim * 2u),
+      std::max<std::size_t>(std::size_t(T) * H * HH * 128u * 2u, std::size_t(T) * ffn_wide * 2u),
       std::max<std::size_t>(std::size_t(T) * moe_lat_all * 2u, std::size_t(T) * dsa_q_dim * 2u)));
   L.ws2 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 64u * 2u, std::size_t(T) * e.moe_top_k * e.moe_inter_dim * 2u));
   L.ws3 = alloc(std::max<std::size_t>(std::size_t(T) * H * 64u * 2u, std::size_t(T) * D * 2u));
-  L.ws4 = alloc(std::max<std::size_t>(std::size_t(T) * H * 2u, std::size_t(T) * 2u * D * 2u));
+  L.ws4 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * H * 2u, std::size_t(T) * 2u * D * 2u),
+      idx_q_bytes));
   L.ws5 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 2u, std::size_t(T) * e.moe_num_experts * 4u));
-  L.ws6 = alloc(std::size_t(T) * H * 128u * 2u);
-  L.ws7 = alloc(std::size_t(T) * H * HH * 128u * 2u);
-  L.ws8 = alloc(std::size_t(T) * H * HH * 64u * 2u);
-  L.ws9 = alloc(std::max<std::size_t>(std::size_t(T) * e.dsa_topk * 4u, std::size_t(T) * H * 4u));
-  L.ws10 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * e.head_dim * 4u, std::size_t(T) * H * HH * 4u));
-  L.ws11 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, std::size_t(T) * 4096u * 2u));
-  L.ws12 = alloc(std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, std::size_t(T) * 4096u * 2u));
+  L.ws6 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * e.dsa_idx_dim * 2u));
+  L.ws7 = alloc(std::max<std::size_t>(
+      std::size_t(T) * H * HH * 128u * 2u,
+      std::max<std::size_t>(std::size_t(T) * e.moe_latent_dim * 2u, std::size_t(T) * e.dsa_idx_heads * 2u)));
+  L.ws8 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 64u * 2u, std::size_t(T) * e.dsa_idx_heads * 4u));
+  L.ws9 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.dsa_topk * 4u, std::size_t(T) * H * 4u),
+      moe_tile_slots_b));
+  L.ws10 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * e.head_dim * 4u, std::size_t(T) * H * HH * 4u),
+      moe_tile_slots_b));
+  L.ws11 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, gdp_out_b),
+      moe_tile_desc_b));
+  L.ws12 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * e.n_heads * sk * 4u, gdp_out_b),
+      moe_tile_slots_b));
   // Compact active-expert dedup tables (used for T = 2..15 & FITQ single||multi / Batching).
   // `dedup_eids` holds `[0..512)` combined/single + `[512..1024)` multi; `dedup_offs` holds
   // `[0..513)` + `[576..1089)`; `dedup_ind` holds 8 x 16-byte aligned indirect dispatch args.
@@ -114,12 +133,15 @@ M5ScratchLayout compute_scratch_layout(
           : 256u;
   L.fitq_rot = alloc(fitq_rot_bytes);
   L.fitq_splitk = alloc(256u);
-  // Dedicated non-aliasing Shortcut MoE scratch for concurrent MoE || Mixer execution (`T <= 4`).
+  // Dedicated non-aliasing Shortcut MoE scratch:
+  // `mws_{gate,lat,ids,w}` sized up to `T=16` (~57 KiB) for Mode A Async HYPREX overlap across
+  // solo (`T<=4`), batch (`B<=16`), and batch-MTP (`B=4,L=4`); remaining fields for `T<=4` conc.
+  const std::size_t t_hyprex = std::min<std::size_t>(T, 16u);
   const std::size_t t_conc = std::min<std::size_t>(T, 4u);
-  L.mws_gate = alloc(t_conc * e.moe_num_experts * sizeof(float));
-  L.mws_lat = alloc(t_conc * e.moe_latent_dim * 2u);
-  L.mws_ids = alloc(t_conc * e.moe_top_k * sizeof(std::uint32_t));
-  L.mws_w = alloc(t_conc * e.moe_top_k * sizeof(float));
+  L.mws_gate = alloc(t_hyprex * e.moe_num_experts * sizeof(float));
+  L.mws_lat = alloc(t_hyprex * e.moe_latent_dim * 2u);
+  L.mws_ids = alloc(t_hyprex * e.moe_top_k * sizeof(std::uint32_t));
+  L.mws_w = alloc(t_hyprex * e.moe_top_k * sizeof(float));
   L.mws_mid = alloc(t_conc * e.moe_top_k * e.moe_inter_dim * 2u);
   L.mws_slot_out = alloc(t_conc * e.moe_top_k * e.moe_latent_dim * 2u);
   L.mws_routed = alloc(t_conc * e.moe_latent_dim * 2u);
@@ -148,14 +170,16 @@ void m5_ensure_exact_scratch(
   constexpr std::size_t kDsaShrinkMin = 32ULL * 1024ULL * 1024ULL;
   constexpr std::size_t kDsaMaxScoresBytes = 128ULL * 1024ULL * 1024ULL;
   if (total_kv > e.dsa_topk) {
-    // Dynamic sub-tile: 1 single pass for `total_kv <= 32K` (zero extra barriers or idx_k reloads!),
-    // scaling down to `T_sub = 64` at 500K so `dsa_scores_buf` stays strictly `<= 128 MiB`!
-    const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
+    // Dynamic sub-tile: holds `[t_cap, total_kv]` FP32 scores + `[t_cap, ceil(total_kv/32)]` exact
+    // FP32 `block_max` tail inside ONE `<= 128 MiB` buffer (zero extra residency allocations!).
+    const std::size_t n_bmax = (std::size_t(total_kv) + 31u) >> 5u;
+    const std::size_t max_t = kDsaMaxScoresBytes / ((std::size_t(total_kv) + n_bmax) * sizeof(float));
     const std::size_t t_cap = (max_t >= T)
         ? std::size_t(T)
         : std::max<std::size_t>(16u, std::min<std::size_t>(T, max_t & ~std::size_t(15u)));
-    const std::size_t sc_need =
-        ((t_cap * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
+    const std::size_t sc_b = align256(t_cap * std::size_t(total_kv) * sizeof(float));
+    const std::size_t bm_b = align256(t_cap * n_bmax * sizeof(float));
+    const std::size_t sc_need = (sc_b + bm_b + 16383u) & ~std::size_t(16383u);
     const bool shrink = (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin && sc_need * 4u <= e.dsa_scores_cap);
     if (e.dsa_scores_cap < sc_need || shrink) {
       std::size_t alloc_sz = sc_need;
@@ -454,7 +478,8 @@ void m5_encode_dsa_core(
 
   if (run_sparse) {
     constexpr std::size_t kDsaMaxScoresBytes = 128ULL * 1024ULL * 1024ULL;
-    const std::size_t max_t = kDsaMaxScoresBytes / (std::size_t(total_kv) * sizeof(float));
+    const std::size_t n_bmax = (std::size_t(total_kv) + 31u) >> 5u;
+    const std::size_t max_t = kDsaMaxScoresBytes / ((std::size_t(total_kv) + n_bmax) * sizeof(float));
     const std::uint32_t t_step = (max_t >= T)
         ? T
         : static_cast<std::uint32_t>(std::max<std::size_t>(16u, std::min<std::size_t>(T, max_t & ~std::size_t(15u))));
@@ -463,35 +488,39 @@ void m5_encode_dsa_core(
       M5DsaParamsHost dp_sub = dp;
       dp_sub.pad0 = t0;
       dp_sub.pad1 = t_sub;
-      if (t_sub >= 8u && psos.dsa_idx_scores_mma != nil) {
+      const bool use_mma_pruned =
+          (t_sub >= 8u) && (psos.dsa_idx_scores_mma != nil) && (psos.dsa_topk_select_pruned != nil);
+      const std::size_t bmax_off = align256(std::size_t(t_sub) * std::size_t(total_kv) * sizeof(float));
+      if (use_mma_pruned) {
         s.set_pipeline(psos.dsa_idx_scores_mma);
-        s.set_buffer(mk_buf(sc, L.ws4), 0u);
-        s.set_buffer(mk_buf(sc, L.ws8), 1u);
-        s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
-        s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
-        s.set_bytes(&dp_sub, sizeof(dp_sub), 4u);
-        s.dispatch(MTLSizeMake((total_kv + 31u) / 32u, (t_sub + 15u) / 16u, 1u), MTLSizeMake(128u, 1u, 1u));
+        s.set_buffer(mk_buf(sc, L.ws4), 0u); s.set_buffer(mk_buf(sc, L.ws8), 1u);
+        s.set_buffer(mk_buf(cache.idx_k_buf), 2u); s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
+        s.set_buffer(mk_buf(e.dsa_scores_buf, bmax_off), 4u); s.set_bytes(&dp_sub, sizeof(dp_sub), 5u);
+        s.dispatch(MTLSizeMake((total_kv + 31u) / 32u, (t_sub + 63u) / 64u, 1u), MTLSizeMake(128u, 1u, 1u));
       } else {
         s.set_pipeline(psos.dsa_idx_scores);
-        s.set_buffer(mk_buf(sc, L.ws4), 0u);
-        s.set_buffer(mk_buf(sc, L.ws8), 1u);
-        s.set_buffer(mk_buf(cache.idx_k_buf), 2u);
-        s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
+        s.set_buffer(mk_buf(sc, L.ws4), 0u); s.set_buffer(mk_buf(sc, L.ws8), 1u);
+        s.set_buffer(mk_buf(cache.idx_k_buf), 2u); s.set_buffer(mk_buf(e.dsa_scores_buf), 3u);
         s.set_bytes(&dp_sub, sizeof(dp_sub), 4u);
         s.dispatch(MTLSizeMake((total_kv + 63u) / 64u, (t_sub + 3u) / 4u, 1u), MTLSizeMake(128u, 1u, 1u));
       }
       s.barrier();
 
-      s.set_pipeline(psos.dsa_topk_select);
-      s.set_buffer(mk_buf(e.dsa_scores_buf), 0u);
-      s.set_buffer(mk_buf(sc, L.ws9), 1u);
-      s.set_bytes(&dp_sub, sizeof(dp_sub), 2u);
+      if (use_mma_pruned) {
+        s.set_pipeline(psos.dsa_topk_select_pruned);
+        s.set_buffer(mk_buf(e.dsa_scores_buf), 0u); s.set_buffer(mk_buf(e.dsa_scores_buf, bmax_off), 1u);
+        s.set_buffer(mk_buf(sc, L.ws9), 2u); s.set_bytes(&dp_sub, sizeof(dp_sub), 3u);
+      } else {
+        s.set_pipeline(psos.dsa_topk_select);
+        s.set_buffer(mk_buf(e.dsa_scores_buf), 0u); s.set_buffer(mk_buf(sc, L.ws9), 1u);
+        s.set_bytes(&dp_sub, sizeof(dp_sub), 2u);
+      }
       s.dispatch(MTLSizeMake(t_sub, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
     }
   }
 
-  const bool use_dsa_nax = s.using_metal4() && e.head_dim == 256u && e.n_heads == 16u &&
+  const bool use_dsa_nax = s.nax_enabled() && e.head_dim == 256u && e.n_heads == 16u &&
       ((split_k == 1u) ? oxil_attn_nax_prefill_ok() : oxil_attn_nax_decode_ok());
   if (use_dsa_nax) {
     M5DsaNaxParams ndp{}; std::memcpy(&ndp, &dp, sizeof(ndp));
@@ -578,7 +607,7 @@ void m5_encode_moe_routed_tail(
   const M5MoeParamsHost mp{
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
       e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, 0u};
-  if (s.using_metal4() && oxil_nax_reg_available() && T >= 3u && T <= 256u &&
+  if (s.nax_enabled() && oxil_nax_reg_available() && T >= 3u && T <= 256u &&
       (expert_format == 0u || expert_format == 1u) && (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u) {
     M5MoeChainedArgs ca{T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim, e.moe_num_experts,
         e.relu2_clamp, experts_is_q3, true, mk_buf(sc, L.ws0), mk_buf(sc, L.ws9), mk_buf(sc, L.ws10),
@@ -588,27 +617,28 @@ void m5_encode_moe_routed_tail(
     s.barrier();
   } else if (T >= 16u) {
     const bool use_moe_nax =
-        s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+        s.nax_enabled() &&
         mps.w1_grp_nax != nil && mps.w2_grp_nax != nil &&
         (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u;
-    M5MoeParamsHost mp_grp = mp; mp_grp.pad1 = use_moe_nax ? 64u : 32u;
+    const bool use_moe_m16 = !use_moe_nax && (T <= 256u) && (mps.w1_grp_m16 != nil) && (mps.w2_grp_m16 != nil);
+    M5MoeParamsHost mp_grp = mp; mp_grp.pad1 = use_moe_nax ? 64u : (use_moe_m16 ? 16u : 32u);
     s.set_pipeline(psos.moe_bucket_slots);
     s.set_buffer(mk_buf(sc, L.ws9), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u);
     s.set_buffer(mk_buf(sc, L.ws12), 2u); s.set_buffer(mk_buf(sc, L.dedup_ind), 3u); s.set_bytes(&mp_grp, sizeof(mp_grp), 4u);
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
-    s.set_pipeline(use_moe_nax ? mps.w1_grp_nax : mps.w1_grp);
+    s.set_pipeline(use_moe_nax ? mps.w1_grp_nax : (use_moe_m16 ? mps.w1_grp_m16 : mps.w1_grp));
     s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u); s.set_buffer(mk_buf(sc, L.ws12), 2u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 3u); s.set_buffer(mk_buf(sc, L.ws2), 4u); s.set_bytes(&mp_grp, sizeof(mp_grp), 5u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-    s.set_pipeline(use_moe_nax ? mps.w2_grp_nax : mps.w2_grp);
+    s.set_pipeline(use_moe_nax ? mps.w2_grp_nax : (use_moe_m16 ? mps.w2_grp_m16 : mps.w2_grp));
     s.set_buffer(mk_buf(sc, L.ws2), 0u); s.set_buffer(mk_buf(sc, L.ws10), 1u); s.set_buffer(mk_buf(sc, L.ws11), 2u);
     s.set_buffer(mk_buf(sc, L.ws12), 3u); s.set_buffer(mk_buf(expert_ptrs_buf), 4u); s.set_buffer(mk_buf(sc, L.ws1), 5u);
     s.set_bytes(&mp_grp, sizeof(mp_grp), 6u);
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
-  } else if (T >= 2u) {
+  } else if (T >= 2u && !(expert_format == kM5ExpertGgml && T <= 4u)) {
     s.set_pipeline(psos.moe_bucket_compact);
     s.set_buffer(mk_buf(sc, L.ws9), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u); s.set_buffer(mk_buf(sc, L.dedup_offs), 2u);
     s.set_buffer(mk_buf(sc, L.dedup_slots), 3u); s.set_buffer(mk_buf(sc, L.dedup_ind), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
@@ -627,15 +657,18 @@ void m5_encode_moe_routed_tail(
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
   } else {
+    const bool is_ggml_moe = (expert_format == kM5ExpertGgml);
+    const std::uint32_t w1_rtg = is_ggml_moe ? 128u : 32u, w2_rtg = is_ggml_moe ? 32u : 8u;
+    const std::uint32_t moe_tg = is_ggml_moe ? 256u : 128u;
     s.set_pipeline(mps.w1);
     s.set_buffer(mk_buf(sc, L.ws0), 0u); s.set_buffer(mk_buf(sc, L.ws9), 1u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.ws2), 3u); s.set_bytes(&mp, sizeof(mp), 4u);
-    s.dispatch(MTLSizeMake((e.moe_inter_dim + 31u) / 32u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((e.moe_inter_dim + w1_rtg - 1u) / w1_rtg, e.moe_top_k, T), MTLSizeMake(moe_tg, 1u, 1u));
     s.barrier();
     s.set_pipeline(mps.w2_par);
     s.set_buffer(mk_buf(sc, L.ws2), 0u); s.set_buffer(mk_buf(sc, L.ws9), 1u); s.set_buffer(mk_buf(sc, L.ws10), 2u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 3u); s.set_buffer(mk_buf(sc, L.ws1), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((e.moe_latent_dim + w2_rtg - 1u) / w2_rtg, e.moe_top_k, T), MTLSizeMake(moe_tg, 1u, 1u));
     s.barrier();
   }
 

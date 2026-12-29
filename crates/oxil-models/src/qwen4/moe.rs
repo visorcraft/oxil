@@ -35,6 +35,15 @@ impl SparseMoeLayer {
         )
     }
 
+    /// Returns the HYPREX tiered layer index (`>= 0`) or `-1` when experts are pinned in RAM.
+    #[must_use]
+    pub(super) const fn hyprex_tiered_idx(&self) -> i32 {
+        match &self.switch_gate_up {
+            SwitchLinearWeights::HyprexTiered(h) => h.tiered_layer_idx,
+            _ => -1,
+        }
+    }
+
     /// Loads `mlp.*` weights and fuses `gate + up` projections for routed and shared experts.
     pub fn load(
         backend: &MlxBackend,
@@ -43,6 +52,30 @@ impl SparseMoeLayer {
         config: &Qwen4MoeTextConfig,
         quant: &QuantizationMap,
     ) -> Result<Self, ModelError> {
+        Self::load_inner(backend, store, prefix, config, quant, None)
+    }
+
+    /// Loads `mlp.*` dense components (`router` + `shared_expert`) while leaving routed
+    /// `switch_mlp` experts on SSD via HYPREX (`0` bytes of routed experts loaded into MLX/RAM).
+    pub(super) fn load_hyprex_tiered(
+        backend: &MlxBackend,
+        store: &mut WeightStore,
+        prefix: &str,
+        config: &Qwen4MoeTextConfig,
+        quant: &QuantizationMap,
+        tiered_pair: (SwitchLinearWeights, SwitchLinearWeights),
+    ) -> Result<Self, ModelError> {
+        Self::load_inner(backend, store, prefix, config, quant, Some(tiered_pair))
+    }
+
+    fn load_inner(
+        backend: &MlxBackend,
+        store: &mut WeightStore,
+        prefix: &str,
+        config: &Qwen4MoeTextConfig,
+        quant: &QuantizationMap,
+        tiered_pair: Option<(SwitchLinearWeights, SwitchLinearWeights)>,
+    ) -> Result<Self, ModelError> {
         let fitq_experts_prefix = store.fitq_names().map(|n| {
             let trimmed = n.experts.trim_matches('.');
             let rel = trimmed.strip_prefix("mlp.").unwrap_or(trimmed);
@@ -50,8 +83,10 @@ impl SparseMoeLayer {
         });
         let fused_experts_key = format!("{prefix}.experts.gate_up_proj");
         let prefused_switch_prefix = format!("{prefix}.switch_mlp.gate_up_proj");
-        let (switch_gate_up, switch_down, eval_switch_gate_up) = if let Some(ref exp_prefix) =
-            fitq_experts_prefix
+        let (switch_gate_up, switch_down, eval_switch_gate_up) = if let Some((gu, dn)) = tiered_pair
+        {
+            (gu, dn, false)
+        } else if let Some(ref exp_prefix) = fitq_experts_prefix
             && store.has_fitq_routed_experts(exp_prefix)
         {
             let (gu, dn) = store.take_fitq_routed_experts(exp_prefix, config.num_experts)?;

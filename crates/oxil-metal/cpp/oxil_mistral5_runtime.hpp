@@ -3,6 +3,7 @@
 #include "oxil_arena.hpp"
 #include "oxil_context.hpp"
 #include "oxil_encoder.hpp"
+#include "oxil_hyprex.hpp"
 #include "oxil_mistral5.hpp"
 #include "oxil_mistral5_affine.hpp"
 #include "oxil_ggml.hpp"
@@ -66,13 +67,6 @@ struct M5BufRef {
   std::size_t off = 0;
 };
 
-struct M5HostExpertLoc {
-  const std::uint8_t* w1 = nullptr;
-  const std::uint8_t* s1 = nullptr;
-  const std::uint8_t* w2 = nullptr;
-  const std::uint8_t* s2 = nullptr;
-};
-
 struct M5GpuBlock {
   std::uint32_t block_idx = 0;
   bool is_dsa = false;       // false = GDP, true = DSA
@@ -117,7 +111,7 @@ struct M5GpuBlock {
   int fitq_w2_code = -1;
   bool fitq_shared_w1_isign = false;
   bool stream_experts_ondemand = false;
-  std::vector<M5HostExpertLoc> host_mxfp4_experts;
+  std::int32_t hyprex_layer_idx = -1;
 };
 
 struct M5GpuMtp {
@@ -194,6 +188,7 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> dsa_idx_scores = nil;
   id<MTLComputePipelineState> dsa_idx_scores_mma = nil;
   id<MTLComputePipelineState> dsa_topk_select = nil;
+  id<MTLComputePipelineState> dsa_topk_select_pruned = nil;
   id<MTLComputePipelineState> dsa_attn_splitk = nil;
   id<MTLComputePipelineState> dsa_attn_reduce = nil;
   id<MTLComputePipelineState> dsa_attn_mqa_prefill = nil;
@@ -335,10 +330,12 @@ struct Mistral5EngineImpl {
   std::uint32_t next_slot_id = 1;
   std::uint32_t mtp_recent_high_tok = 0;
 
-  // On-demand expert staging for overflow MXFP4 layers on 64 GB Macs (zero SSD thrashing!)
-  id<MTLBuffer> staged_experts_buf = nil;
-  std::size_t staged_experts_cap = 0;   // capacity in number of experts
-  id<MTLBuffer> staged_eptrs_buf = nil; // [512] M5Mxfp4ExpertPtrs
+  // HYPREX v2 tiered expert cache (`nullptr` when full model fits in RAM -> 0% overhead).
+  bool hyprex_tight_dense = false;
+  std::uint64_t hyprex_resident_weight_bytes = 0;
+  std::unique_ptr<HyprexArena> hyprex;
+  std::unique_ptr<OxilCommandStream> hyprex_aux_stream;
+  id<MTLBuffer> hyprex_split_buf = nil;  // 128 KiB disjoint Pass1/Pass2 eptrs + dedup buckets
 
   // Shared step-transient buffers (reused across slots on single stream)
   id<MTLBuffer> tok_id_buf = nil;        // [512] uint32
@@ -346,6 +343,8 @@ struct Mistral5EngineImpl {
   id<MTLBuffer> argmax_v_buf = nil;      // [4, 256] FP32
   id<MTLBuffer> argmax_i_buf = nil;      // [4, 256] uint32
   id<MTLBuffer> argmax_out_buf = nil;    // [4] uint32
+  // Lazy zero-readback GPU sampling scratch arena (0 B until first `temp > 0` decode step)
+  std::unique_ptr<OxilArena> sample_arena;
 
   // Activation scratch arena (reused across all layers & steps, resized on T change)
   id<MTLBuffer> scratch_buf = nil;
@@ -448,6 +447,8 @@ struct M5ScratchLayout {
 };
 
 Mistral5EngineImpl* lookup_m5_engine(std::uint64_t handle);
+bool m5_read_hyprex_stats_lockfree(
+    std::uint64_t handle, HyprexStatsSnapshot& out, std::uint64_t& out_resident_bytes);
 
 // Zero-copy window + small-tensor slab resolvers & stage partitioner (`oxil_mistral5_residency.mm`)
 M5BufRef m5_resolve_buf_ref(
@@ -590,8 +591,6 @@ void m5_build_stages(
     const std::vector<std::vector<id<MTLBuffer>>>& expert_block_bufs,
     const std::vector<id<MTLBuffer>>& head_bufs);
 
-void m5_ensure_staged_experts(Mistral5EngineImpl& eng, std::size_t n_experts);
-
 void m5_ensure_exact_scratch(
     Mistral5EngineImpl& e,
     std::uint32_t T,
@@ -643,6 +642,11 @@ void m5_encode_argmax(
     std::size_t out_ids_off,
     std::uint32_t T,
     std::uint32_t V);
+
+void m5_ensure_sample_arena(Mistral5EngineImpl& eng, std::uint32_t num_rows);
+
+std::uint32_t m5_lm_head_argmax_blocks(
+    std::uint32_t eff_v, std::uint32_t T, id<MTLBuffer> blk_v, id<MTLBuffer> blk_i) noexcept;
 
 void m5_encode_lm_head_argmax(
     OxilCommandStream& s,

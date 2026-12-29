@@ -1,4 +1,5 @@
-//! `cxx` FFI bridge for the lock-free Metal 4 GPU queue-wait / stall telemetry.
+//! `cxx` FFI bridge for the lock-free Metal 4 GPU queue-wait / stall telemetry and the narrow
+//! fail-fast controls (wait threshold config, poison flag, typed error kind, quarantine probes).
 
 #[allow(unsafe_code, missing_docs, clippy::similar_names)]
 #[cxx::bridge(namespace = "oxil::metal")]
@@ -21,5 +22,16 @@ pub(crate) mod raw_gpu {
 
         fn oxil_metal_gpu_queue_stats() -> GpuQueueStatsRaw;
         fn oxil_metal_set_m4_feedback(enabled: bool);
+        fn oxil_metal_m4_poisoned() -> bool;
+        fn oxil_metal_m4_wait_timeout_secs() -> u64;
+        fn oxil_metal_set_m4_wait_timeout_secs(secs: u64);
+        fn oxil_metal_m4_stall_event_signaled() -> bool;
+        fn oxil_metal_take_error_kind() -> u32;
+        fn oxil_metal_take_error_secs() -> u64;
+        // Test-only hooks: called by `fail_fast::tests`, never from the server hot path.
+        #[allow(dead_code)]
+        fn oxil_metal_test_set_m4_poisoned(poisoned: bool);
+        #[allow(dead_code)]
+        fn oxil_metal_test_stream_uses_metal4(prefer_metal4: bool) -> bool;
     }
 }

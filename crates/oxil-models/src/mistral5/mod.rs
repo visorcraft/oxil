@@ -18,6 +18,7 @@ mod config_mlx;
 #[cfg(test)]
 mod fitq_tests;
 pub mod hot_pool;
+mod hot_pool_evict;
 mod hot_pool_route;
 pub mod hypic;
 mod loader;
@@ -39,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use oxil_metal::mistral5::{M5MemStats, Mistral5MetalEngine};
+use oxil_metal::mistral5::{M5HyprexStats, M5MemStats, Mistral5MetalEngine};
 
 use crate::ModelError;
 use crate::media::MediaInput;
@@ -64,13 +65,14 @@ pub use hot_pool::{
     M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5SessionManager,
     default_m5_hot_pool_bytes,
 };
+pub use hot_pool_evict::default_m5_hot_pool_bytes_for_weights;
 pub use hypic::{
     HYPIC_M5_ANCHOR_LEN, HYPIC_M5_GDP_PROBE_LAYERS, HYPIC_M5_SEAM_TOKENS, HypicStitchSpan,
     compute_anchor32_hash, plan_hypic_m5_stitches,
 };
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
-pub use sampling::{M5ThinkBudgetGuard, SplitMix64};
-pub(crate) use sampling::{sample_from_logits, verify_sampled_draft};
+pub use sampling::{M5ThinkBudgetGuard, SplitMix64, m5_gpu_sample_enabled};
+pub(crate) use sampling::{m5_gpu_row_desc, sample_from_logits, verify_sampled_draft};
 pub use span_cache::M5ExactSpanCache;
 pub use tekken::TekkenTokenizer;
 pub use vision::{
@@ -388,6 +390,13 @@ impl Mistral5Model {
     pub fn mem_stats(&self) -> Result<M5MemStats, ModelError> {
         self.engine
             .mem_stats()
+            .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))
+    }
+
+    /// Returns live HYPREX v1 tiered expert cache stats (`active == false` when full-RAM).
+    pub fn hyprex_stats(&self) -> Result<M5HyprexStats, ModelError> {
+        self.engine
+            .hyprex_stats()
             .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))
     }
 

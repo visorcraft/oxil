@@ -11,7 +11,11 @@ pub(crate) mod raw {
 
         type MlxArray;
         type MlxArrayPair;
+        type MlxArrayQuad;
         type MlxEvalList;
+        type MlxArrayList;
+        type MlxCompiled;
+        type InklingDecodeRunner;
         type SafetensorsMap;
         type GdnDecodePrepOut;
         type HcDecodeOut;
@@ -38,6 +42,10 @@ pub(crate) mod raw {
 
         fn pair_take_first(pair: Pin<&mut MlxArrayPair>) -> Result<UniquePtr<MlxArray>>;
         fn pair_take_second(pair: Pin<&mut MlxArrayPair>) -> Result<UniquePtr<MlxArray>>;
+        fn quad_take_first(quad: Pin<&mut MlxArrayQuad>) -> Result<UniquePtr<MlxArray>>;
+        fn quad_take_second(quad: Pin<&mut MlxArrayQuad>) -> Result<UniquePtr<MlxArray>>;
+        fn quad_take_third(quad: Pin<&mut MlxArrayQuad>) -> Result<UniquePtr<MlxArray>>;
+        fn quad_take_fourth(quad: Pin<&mut MlxArrayQuad>) -> Result<UniquePtr<MlxArray>>;
 
         fn array_from_f32(data: &[f32], shape: &[i32]) -> Result<UniquePtr<MlxArray>>;
         fn array_from_i32(data: &[i32], shape: &[i32]) -> Result<UniquePtr<MlxArray>>;
@@ -91,6 +99,226 @@ pub(crate) mod raw {
         fn op_mean_axis(arr: &MlxArray, axis: i32, keepdims: bool) -> Result<UniquePtr<MlxArray>>;
         fn op_softmax(arr: &MlxArray, axis: i32, precise: bool) -> Result<UniquePtr<MlxArray>>;
         fn op_topk_indices(arr: &MlxArray, k: i32) -> Result<UniquePtr<MlxArray>>;
+        fn op_topk_indices_first(arr: &MlxArray, k: i32) -> Result<UniquePtr<MlxArray>>;
+        fn op_rms_norm_none(input: &MlxArray, eps: f32) -> Result<UniquePtr<MlxArray>>;
+        fn op_tanh(arr: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn op_log(arr: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn op_sqrt(arr: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn op_maximum(a: &MlxArray, b: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn op_minimum(a: &MlxArray, b: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn op_where(cond: &MlxArray, a: &MlxArray, b: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn op_arange_i32(start: i32, end: i32, step: i32) -> Result<UniquePtr<MlxArray>>;
+        fn op_banded_mask(
+            rel: &MlxArray,
+            proj: &MlxArray,
+            q_offset: i32,
+            total_keys: i32,
+            sliding: i32,
+            rel_extent: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_sdpa_additive_mask(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            scale: f32,
+            mask: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_sdpa_additive_sinks(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            scale: f32,
+            mask: &MlxArray,
+            sinks: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_short_conv(
+            x: &MlxArray,
+            w: &MlxArray,
+            state: &MlxArray,
+            residual: &MlxArray,
+            has_residual: bool,
+            scale: f32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArrayPair>>;
+        fn op_inkling_dynamic_conv(
+            x: &MlxArray,
+            dynamic: &MlxArray,
+            static_w: &MlxArray,
+            state: &MlxArray,
+            heads: i32,
+            scale: f32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArrayPair>>;
+        fn op_inkling_l2_clip(
+            x: &MlxArray,
+            scale: &MlxArray,
+            has_scale: bool,
+            threshold: f32,
+            heads: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_softcapped_swiglu(
+            gate: &MlxArray,
+            up: &MlxArray,
+            gate_cap: f32,
+            up_cap: f32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_attn_res_mix(
+            blocks: &MlxArray,
+            partial: &MlxArray,
+            query: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_mix_gates_n(low: &MlxArray, fg: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_mix_out_n(
+            gates: &MlxArray,
+            mixed: &MlxArray,
+            messages: &MlxArray,
+            norms: &MlxArray,
+            eps: f32,
+            out_dtype_ref: &MlxArray,
+            qx: i32,
+            m0: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_cache_append(
+            old_k: &MlxArray,
+            new_k: &MlxArray,
+            old_v: &MlxArray,
+            new_v: &MlxArray,
+            max_keep: i32,
+        ) -> Result<UniquePtr<MlxArrayPair>>;
+        fn op_inkling_mix_down3(
+            mixed: &MlxArray,
+            messages: &MlxArray,
+            down: &MlxArray,
+            eps: f32,
+            qx: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_expert_gate_up_swiglu(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            rhs: &MlxArray,
+            gscale: &MlxArray,
+            has_gs: bool,
+            lhs_div: i32,
+            bits: i32,
+            gate_cap: f32,
+            up_cap: f32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_expert_gather(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            rhs: &MlxArray,
+            lhs_div: i32,
+            bits: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_attn_res(
+            b0: &MlxArray,
+            b1: &MlxArray,
+            b2: &MlxArray,
+            b3: &MlxArray,
+            b4: &MlxArray,
+            b5: &MlxArray,
+            b6: &MlxArray,
+            partial: &MlxArray,
+            query: &MlxArray,
+            norm_weight: &MlxArray,
+            has_norm: bool,
+            eps: f32,
+            nb: i32,
+            q: i32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_decode_mask(
+            rel: &MlxArray,
+            proj: &MlxArray,
+            total_keys: i32,
+            rel_extent: i32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_qkv_post(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            r: &MlxArray,
+            q_scale: &MlxArray,
+            r_scale: &MlxArray,
+            qk_clip: f32,
+            r_clip: f32,
+            eps: f32,
+            n_heads: i32,
+            n_kv: i32,
+            head_dim: i32,
+            d_rel: i32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArrayQuad>>;
+        fn op_inkling_route_topk(
+            logits: &MlxArray,
+            bias: &MlxArray,
+            route_scale: f32,
+            top_k: i32,
+        ) -> Result<UniquePtr<MlxArrayPair>>;
+        fn op_inkling_moe_swiglu(
+            gate_up: &MlxArray,
+            indices: &MlxArray,
+            global_scale: &MlxArray,
+            gate_cap: f32,
+            up_cap: f32,
+            inter: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_moe_short_conv(
+            z: &MlxArray,
+            weights: &MlxArray,
+            indices: &MlxArray,
+            down_global_scale: &MlxArray,
+            w: &MlxArray,
+            state: &MlxArray,
+            residual: &MlxArray,
+            scale: f32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArrayPair>>;
+        fn op_inkling_output_gate(
+            out: &MlxArray,
+            gate: &MlxArray,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_loop_down(
+            x: &MlxArray,
+            message: &MlxArray,
+            down: &MlxArray,
+            eps: f32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_loop_gates_blend(
+            low: &MlxArray,
+            x: &MlxArray,
+            message: &MlxArray,
+            fg: &MlxArray,
+            norm_weight: &MlxArray,
+            eps: f32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_mix_inputs(
+            x: &MlxArray,
+            message: &MlxArray,
+            out_dtype_ref: &MlxArray,
+            eps: f32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_mix_blend(
+            gates: &MlxArray,
+            x: &MlxArray,
+            message: &MlxArray,
+            norm_weight: &MlxArray,
+            eps: f32,
+            out_dtype_ref: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_inkling_banded_mask(
+            rel: &MlxArray,
+            proj: &MlxArray,
+            shape_ref: &MlxArray,
+            sliding: i32,
+            rel_extent: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn op_flip(arr: &MlxArray, axis: i32) -> Result<UniquePtr<MlxArray>>;
         fn op_argmax_last_token(logits: &MlxArray) -> Result<i32>;
 
         fn op_matmul(lhs: &MlxArray, rhs: &MlxArray) -> Result<UniquePtr<MlxArray>>;
@@ -223,6 +451,75 @@ pub(crate) mod raw {
         fn op_gdn_chunk_gamma(g: &MlxArray) -> Result<Vec<f32>>;
         fn op_gdn_gamma_tensor(g: &MlxArray) -> Result<UniquePtr<MlxArray>>;
         fn op_cast_bf16(x: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn inkling_lmhead_q4_supported() -> bool;
+        fn op_inkling_lmhead_q4_direct(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            n_valid: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn mlx_list_new() -> UniquePtr<MlxArrayList>;
+        fn mlx_list_push(list: Pin<&mut MlxArrayList>, arr: &MlxArray);
+        fn mlx_list_len(list: &MlxArrayList) -> usize;
+        fn mlx_list_clone(list: &MlxArrayList, idx: usize) -> Result<UniquePtr<MlxArray>>;
+        fn mlx_list_take(list: Pin<&mut MlxArrayList>, idx: usize) -> Result<UniquePtr<MlxArray>>;
+        fn mlx_compile(
+            f: fn(usize, &MlxArrayList) -> UniquePtr<MlxArrayList>,
+            ctx: usize,
+        ) -> Result<UniquePtr<MlxCompiled>>;
+        fn inkling_runner_new(
+            hidden: i32,
+            core_start: i32,
+            core_end: i32,
+            eps: f32,
+        ) -> UniquePtr<InklingDecodeRunner>;
+        fn inkling_runner_set_config(
+            runner: Pin<&mut InklingDecodeRunner>,
+            qk_clip: f32,
+            r_clip: f32,
+            log_floor: i32,
+            log_alpha: f32,
+            direct_attn: bool,
+        );
+        fn inkling_runner_set_layer(
+            runner: Pin<&mut InklingDecodeRunner>,
+            layer_idx: i32,
+            is_sliding: bool,
+            is_boundary: bool,
+            n_heads: i32,
+            n_kv: i32,
+            head_dim: i32,
+            d_rel: i32,
+            window: i32,
+            rel_extent: i32,
+            q_scale: &MlxArray,
+            r_scale: &MlxArray,
+            rel_proj: &MlxArray,
+            has_loop_query: bool,
+            loop_query: &MlxArray,
+        );
+        fn inkling_runner_add_visit(
+            runner: Pin<&mut InklingDecodeRunner>,
+            layer_idx: i32,
+            has_messages: bool,
+            pre: &MlxCompiled,
+            post: &MlxCompiled,
+        );
+        fn inkling_runner_set_final(
+            runner: Pin<&mut InklingDecodeRunner>,
+            query: &MlxArray,
+            norm: &MlxArray,
+        );
+        fn inkling_runner_call(
+            runner: Pin<&mut InklingDecodeRunner>,
+            inputs: &MlxArrayList,
+            pos: i32,
+        ) -> Result<UniquePtr<MlxArrayList>>;
+        fn mlx_compiled_call(
+            compiled: &MlxCompiled,
+            inputs: &MlxArrayList,
+        ) -> Result<UniquePtr<MlxArrayList>>;
         fn eval_list_new() -> UniquePtr<MlxEvalList>;
         fn eval_list_push(list: Pin<&mut MlxEvalList>, arr: &MlxArray);
         fn eval_list_run(list: Pin<&mut MlxEvalList>) -> Result<()>;

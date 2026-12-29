@@ -33,6 +33,7 @@ mod hypic_gdn_stream;
 mod hypic_ops;
 mod hypic_probe;
 mod hypic_stream;
+mod hyprex;
 mod moe;
 mod mongrelkv;
 mod mrope;
@@ -55,6 +56,7 @@ mod spec_tree;
 mod spec_tree_builder;
 mod spec_tree_stochastic;
 mod spec_verify;
+mod tap_quarantine;
 mod vision;
 mod vision_mode;
 mod warmup;
@@ -188,6 +190,8 @@ pub struct Qwen4MoeModel {
     pub(super) vision_config: Option<VisionConfig>,
     pub(super) vision_mode: Option<ResolvedVisionMode>,
     pub(super) vision_tokens: VisionSpecialTokens,
+    pub(super) hyprex:
+        Option<std::sync::Arc<oxil_backend::oxil_metal::ffi_q4_hyprex::Qwen4HyprexHandle>>,
     pub(crate) direct_plan: std::sync::Mutex<Option<direct_target::DirectQwen4Cache>>,
 }
 
@@ -207,11 +211,22 @@ impl Qwen4MoeModel {
 
     /// Loads a `Qwen4-35B-A3B` checkpoint and optionally its bundled [`MtpDraftModel`] from a
     /// single [`WeightStore`] pass (avoiding duplicate `.fitq` / safetensors mapping at boot).
-    #[allow(clippy::too_many_lines)]
     pub fn load_with_options_and_mtp(
         model_dir: &Path,
         options: Qwen4LoadOptions,
         load_mtp: bool,
+    ) -> Result<(Self, Option<MtpDraftModel>), ModelError> {
+        Self::load_with_options_and_spec(model_dir, options, load_mtp, false)
+    }
+
+    /// Loads a `Qwen4-35B-A3B` checkpoint with optional `MTP` and `has_dflash` budget hint for
+    /// HYPREX tiered expert sizing.
+    #[allow(clippy::too_many_lines)]
+    pub fn load_with_options_and_spec(
+        model_dir: &Path,
+        options: Qwen4LoadOptions,
+        load_mtp: bool,
+        has_dflash: bool,
     ) -> Result<(Self, Option<MtpDraftModel>), ModelError> {
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let _ = oxil_backend::oxil_metal::probe_caps();
@@ -222,6 +237,10 @@ impl Qwen4MoeModel {
         let mut store = WeightStore::open(model_dir)?;
 
         let layout = resolve_qwen4_layout(&store);
+        let hyprex_plan =
+            hyprex::plan_qwen4_hyprex(&mut store, &layout.layers, &text_cfg, quant, has_dflash)?;
+        let mut hyprex_builder = hyprex_plan.map(hyprex::Qwen4HyprexBuilder::new);
+        let pinned_moe_layers = hyprex_plan.map_or(usize::MAX, |p| p.pinned_layers);
         let embed_tokens = store.take_embedding(&layout.embed, quant)?;
         let backend = MlxBackend::new()?;
         let mut layers = Vec::with_capacity(text_cfg.num_hidden_layers);
@@ -276,13 +295,32 @@ impl Qwen4MoeModel {
                 quant,
                 true,
             )?;
-            let mlp = SparseMoeLayer::load(
-                &backend,
-                &mut store,
-                &format!("{l_prefix}.mlp"),
-                &text_cfg,
-                quant,
-            )?;
+            let mlp = if idx >= pinned_moe_layers
+                && let Some(builder) = hyprex_builder.as_mut()
+            {
+                let pair = builder.add_tiered_layer(
+                    &mut store,
+                    &format!("{l_prefix}.mlp"),
+                    &text_cfg,
+                    quant,
+                )?;
+                SparseMoeLayer::load_hyprex_tiered(
+                    &backend,
+                    &mut store,
+                    &format!("{l_prefix}.mlp"),
+                    &text_cfg,
+                    quant,
+                    pair,
+                )?
+            } else {
+                SparseMoeLayer::load(
+                    &backend,
+                    &mut store,
+                    &format!("{l_prefix}.mlp"),
+                    &text_cfg,
+                    quant,
+                )?
+            };
             // Drain transient weight-fusion concat buffers per layer to stay safe on 64 GB RAM.
             backend.clear_cache();
 
@@ -329,6 +367,10 @@ impl Qwen4MoeModel {
         } else {
             None
         };
+        let hyprex_handle = hyprex_builder
+            .map(hyprex::Qwen4HyprexBuilder::finish)
+            .transpose()?
+            .map(std::sync::Arc::new);
         // Drop the load-time WeightStore before warmup so large `.fitq` / safetensors mmaps are
         // unmapped immediately while PLE `PreadFile` handles stay live.
         drop(store);
@@ -349,6 +391,7 @@ impl Qwen4MoeModel {
             vision_config,
             vision_mode,
             vision_tokens: model_cfg.vision_tokens,
+            hyprex: hyprex_handle,
             direct_plan: std::sync::Mutex::new(None),
         };
         // Skip `OxilDetachedResidency` (`"oxil.detached.weights"`, 500 ms `requestResidency` loop)
@@ -377,6 +420,28 @@ impl Qwen4MoeModel {
         self.hyper_connection_mixer.register_resident(backend);
         self.lm_head.register_resident(backend);
         backend.touch_residency();
+    }
+
+    /// Returns `true` when HYPREX SSD-tiered MoE expert caching is active on this model.
+    #[must_use]
+    pub const fn hyprex_active(&self) -> bool {
+        self.hyprex.is_some()
+    }
+
+    /// Returns a lock-free snapshot of live HYPREX arena telemetry (`active = false` when OFF).
+    #[must_use]
+    pub fn hyprex_stats(&self) -> oxil_backend::oxil_metal::ffi_q4_hyprex::Q4HyprexStats {
+        self.hyprex
+            .as_ref()
+            .map_or_else(Default::default, |h| h.stats())
+    }
+
+    /// Clones the shared RAII HYPREX handle for lock-free `/health` telemetry snapshots.
+    #[must_use]
+    pub fn hyprex_handle_arc(
+        &self,
+    ) -> Option<std::sync::Arc<oxil_backend::oxil_metal::ffi_q4_hyprex::Qwen4HyprexHandle>> {
+        self.hyprex.clone()
     }
 
     /// Returns `true` when at least one PLE layer streams rows via zero-copy `mmap`.

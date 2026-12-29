@@ -719,7 +719,7 @@ struct M5MoeReduceNormParams {
 // Fused deterministic 0..top_k-1 W2 reduction + BF16 intermediate round + latent RMSNorm!
 // 0-ULP bit-exact with `oxil_m5_moe_w2_reduce` + `oxil_m5_rmsnorm`; eliminates Wave 9 in FITQ MoE
 // and allows `shared_w2 || moe_up` concurrency across all 28 Shortcut MoE blocks!
-// Grid: {T, 1, 1}, TG: {256, 1, 1} (supports latent_dim <= 1024; Mistral 5 = 768).
+// Grid: {T, 1, 1}, TG: {256, 1, 1} (TG-cached up to latent_dim <= 2048: Nano 768 & Flash 1536).
 kernel void oxil_m5_moe_w2_reduce_rmsnorm(
     const device ushort* slot_out [[buffer(0)]],  // [T, top_k, D]
     const device ushort* norm_w [[buffer(1)]],    // [D]
@@ -733,7 +733,7 @@ kernel void oxil_m5_moe_w2_reduce_rmsnorm(
   if (t >= p.T) return;
   const uint D = p.latent_dim;
   const size_t base = size_t(t) * size_t(p.top_k) * size_t(D);
-  threadgroup float r_s[1024];
+  threadgroup float r_s[2048];
   threadgroup float sh_ss[8];
 
   float ss = 0.0f;
@@ -743,7 +743,7 @@ kernel void oxil_m5_moe_w2_reduce_rmsnorm(
       acc += m5_bf16_ld(slot_out[base + size_t(s) * size_t(D) + size_t(d)]);
     }
     const float rv = m5_bf16_round(acc);
-    if (d < 1024u) r_s[d] = rv;
+    if (d < 2048u) r_s[d] = rv;
     ss += rv * rv;
   }
   const float sg_ss = simd_sum(ss);
@@ -756,7 +756,7 @@ kernel void oxil_m5_moe_w2_reduce_rmsnorm(
   device ushort* dst = out_norm + size_t(t) * size_t(D);
   for (uint d = tid; d < D; d += 256u) {
     float rv;
-    if (d < 1024u) {
+    if (d < 2048u) {
       rv = r_s[d];
     } else {
       float acc = 0.0f;

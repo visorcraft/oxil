@@ -54,7 +54,7 @@ id<MTLComputePipelineState> get_a9_cached_pso(
   if (it != tl.end()) return it->second;
 
   auto& ctx = OxilContext::instance();
-  const std::string key = std::string(is_fine ? "a9fine1_" : "a9reg1_") + fn_name
+  const std::string key = std::string(is_fine ? "a9fine1_" : "a9reg2_") + fn_name
       + "_b" + std::to_string(bits) + "_g" + std::to_string(gs);
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
@@ -104,6 +104,9 @@ bool run_a9_reg_boot_selftest() {
   const auto o_s  = off; off = al(off + b_sb); const auto o_b  = off; off = al(off + b_sb);
   const auto o_y  = off; off = al(off + b_y);
 
+  const std::uint64_t b_w8 = std::uint64_t(N) * K;
+  const auto o_w8 = off; off = al(off + b_w8);
+  const auto o_y8 = off; off = al(off + b_y);
   OxilArena arena(dev, 4096ULL, off + 256ULL);
   auto* pa = static_cast<std::uint16_t*>(arena.shared_ptr(o_pa));
   auto* pb = static_cast<std::uint16_t*>(arena.shared_ptr(o_pb));
@@ -111,15 +114,17 @@ bool run_a9_reg_boot_selftest() {
   auto* pk = static_cast<std::uint16_t*>(arena.shared_ptr(o_pk));
   auto* px = static_cast<std::uint16_t*>(arena.shared_ptr(o_x));
   auto* pw = static_cast<std::uint8_t*>(arena.shared_ptr(o_w));
+  auto* pw8 = static_cast<std::uint8_t*>(arena.shared_ptr(o_w8));
   auto* ps = static_cast<std::uint16_t*>(arena.shared_ptr(o_s));
   auto* pb_q = static_cast<std::uint16_t*>(arena.shared_ptr(o_b));
   auto* py = static_cast<std::uint16_t*>(arena.shared_ptr(o_y));
+  auto* py8 = static_cast<std::uint16_t*>(arena.shared_ptr(o_y8));
 
   for (std::uint32_t i = 0u; i < 64u; ++i) {
     pa[i] = static_cast<std::uint16_t>(0x4300u | (i & 63u));
     pb[i] = a9_f32_to_bf16(static_cast<float>(static_cast<int>((i * 5u + 3u) % 11u) - 5));
   }
-  std::memset(pc, 0, b_pc); std::memset(pk, 0, b_pk); std::memset(py, 0, b_y);
+  std::memset(pc, 0, b_pc); std::memset(pk, 0, b_pk); std::memset(py, 0, b_y); std::memset(py8, 0, b_y);
 
   std::uint64_t rng = 0xA9B007C0DE123456ULL;
   auto next_f = [&]() -> float {
@@ -132,6 +137,10 @@ bool run_a9_reg_boot_selftest() {
   for (std::uint64_t i = 0u; i < b_w; ++i) {
     rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
     pw[i] = static_cast<std::uint8_t>(rng >> 56u);
+  }
+  for (std::uint64_t i = 0u; i < b_w8; ++i) {
+    // Exercise all 256 byte codes (including odd codes 129..255) to verify 0-ULP Q8 unpack!
+    pw8[i] = static_cast<std::uint8_t>((i * 73u + 129u) & 0xFFu);
   }
   for (std::uint32_t i = 0u; i < N * NG; ++i) {
     ps[i] = a9_f32_to_bf16(0.0005f + 0.002f * std::fabs(next_f()));
@@ -156,6 +165,11 @@ bool run_a9_reg_boot_selftest() {
       stream, arena.shared_ref(o_t, b_t), arena.shared_ref(o_sm, b_sm),
       arena.shared_ref(o_w, b_w), arena.shared_ref(o_s, b_sb), arena.shared_ref(o_b, b_sb),
       arena.shared_ref(o_y, b_y), params, /*force_variant=*/1u);
+  const QgemmParams params8{M, N, K, GS, 8u, 0u, 0u, 4u, 0u, 0u, 0u, 0u};
+  encode_qgemm_a9_reg(
+      stream, arena.shared_ref(o_t, b_t), arena.shared_ref(o_sm, b_sm),
+      arena.shared_ref(o_w8, b_w8), arena.shared_ref(o_s, b_sb), arena.shared_ref(o_b, b_sb),
+      arena.shared_ref(o_y8, b_y), params8, /*force_variant=*/1u);
   stream.commit_and_wait();
 
   for (std::uint32_t lane = 0u; lane < 32u; ++lane) {
@@ -196,6 +210,26 @@ bool run_a9_reg_boot_selftest() {
   if (!(rel_l2 < 1e-3 && max_abs < 2e-2)) {
     std::fprintf(stderr, "[oxil-metal] warn: a9 reg selftest failed: rel_l2=%.6g max_abs=%.6g\n",
         rel_l2, max_abs);
+    return false;
+  }
+  double dsq8 = 0.0, rsq8 = 0.0, max_abs8 = 0.0;
+  for (std::uint32_t m = 0u; m < M; ++m) {
+    for (std::uint32_t n = 0u; n < N; ++n) {
+      double acc = 0.0;
+      const std::uint8_t* wrow = pw8 + std::size_t(n) * K;
+      for (std::uint32_t k = 0u; k < K; ++k) {
+        const std::uint32_t g = k / GS;
+        acc += double(a9_bf16_to_f32(px[m * K + k])) *
+            (double(wrow[k]) * double(a9_bf16_to_f32(ps[n * NG + g])) + double(a9_bf16_to_f32(pb_q[n * NG + g])));
+      }
+      const double d = std::fabs(double(a9_f16_to_f32(py8[m * N + n])) - acc);
+      dsq8 += d * d; rsq8 += acc * acc; max_abs8 = std::max(max_abs8, d);
+    }
+  }
+  const double rel_l2_8 = std::sqrt(dsq8) / (std::sqrt(rsq8) + 1e-12);
+  if (!(rel_l2_8 < 1e-3 && max_abs8 < 5e-2)) {
+    std::fprintf(stderr, "[oxil-metal] warn: a9 reg Q8 selftest failed: rel_l2=%.6g max_abs=%.6g\n",
+        rel_l2_8, max_abs8);
     return false;
   }
   return true;

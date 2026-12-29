@@ -1,4 +1,5 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_mistral5_hyprex.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
 #include "shaders/mistral5_batch.hpp"
@@ -46,58 +47,34 @@ inline std::size_t align_page(std::size_t n) {
 
 Mistral5EngineImpl::~Mistral5EngineImpl() {
   @autoreleasepool {
+    const bool poisoned = OxilContext::instance().m4_poisoned();
+    hyprex_aux_stream.reset();
     stream.reset();
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
-      for (std::size_t i = 0u; i < stages.size(); ++i) {
-        auto& st = stages[i];
-        if (st.res_set) {
-          if (i == 0u && stage0_res_requested) [st.res_set endResidency];
-          [st.res_set removeAllAllocations];
-          [st.res_set commit];
-          st.res_set = nil;
-        }
-      }
-      stage0_res_requested = false;
-      if (mtp_res_set) {
-        if (mtp_res_requested) [mtp_res_set endResidency];
-        [mtp_res_set removeAllAllocations];
-        [mtp_res_set commit];
-        mtp_res_set = nil;
-      }
-      mtp_res_requested = false;
-      if (scratch_res_set) {
-        if (scratch_res_requested) [scratch_res_set endResidency];
-        [scratch_res_set removeAllAllocations];
-        [scratch_res_set commit];
-        scratch_res_set = nil;
-      }
-      scratch_res_requested = false;
-      for (std::size_t b = 0u; b < kSlotResBuckets; ++b) {
-        if (slot_bucket_res_set[b]) {
-          [slot_bucket_res_set[b] removeAllAllocations];
-          [slot_bucket_res_set[b] commit];
-          slot_bucket_res_set[b] = nil;
-        }
-      }
+      auto retired = poisoned ? std::make_shared<std::vector<id<MTLResidencySet>>>() : nullptr;
+      auto drop_rs = [&](id<MTLResidencySet> __strong& rs, bool end_res) {
+        if (!rs) return;
+        if (poisoned) { retired->push_back(rs); }
+        else { if (end_res) [rs endResidency]; [rs removeAllAllocations]; [rs commit]; }
+        rs = nil;
+      };
+      for (std::size_t i = 0u; i < stages.size(); ++i) drop_rs(stages[i].res_set, i == 0u && stage0_res_requested);
+      drop_rs(mtp_res_set, mtp_res_requested);
+      drop_rs(scratch_res_set, scratch_res_requested);
+      for (auto& sr : slot_bucket_res_set) drop_rs(sr, false);
+      if (retired && !retired->empty()) OxilContext::instance().retire_owned(std::move(retired));
+      stage0_res_requested = mtp_res_requested = scratch_res_requested = false;
     }
 #endif
-    stages.clear();
-    blocks.clear();
-    mtp = M5GpuMtp{};
-    lm_head = M5GpuLinear{};
-    wide_readout_logit = M5BufRef{};
-    final_norm = M5BufRef{};
-    mtp_weight_bufs.clear();
-    slots.clear();
-    active_small_slab = nil; staged_experts_buf = nil; staged_eptrs_buf = nil;
+    stages.clear(); blocks.clear(); mtp = M5GpuMtp{}; lm_head = M5GpuLinear{};
+    wide_readout_logit = M5BufRef{}; final_norm = M5BufRef{};
+    mtp_weight_bufs.clear(); slots.clear(); active_small_slab = nil; hyprex_split_buf = nil; hyprex.reset();
     ggml_tile_w_buf = nil; ggml_tile_y_buf = nil; owned_weight_bufs.clear();
     for (auto& sh : shards) {
-      sh.windows.clear();
-      sh.straddle_bufs.clear();
-      if (sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) {
-        ::munmap(sh.mmap_ptr, sh.mmap_len);
-        sh.mmap_ptr = nullptr;
+      sh.windows.clear(); sh.straddle_bufs.clear();
+      if (!poisoned && sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) {
+        ::munmap(sh.mmap_ptr, sh.mmap_len); sh.mmap_ptr = nullptr;
       }
     }
     shards.clear();
@@ -184,6 +161,17 @@ Mistral5EngineImpl* lookup_m5_engine(std::uint64_t handle) {
   return it->second.get();
 }
 
+bool m5_read_hyprex_stats_lockfree(
+    std::uint64_t handle, HyprexStatsSnapshot& out, std::uint64_t& out_resident_bytes) {
+  std::lock_guard<std::mutex> lk(m5_engines_mu());
+  auto& map = m5_engines_map();
+  auto it = map.find(handle);
+  if (it == map.end() || !it->second->hyprex) return false;
+  out = it->second->hyprex->stats();
+  out_resident_bytes = it->second->hyprex_resident_weight_bytes;
+  return true;
+}
+
 std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
   @autoreleasepool {
     auto& ctx = OxilContext::instance();
@@ -231,7 +219,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         throw std::runtime_error("oxil-metal m5: fstat shard failed: " + path);
       }
       const std::size_t aligned = align_page(static_cast<std::size_t>(st.st_size));
-      void* ptr = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+      void* ptr = ::mmap(nullptr, aligned, PROT_READ, MAP_SHARED, fd, 0);
       ::close(fd);
       if (ptr == MAP_FAILED) {
         throw std::runtime_error("oxil-metal m5: mmap shard failed: " + path);
@@ -299,13 +287,22 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     } else {
       throw std::runtime_error("oxil-metal m5: unsupported tok_emb_bits");
     }
+    const M5HyprexPlan hyprex_plan = m5_hyprex_plan_init(*eng, init);
+    eng->hyprex_tight_dense = hyprex_plan.enabled;
+    std::vector<HyprexExpertSpec> hyprex_specs;
+    eng->hyprex_tight_dense = hyprex_plan.enabled;
+    if (hyprex_plan.enabled) {
+      hyprex_specs.reserve(
+          std::size_t(hyprex_plan.tiered_moe_layers) * std::size_t(eng->moe_num_experts));
+    }
+
     std::vector<id<MTLBuffer>> head_bufs;
     eng->wide_readout_logit = m5_resolve_buf_ref(
         *eng, dev, init.wide_readout_logit, eng->num_residuals * 2u, head_bufs);
     eng->final_norm = m5_resolve_buf_ref(*eng, dev, init.final_norm, eng->dim * 2u, head_bufs);
     eng->lm_head = m5_resolve_linear_any(*eng, dev, init.lm_head, false, head_bufs);
 
-    std::uint32_t gdp_cnt = 0u, dsa_cnt = 0u;
+    std::uint32_t gdp_cnt = 0u, dsa_cnt = 0u, moe_ord = 0u;
     eng->blocks.reserve(init.blocks.size());
     std::vector<std::vector<id<MTLBuffer>>> dense_block_bufs;
     std::vector<std::vector<id<MTLBuffer>>> expert_block_bufs;
@@ -313,6 +310,9 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     expert_block_bufs.reserve(init.blocks.size());
 
     for (const auto& bd : init.blocks) {
+      const bool is_pinned_moe_block =
+          hyprex_plan.enabled && (bd.ffn_kind == 2u) && (moe_ord < hyprex_plan.pinned_moe_layers);
+      eng->hyprex_tight_dense = hyprex_plan.enabled && !is_pinned_moe_block;
       std::vector<id<MTLBuffer>> bbufs;
       std::vector<id<MTLBuffer>> ebufs;
       M5GpuBlock gb;
@@ -377,7 +377,14 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           gb.shared_w1 = m5_resolve_linear_any(*eng, dev, bd.shared_w1, q_fp8, bbufs);
           gb.shared_w2 = m5_resolve_linear_any(*eng, dev, bd.shared_w2, q_fp8, bbufs);
           gb.expert_format = bd.expert_format;
-          if (bd.expert_format == 2u) {
+          const bool hyprex_tier_here =
+              hyprex_plan.enabled && (moe_ord >= hyprex_plan.pinned_moe_layers);
+          if (hyprex_tier_here) {
+            const std::uint32_t tli = moe_ord - hyprex_plan.pinned_moe_layers;
+            gb.expert_ptrs_buf = m5_hyprex_register_tiered_block(
+                *eng, dev, bd, gb, tli, hyprex_specs);
+            bbufs.push_back(gb.expert_ptrs_buf);
+          } else if (bd.expert_format == 2u) {
             gb.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
                 *eng, dev, bd.fitq_experts, ebufs,
                 gb.fitq_w1_code, gb.fitq_w2_code, gb.fitq_shared_w1_isign);
@@ -389,17 +396,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
             gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
           }
           eng->owned_weight_bufs.push_back(gb.expert_ptrs_buf);
-          if (bd.expert_format == 0u) {
-            gb.host_mxfp4_experts.reserve(bd.experts.size());
-            for (const auto& ex : bd.experts) {
-              gb.host_mxfp4_experts.push_back(M5HostExpertLoc{
-                  static_cast<const std::uint8_t*>(eng->shards[ex.w1_shard].mmap_ptr) + ex.w1_off,
-                  static_cast<const std::uint8_t*>(eng->shards[ex.s1_shard].mmap_ptr) + ex.s1_off,
-                  static_cast<const std::uint8_t*>(eng->shards[ex.w2_shard].mmap_ptr) + ex.w2_off,
-                  static_cast<const std::uint8_t*>(eng->shards[ex.s2_shard].mmap_ptr) + ex.s2_off,
-              });
-            }
-          }
+          ++moe_ord;
         }
       }
       m5_dedup_bufs(bbufs);
@@ -407,6 +404,19 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       dense_block_bufs.push_back(std::move(bbufs));
       expert_block_bufs.push_back(std::move(ebufs));
       eng->blocks.push_back(std::move(gb));
+    }
+
+    eng->hyprex_tight_dense = hyprex_plan.enabled;
+    if (hyprex_plan.enabled) {
+      std::vector<id<MTLBuffer>> fixed_and_pinned = head_bufs;
+      for (std::size_t bi = 0u; bi < dense_block_bufs.size(); ++bi) {
+        fixed_and_pinned.insert(
+            fixed_and_pinned.end(), dense_block_bufs[bi].begin(), dense_block_bufs[bi].end());
+        fixed_and_pinned.insert(
+            fixed_and_pinned.end(), expert_block_bufs[bi].begin(), expert_block_bufs[bi].end());
+      }
+      m5_hyprex_finalize_arena(
+          *eng, dev, init, hyprex_plan, std::move(hyprex_specs), fixed_and_pinned);
     }
 
     if (init.mtp.enabled) {
@@ -470,7 +480,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->tok_id_buf = [dev newBufferWithLength:2048u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
     const std::size_t argmax_blocks =
-        std::max<std::size_t>(256u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
+        std::max<std::size_t>(4096u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
     eng->argmax_v_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(float) options:MTLResourceStorageModeShared];
     eng->argmax_i_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->argmax_out_buf = [dev newBufferWithLength:16u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
@@ -484,8 +494,18 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     const bool prefer_m4 =
         (!force_m3 || force_m3[0] == '0' || force_m3[0] == '\0') &&
         ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
-    eng->stream = std::make_unique<OxilCommandStream>(prefer_m4, /*attach_weights=*/false);
+    eng->stream = std::make_unique<OxilCommandStream>(
+        prefer_m4, /*attach_weights=*/false, /*allow_nax_mode=*/1);
     eng->use_metal4 = eng->stream->using_metal4();
+    if (eng->hyprex) {
+      eng->hyprex_split_buf =
+          [dev newBufferWithLength:131072u options:MTLResourceStorageModeShared];
+      if (eng->hyprex_split_buf) eng->hyprex_split_buf.label = @"oxil.m5.hyprex.split";
+    }
+    if (eng->hyprex && eng->use_metal4) {
+      eng->hyprex_aux_stream = std::make_unique<OxilCommandStream>(
+          true, /*attach_weights=*/false, /*allow_nax_mode=*/1);
+    }
 
     // Build lossless Q3 full-vocab `lm_head` draft shadow (~336 MiB, ~4 ms on GPU at boot)
     // attached ONLY to `mtp_res_set` -> cuts 3x MTP draft lm_head traffic 2.5x with 0 drop in `al`,
@@ -508,10 +528,16 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         std::size_t(eng->vocab_size) * (eng->dim / 64u) * 4u;
     const char* no_q3_draft = std::getenv("OXIL_M5_NO_Q3_DRAFT_HEAD");
     const std::uint64_t q3_budget_b = std::max(pin_b, (eff_ws > (1ULL << 30)) ? (eff_ws - (1ULL << 30)) : eff_ws);
+    // For GGML `lm_head`, only build the 3-bit shadow when weights exceed ~2 KB/row (`Q6_K`/`Q8_0`
+    // /`F16`/`BF16`): native `IQ3_S`/`Q4_K` already runs at `1.71-1.86 ms` with 0 extra RAM!
+    const bool ggml_lm_heavy =
+        (eng->lm_head.format == kM5GpuLinearGgml) &&
+        (oxil_ggml_row_bytes_cpu(eng->lm_head.meta, eng->dim) > 2048u);
     const bool build_q3_draft =
         (!no_q3_draft || no_q3_draft[0] == '0' || no_q3_draft[0] == '\0') &&
         eng->mtp.enabled && eng->lm_head.w_buf && (eng->dim % 64u) == 0u &&
-        eng->lm_head.format != kM5GpuLinearAffine && eng->lm_head.format != kM5GpuLinearGgml &&
+        eng->lm_head.format != kM5GpuLinearAffine &&
+        (eng->lm_head.format != kM5GpuLinearGgml || ggml_lm_heavy) &&
         eng->vocab_size >= 65536u &&
         eff_ws >= (30ULL << 30) &&
         ((eng->stages.size() == 1u) ? (base_union_b + q3_shadow_est <= q3_budget_b) : (avail_ram >= (40ULL << 30)));
@@ -523,7 +549,10 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       id<MTLBuffer> wq = [dev newBufferWithLength:q_bytes options:MTLResourceStorageModeShared];
       id<MTLBuffer> ws = [dev newBufferWithLength:sb_bytes options:MTLResourceStorageModeShared];
       id<MTLBuffer> wb = [dev newBufferWithLength:sb_bytes options:MTLResourceStorageModeShared];
-      if (wq && ws && wb) {
+      bool built = false;
+      if (wq && ws && wb && ggml_lm_heavy) {
+        built = m5_build_ggml_draft_lm_q3(*eng, dev, wq, ws, wb);
+      } else if (wq && ws && wb) {
         const auto& psos = mistral5_psos();
         auto& s = *eng->stream;
         s.begin();
@@ -577,6 +606,9 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           if (tmp_rset) { [tmp_rset removeAllAllocations]; [tmp_rset commit]; }
         }
 #endif
+        built = true;
+      }
+      if (built) {
         eng->draft_lm_q3_w = wq;
         eng->draft_lm_q3_s = ws;
         eng->draft_lm_q3_b = wb;
@@ -643,6 +675,15 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       }
     }
 
+    if (eng->hyprex && !eng->stages.empty()) {
+      std::vector<id<MTLBuffer>> res_u = eng->stages[0].weight_bufs;
+      res_u.insert(res_u.end(), eng->mtp_weight_bufs.begin(), eng->mtp_weight_bufs.end());
+      m5_dedup_bufs(res_u);
+      std::uint64_t res_b = 0ULL;
+      for (id<MTLBuffer> b : res_u) res_b += static_cast<std::uint64_t>(b.length);
+      eng->hyprex_resident_weight_bytes = res_b;
+    }
+
     std::lock_guard<std::mutex> lk(m5_engines_mu());
     const std::uint64_t h = g_m5_next_handle++;
     m5_engines_map().emplace(h, std::move(eng));
@@ -661,55 +702,6 @@ void oxil_metal_m5_destroy(std::uint64_t handle) {
     }
     if (doomed) { std::lock_guard<std::mutex> elk(doomed->mu); doomed->stream.reset(); }
   } catch (...) {}
-}
-
-void oxil_metal_m5_reset_cache(std::uint64_t handle) {
-  auto* eng = lookup_m5_engine(handle);
-  std::lock_guard<std::mutex> lk(eng->mu);
-  auto& sl = eng->active_slot();
-  sl.kv_pos = 0u;
-  sl.mtp_kv_pos = 0u;
-  sl.last_spec_len = 0u;
-  sl.mtp_step0_synced = false;
-  eng->mtp_recent_high_tok = 0u;
-  for (auto& gs : sl.gdp_states) {
-    std::memset(gs.conv_state.contents, 0, gs.conv_state.length);
-    std::memset(gs.ssm_state.contents, 0, gs.ssm_state.length);
-  }
-  std::memset(sl.saved_hidden_buf.contents, 0, sl.saved_hidden_buf.length);
-}
-
-M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle) {
-  auto* eng = lookup_m5_engine(handle);
-  std::lock_guard<std::mutex> lk(eng->mu);
-  std::uint64_t kv_bytes = 0u;
-  std::uint64_t gdp_bytes = 0u;
-  for (const auto& kv : eng->slots) {
-    const auto& sl = *kv.second;
-    for (const auto& c : sl.dsa_caches) {
-      if (c.kv_buf) kv_bytes += static_cast<std::uint64_t>(c.kv_buf.length);
-      if (c.idx_k_buf) kv_bytes += static_cast<std::uint64_t>(c.idx_k_buf.length);
-    }
-    if (eng->mtp.enabled && sl.mtp_dsa_cache.kv_buf) {
-      kv_bytes += static_cast<std::uint64_t>(
-          sl.mtp_dsa_cache.kv_buf.length + sl.mtp_dsa_cache.idx_k_buf.length);
-    }
-    for (const auto& g : sl.gdp_states) {
-      gdp_bytes += static_cast<std::uint64_t>(
-          g.conv_state.length + g.ssm_state.length + g.step_conv_snap.length +
-          g.spec_k_buf.length + g.spec_v_buf.length + g.spec_g_buf.length + g.spec_beta_buf.length);
-    }
-  }
-  const auto& active = eng->active_slot();
-  return M5MemStats{
-      .mapped_shard_bytes = eng->mapped_shard_bytes,
-      .owned_weight_bytes = eng->owned_weight_bytes,
-      .kv_cache_bytes = kv_bytes,
-      .gdp_state_bytes = gdp_bytes,
-      .kv_pos = active.kv_pos,
-      .mtp_kv_pos = active.mtp_kv_pos,
-      .used_metal4 = eng->use_metal4,
-  };
 }
 
 Mistral5PsoTable& mistral5_psos() {
@@ -755,15 +747,16 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.gdp_prep = get("m5_gdp_prep", g_src, "oxil_m5_gdp_prep");
   tbl.gdp_prep_prefill = get("m5_gdp_prep_prefill_v1", g_src, "oxil_m5_gdp_prep_prefill");
   tbl.gdp_conv_commit = get("m5_gdp_conv_commit_v1", g_src, "oxil_m5_gdp_conv_commit");
-  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v4", g_src, "oxil_m5_gdp_recur_h3");
+  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v5", g_src, "oxil_m5_gdp_recur_h3");
   tbl.gdp_commit_replay = get("m5_gdp_commit_replay", g_src, "oxil_m5_gdp_commit_replay");
   tbl.gdp_gated_rmsnorm = get("m5_gdp_gated_rmsnorm", g_src, "oxil_m5_gdp_gated_rmsnorm");
   tbl.layernorm = get("m5_layernorm", d_src, "oxil_m5_layernorm");
   tbl.dsa_idx_k_write = get("m5_dsa_idx_k_write", d_src, "oxil_m5_dsa_idx_k_write");
   tbl.dsa_kv_write = get("m5_dsa_kv_write", d_src, "oxil_m5_dsa_kv_write");
   tbl.dsa_idx_scores = get("m5_dsa_idx_scores_v6", d_src, "oxil_m5_dsa_idx_scores");
-  tbl.dsa_idx_scores_mma = get("m5_dsa_idx_scores_mma_v1", dm_src, "oxil_m5_dsa_idx_scores_mma");
+  tbl.dsa_idx_scores_mma = get("m5_dsa_idx_scores_mma_v2", dm_src, "oxil_m5_dsa_idx_scores_mma");
   tbl.dsa_topk_select = get("m5_dsa_topk_select_v2", d_src, "oxil_m5_dsa_topk_select");
+  tbl.dsa_topk_select_pruned = get("m5_dsa_topk_select_pruned_v1", dm_src, "oxil_m5_dsa_topk_select_pruned");
   tbl.dsa_attn_splitk = get("m5_dsa_attn_splitk_v4", d_src, "oxil_m5_dsa_attn_splitk");
   tbl.dsa_attn_reduce = get("m5_dsa_attn_reduce", d_src, "oxil_m5_dsa_attn_reduce");
   tbl.dsa_attn_mqa_prefill = get("m5_dsa_attn_mqa_prefill_v2", d_src, "oxil_m5_dsa_attn_mqa_prefill");

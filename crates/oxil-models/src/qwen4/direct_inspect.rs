@@ -741,5 +741,22 @@ pub(super) fn inspect_switch_weights(
             d.is_f16 = w_dt == 1;
             Ok(Some((d, ne, out_f, in_f)))
         }
+        SwitchLinearWeights::HyprexTiered(h) => {
+            if h.num_experts == 0
+                || h.out_features == 0
+                || h.in_features == 0
+                || !h.in_features.is_multiple_of(64)
+            {
+                return Ok(None);
+            }
+            let mut d = empty_linear_desc();
+            d.kind = u32::from(h.bits > 0);
+            d.out_features = u32::try_from(h.out_features).unwrap_or(0);
+            d.in_features = u32::try_from(h.in_features).unwrap_or(0);
+            d.bits = h.bits;
+            d.group_size = h.group_size;
+            d.is_f16 = h.is_f16;
+            Ok(Some((d, h.num_experts, h.out_features, h.in_features)))
+        }
     }
 }

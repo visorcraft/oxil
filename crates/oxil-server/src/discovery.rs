@@ -107,27 +107,40 @@ pub fn resolve_checkpoint_dir(root: &Path) -> Result<PathBuf, String> {
         let cfg = ModelConfig::from_dir(effective_root)
             .map_err(|e| format!("invalid checkpoint at {}: {e}", effective_root.display()))?;
         return match cfg.architecture {
-            ModelArchitecture::Qwen4Moe(_) => Ok(if is_direct_fitq {
-                root.to_path_buf()
-            } else {
-                effective_root.to_path_buf()
-            }),
+            ModelArchitecture::Qwen4Moe(_) | ModelArchitecture::Inkling2Loop(_) => {
+                Ok(if is_direct_fitq {
+                    root.to_path_buf()
+                } else {
+                    effective_root.to_path_buf()
+                })
+            }
             ModelArchitecture::Unsupported { model_type } => Err(format!(
-                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `mistral5`, and Universal Metal 4 (`muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
+                "unsupported architecture `{model_type}` at {}. Supported: `qwen4_moe`, `qwen4_exp`, `inkling2`, `inkling2_loop`, `mistral5`, and Universal Metal 4 (`muse_glimmer`, `llama`, `qwen3`, `gemma3`).",
                 effective_root.display()
             )),
         };
     }
     let mut skipped = Vec::new();
+    let mut inkling_fallback = None;
     for dir in discover_model_dirs(root) {
         if let Ok(cfg) = ModelConfig::from_dir(&dir) {
             match cfg.architecture {
-                ModelArchitecture::Qwen4Moe(_) => return Ok(dir),
+                ModelArchitecture::Qwen4Moe(_) => {
+                    return Ok(dir);
+                }
+                ModelArchitecture::Inkling2Loop(_) => {
+                    if inkling_fallback.is_none() {
+                        inkling_fallback = Some(dir);
+                    }
+                }
                 ModelArchitecture::Unsupported { model_type } => {
                     skipped.push(format!("{} ({model_type})", cfg.model_id));
                 }
             }
         }
+    }
+    if let Some(dir) = inkling_fallback {
+        return Ok(dir);
     }
     let skipped_note = if skipped.is_empty() {
         String::new()
@@ -244,6 +257,11 @@ pub fn resolve_dflash_dir(
         return Some((expand_tilde(dir), false));
     }
     let raw_ckpt = oxil_models::split_fitq_file_path(model_ckpt).0;
+    let raw_ckpt = if raw_ckpt.is_file() {
+        raw_ckpt.parent().unwrap_or(raw_ckpt)
+    } else {
+        raw_ckpt
+    };
     let ckpt_dir = std::fs::canonicalize(raw_ckpt).unwrap_or_else(|_| {
         if raw_ckpt.is_relative() {
             std::env::current_dir()
@@ -320,4 +338,171 @@ pub fn resolve_ssd_cache_dir(
         return Some((expand_tilde(dir), false));
     }
     home.map(|h| (h.join(".cache").join("oxil-hypic"), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_default_and_opt_out_ssd_cache_dir() {
+        let home = PathBuf::from("/tmp/oxil-fake-home");
+        assert_eq!(
+            resolve_ssd_cache_dir(None, false, Some(&home)),
+            Some((home.join(".cache").join("oxil-hypic"), true))
+        );
+        assert_eq!(resolve_ssd_cache_dir(None, true, Some(&home)), None);
+        let custom = PathBuf::from("/tmp/custom-cache");
+        assert_eq!(
+            resolve_ssd_cache_dir(Some(&custom), false, Some(&home)),
+            Some((custom, false))
+        );
+    }
+
+    #[test]
+    fn auto_discovers_dflash_sibling_and_honors_no_dflash() {
+        let root =
+            std::env::temp_dir().join(format!("oxil_server_dflash_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models_root = root.join("models");
+        let model_dir = models_root
+            .join("ukisai")
+            .join("Swift-Qwen4-35B-A3B-MLX-4bit");
+        let df_dir = models_root.join("RadixArk").join("Qwen4-35B-A3B-Dflash2");
+        let wrong_df = models_root.join("Other").join("Qwen3-8B-Dflash2");
+        let fake_named = models_root.join("Fake").join("Qwen4-dflash-base-model");
+        assert!(std::fs::create_dir_all(&model_dir).is_ok());
+        assert!(std::fs::create_dir_all(&df_dir).is_ok());
+        assert!(std::fs::create_dir_all(&wrong_df).is_ok());
+        assert!(std::fs::create_dir_all(&fake_named).is_ok());
+        assert!(
+            std::fs::write(
+                df_dir.join("config.json"),
+                r#"{"model_type":"qwen3","hidden_size":2048,"vocab_size":248320,"dflash_config":{"block_size":8}}"#
+            )
+            .is_ok()
+        );
+        assert!(std::fs::write(df_dir.join("model.safetensors"), b"stub").is_ok());
+        assert!(
+            std::fs::write(
+                wrong_df.join("config.json"),
+                r#"{"model_type":"qwen3","hidden_size":4096,"vocab_size":151936,"dflash_config":{"block_size":8}}"#
+            )
+            .is_ok()
+        );
+        assert!(std::fs::write(wrong_df.join("model.safetensors"), b"stub").is_ok());
+        assert!(
+            std::fs::write(
+                fake_named.join("config.json"),
+                r#"{"model_type":"qwen4_moe"}"#
+            )
+            .is_ok()
+        );
+        assert!(std::fs::write(fake_named.join("model.safetensors"), b"stub").is_ok());
+
+        let block16_df = models_root.join("Glimmer").join("Muse-Glimmer-Dflash2");
+        assert!(std::fs::create_dir_all(&block16_df).is_ok());
+        assert!(
+            std::fs::write(
+                block16_df.join("config.json"),
+                r#"{"model_type":"qwen3","hidden_size":2048,"vocab_size":248320,"dflash_config":{"block_size":16}}"#
+            )
+            .is_ok()
+        );
+        assert!(std::fs::write(block16_df.join("model.safetensors"), b"stub").is_ok());
+
+        let found = resolve_dflash_dir(
+            None,
+            false,
+            &model_dir,
+            Some(2048),
+            Some(248_320),
+            Some(8),
+            None,
+        );
+        assert!(found.as_ref().is_some_and(|(_, auto)| *auto));
+        let found_canon = found.map(|(p, _)| std::fs::canonicalize(&p).unwrap_or(p));
+        let df_canon = std::fs::canonicalize(&df_dir).unwrap_or(df_dir.clone());
+        assert_eq!(found_canon, Some(df_canon));
+
+        // Issue #64: Qwen4 (`max_block_size = Some(8)`) must skip `block_size: 16` drafters,
+        // while Universal (`max_block_size = Some(16)`) accepts them.
+        assert_eq!(
+            resolve_dflash_dir(
+                None,
+                false,
+                &block16_df.join("sibling"),
+                Some(2048),
+                Some(248_320),
+                Some(8),
+                None,
+            ),
+            None
+        );
+        assert!(
+            resolve_dflash_dir(
+                None,
+                false,
+                &block16_df.join("sibling"),
+                Some(2048),
+                Some(248_320),
+                Some(16),
+                None,
+            )
+            .is_some()
+        );
+
+        assert_eq!(
+            resolve_dflash_dir(
+                None,
+                false,
+                &model_dir,
+                Some(9999),
+                Some(248_320),
+                Some(8),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_dflash_dir(
+                None,
+                true,
+                &model_dir,
+                Some(2048),
+                Some(248_320),
+                Some(8),
+                None
+            ),
+            None
+        );
+        assert!(is_broad_or_system_dir(Path::new("/"), None));
+        assert!(is_broad_or_system_dir(Path::new("/tmp"), None));
+        assert!(is_broad_or_system_dir(&root, Some(&root)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_checkpoint_dir_prefers_qwen4_over_inkling_in_mixed_root() {
+        let root =
+            std::env::temp_dir().join(format!("oxil_mixed_root_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ink = root.join("00-Inkling-2-Mini");
+        let q4 = root.join("zz-Swift-Qwen4");
+        assert!(std::fs::create_dir_all(&ink).is_ok());
+        assert!(std::fs::create_dir_all(&q4).is_ok());
+        let ink_cfg = r#"{"model_type":"inkling2","text_config":{"hidden_size":64,"num_hidden_layers":1,"vocab_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"swa_num_attention_heads":4,"swa_num_key_value_heads":2,"swa_head_dim":16,"sliding_window_size":16,"d_rel":4,"rel_extent":16,"sconv_kernel_size":4,"intermediate_size":32,"n_routed_experts":32,"num_experts_per_tok":4,"route_scale":4.0,"qk_l2_clip_threshold":22.6,"rel_l2_clip_threshold":8.0,"n_layers_per_attn_res_block":1,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,"final_logit_softcapping":30.0}}"#;
+        let q4_cfg = r#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048,"num_hidden_layers":1,"layer_types":["full_attention"],"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"num_experts":128,"num_experts_per_tok":8,"max_position_embeddings":32768,"vocab_size":1000}}"#;
+        assert!(std::fs::write(ink.join("config.json"), ink_cfg).is_ok());
+        assert!(std::fs::write(q4.join("config.json"), q4_cfg).is_ok());
+
+        let resolved = resolve_checkpoint_dir(&root);
+        assert_eq!(resolved.as_deref(), Ok(q4.as_path()));
+
+        // When only Inkling exists under the root, fallback selects it cleanly.
+        let _ = std::fs::remove_dir_all(&q4);
+        assert_eq!(resolve_checkpoint_dir(&root).as_deref(), Ok(ink.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

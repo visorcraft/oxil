@@ -6,6 +6,7 @@ mod config;
 mod cpu_affine;
 pub mod fitq;
 pub mod gguf;
+pub mod inkling2;
 mod media;
 mod media_audio;
 mod media_video;
@@ -42,10 +43,13 @@ pub use chat_template::{
 };
 pub use cohere_asr::{discover_cohere_asr_dir, is_cohere_asr_dir, transcribe_wav_lazy};
 pub use config::{
-    LayerKind, ModelArchitecture, ModelConfig, QuantizationMap, QuantizationSpec,
-    Qwen4MoeTextConfig, RopeParameters,
+    Inkling2LoopConfig, Inkling2LoopCoreConfig, LayerKind, ModelArchitecture, ModelConfig,
+    QuantizationMap, QuantizationSpec, Qwen4MoeTextConfig, RopeParameters,
 };
 pub use fitq::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
+pub use inkling2::{
+    Inkling2Cache, Inkling2Model, encode_inkling_chat, render_inkling_turn_segments,
+};
 pub use media::{
     ContentPart, MediaConfig, MediaInput, MediaKind, ProcessedMedia, media_input_key,
     preprocess_media, smart_resize,
@@ -62,10 +66,11 @@ pub use mistral5::{
     M5VisionEncodeStats, M5YieldableOutcome, Mistral5BatchSlotGuard, Mistral5Config,
     Mistral5DecodeStats, Mistral5ExpertFormat, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model,
     Mistral5SampleParams, Mistral5SessionManager, Mistral5VisionConfig, Mistral5VisionTower,
-    SplitMix64, TekkenTokenizer, default_m5_hot_pool_bytes, default_m5_max_batch_size,
-    discover_mistral5_vision_dir, encode_mistral5_chat, encode_mistral5_chat_multimodal,
-    encode_mistral5_chat_multimodal_with_span_cache, encode_mistral5_chat_with_span_cache,
-    is_mistral5_vision_dir, parse_mistral5_completion,
+    SplitMix64, TekkenTokenizer, default_m5_hot_pool_bytes, default_m5_hot_pool_bytes_for_weights,
+    default_m5_max_batch_size, discover_mistral5_vision_dir, encode_mistral5_chat,
+    encode_mistral5_chat_multimodal, encode_mistral5_chat_multimodal_with_span_cache,
+    encode_mistral5_chat_with_span_cache, is_mistral5_vision_dir, m5_gpu_sample_enabled,
+    parse_mistral5_completion,
 };
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
 pub use mmap_vq::{MmapVqTable, VqMode};
@@ -142,6 +147,15 @@ pub enum ModelError {
     #[error("invalid tensor shape: {0}")]
     InvalidShape(String),
 
+    /// A Metal 4 GPU completion wait crossed the fail-fast threshold: the request was abandoned
+    /// at the server boundary, the stalled submission quarantined, and new work demoted to
+    /// Metal 3.
+    #[error("Metal 4 GPU wait timed out after {secs}s")]
+    GpuStall {
+        /// Effective wait/abandon threshold in seconds.
+        secs: u64,
+    },
+
     /// Unified memory pressure exceeded the safe ceiling mid-prefill.
     #[error("memory pressure exceeded safe limit: {0}")]
     MemoryPressure(String),
@@ -153,6 +167,15 @@ pub enum ModelError {
     /// Underlying KV cache error.
     #[error(transparent)]
     Kv(#[from] oxil_kv::KvError),
+}
+
+impl From<oxil_metal::MetalError> for ModelError {
+    fn from(err: oxil_metal::MetalError) -> Self {
+        match err {
+            oxil_metal::MetalError::GpuWaitTimeout { secs } => Self::GpuStall { secs },
+            other @ oxil_metal::MetalError::Runtime(_) => Self::InvalidShape(other.to_string()),
+        }
+    }
 }
 
 /// Resolves a direct `.fitq` file path (even if not yet checked on disk) to `(parent_dir, true)`,
@@ -203,6 +226,20 @@ pub fn discover_model_dirs(root: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use oxil_backend::LayerIdx;
+
+    #[test]
+    fn gpu_wait_timeout_maps_to_gpu_stall_model_error() {
+        let timeout = oxil_metal::MetalError::GpuWaitTimeout { secs: 30 };
+        assert!(matches!(
+            ModelError::from(timeout),
+            ModelError::GpuStall { secs: 30 }
+        ));
+        let runtime = oxil_metal::MetalError::Runtime("boom".into());
+        assert!(matches!(
+            ModelError::from(runtime),
+            ModelError::InvalidShape(_)
+        ));
+    }
 
     #[test]
     fn parses_qwen4_moe_with_mixed_precision_overrides() -> Result<(), ModelError> {

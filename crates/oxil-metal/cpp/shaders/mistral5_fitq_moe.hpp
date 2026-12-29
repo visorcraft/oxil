@@ -41,7 +41,9 @@ inline void m5_fitq_rot_pairs_impl(
   if (pid >= p.M) return;
   const uint K = p.K;
   const uint src_row = (p.top_k_div > 0u) ? (pid / p.top_k_div) : pid;
-  const uint eid = (p.shared_isign != 0u) ? 0u : topk_ids[pid];
+  // Use `topk_ids[0]` (always resolved & resident in HYPREX/full-RAM) rather than `0u`,
+  // because expert 0 may be absent from `eptrs` on HYPREX tiered layers.
+  const uint eid = (p.shared_isign != 0u) ? topk_ids[0] : topk_ids[pid];
   const M5FitqExpertPtrs ep = eptrs[eid];
   const uint rot_in = (p.is_w2 != 0u) ? ep.w2_rot_in : ep.w1_rot_in;
   const device uint32_t* isign = reinterpret_cast<const device uint32_t*>(

@@ -164,9 +164,11 @@ struct Qwen4Runtime {
   std::unique_ptr<OxilCommandStream> body_m4;
   std::unique_ptr<OxilCommandStream> commit_m4;
   std::unique_ptr<OxilCommandStream> taps_m4;
+  std::unique_ptr<OxilCommandStream> hyprex_aux_m4;
   std::uint64_t pinned_embed = 0;
   std::uint64_t pinned_lm = 0;
   std::uint64_t pinned_n_layers = 0;
+  std::uint64_t pinned_hyprex = 0;
   std::uint64_t pinned_epoch = 0;
   std::uint64_t next_snap_gen = 1;
   std::uint64_t pinned_scratch_bufs[2] = {0ULL, 0ULL};
@@ -180,6 +182,7 @@ struct Qwen4Runtime {
   OxilCommandStream& ensure_commit_m3();
   OxilCommandStream& ensure_commit_m4();
   OxilCommandStream& ensure_taps_m4();
+  OxilCommandStream& ensure_hyprex_aux_m4();
   void wait_commit();
   void ensure_plan_pinned(const Qwen4PlanDesc& plan);
   void attach_transient_residency(
@@ -189,7 +192,8 @@ struct Qwen4Runtime {
       std::uint64_t extra0,
       std::uint64_t extra1,
       std::uint64_t extra2,
-      std::uint64_t extra3 = 0ULL);
+      std::uint64_t extra3 = 0ULL,
+      std::uint64_t hyprex_handle = 0ULL);
 };
 
 enum OxilProfStage : std::uint32_t {

@@ -1,5 +1,6 @@
 //! Lossless greedy speculative decoding loop driven by [`MtpDraftModel`].
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
@@ -10,10 +11,12 @@ use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::{AttentionLayerCache, Qwen4Cache};
 use crate::qwen4::decode::{AttnRollbackSnap, restore_attn_cache_exact, snapshot_attn_cache};
 use crate::qwen4::dflash_config::DFlashTapMode;
+use crate::qwen4::dflash_decode::select_single_token;
 use crate::qwen4::direct_scratch::DecodeScratchGuard;
 use crate::qwen4::direct_spec_ops::{VerifyBackendState, sync_direct_qwen4};
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::mtp::{MtpDraftModel, to_i32};
+use crate::qwen4::mtp_sampled::{MtpSampleConfig, SplitMixRng};
 
 /// Telemetry returned by lossless `Lightning MTP` speculative greedy decoding.
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +81,7 @@ impl MtpDraftModel {
         let mut generated = Vec::with_capacity(1 + decode_steps);
         generated.push(first_token.0);
 
+        let mut scratch = DecodeScratchGuard::new();
         let mut cur_tok = first_token;
         let mut pending_h = first_hidden;
         let mut pending_toks = vec![first_token];
@@ -95,11 +99,18 @@ impl MtpDraftModel {
             let remaining = decode_steps - produced;
             if remaining == 1 {
                 let tv = Instant::now();
-                let logits = model.forward(backend, &[cur_tok], target_cache)?;
-                let next_id = u32::try_from(backend.argmax_last_token(&logits)?)
-                    .map_err(|_| ModelError::InvalidShape("negative argmax token id".into()))?;
+                let (next_tok, _) = verify_mtp_single_direct_or_mlx(
+                    model,
+                    backend,
+                    cur_tok,
+                    target_cache,
+                    None,
+                    None,
+                    None,
+                    &mut scratch,
+                )?;
                 verify_secs += tv.elapsed().as_secs_f64();
-                generated.push(next_id);
+                generated.push(next_tok.0);
                 verify_steps += 1;
                 produced += 1;
                 break;
@@ -115,8 +126,43 @@ impl MtpDraftModel {
             let mut verify_toks = Vec::with_capacity(1 + step_k);
             verify_toks.push(cur_tok);
             verify_toks.extend_from_slice(&drafts);
-            let (target_preds, target_hiddens, verify_state) =
-                model.forward_verify_batch(backend, &verify_toks, target_cache)?;
+            let mut parents = Vec::with_capacity(verify_toks.len());
+            parents.push(-1i8);
+            for i in 1..verify_toks.len() {
+                parents.push(i8::try_from(i - 1).unwrap_or(0));
+            }
+            let (target_preds, target_hiddens, v_state) = if let Some(dir) = model
+                .try_forward_verify_direct_cached(
+                    backend,
+                    &verify_toks,
+                    &parents,
+                    target_cache,
+                    &[],
+                    DFlashTapMode::PostNextHcMix,
+                    false,
+                    true,
+                    Some(&mut scratch.qwen4_caches),
+                )? {
+                let preds: Vec<TokenId> = dir.argmax_tokens.into_iter().map(TokenId).collect();
+                let h = dir.target_hiddens.ok_or_else(|| {
+                    ModelError::InvalidShape("missing direct MTP target_hiddens".into())
+                })?;
+                (preds, h, VerifyBackendState::Direct(Box::new(dir.state)))
+            } else {
+                sync_direct_qwen4()?;
+                scratch.invalidate_qwen4();
+                let (preds, h, state) =
+                    model.forward_verify_batch(backend, &verify_toks, target_cache)?;
+                (
+                    preds,
+                    h,
+                    VerifyBackendState::Mlx {
+                        state,
+                        taps: None,
+                        used_tree: false,
+                    },
+                )
+            };
             verify_secs += tv.elapsed().as_secs_f64();
 
             // 4. Lossless greedy acceptance: accept `d_i` iff `argmax(target_logits[i]) == d_i`.
@@ -135,7 +181,22 @@ impl MtpDraftModel {
 
             // 5. Exact O(1) rollback of target cache & MTP draft cache (zero recompute!).
             let keep = accepted + 1;
-            model.commit_verify_state(backend, target_cache, verify_state, keep)?;
+            match v_state {
+                VerifyBackendState::Direct(d_state) => {
+                    let commit_indices: Vec<usize> = (0..keep).collect();
+                    let _ = model.commit_verify_direct(
+                        backend,
+                        target_cache,
+                        &d_state,
+                        &commit_indices,
+                        0,
+                        false,
+                    )?;
+                }
+                VerifyBackendState::Mlx { state, .. } => {
+                    model.commit_verify_state(backend, target_cache, state, keep)?;
+                }
+            }
             if step_k > 1 {
                 restore_attn_cache_exact(mtp_cache, mtp_exact_snap);
             }
@@ -160,6 +221,8 @@ impl MtpDraftModel {
                 cur_tok = bonus_or_fix;
             }
         }
+        drop(scratch);
+        sync_direct_qwen4()?;
         backend.synchronize()?;
         let stats = build_mtp_stats(
             k_max,
@@ -294,12 +357,16 @@ impl MtpDraftModel {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
                 let tv = Instant::now();
-                sync_direct_qwen4()?;
-                scratch.invalidate_qwen4();
-                let (logits, h_out, _) =
-                    model.forward_verify_batch_logits(backend, &[cur_tok], target_cache)?;
-                let next_id = u32::try_from(backend.argmax_last_token(&logits)?)
-                    .map_err(|_| ModelError::InvalidShape("negative argmax token id".into()))?;
+                let (next_tok, h_out) = verify_mtp_single_direct_or_mlx(
+                    model,
+                    backend,
+                    cur_tok,
+                    target_cache,
+                    None,
+                    None,
+                    None,
+                    &mut scratch,
+                )?;
                 verify_secs += tv.elapsed().as_secs_f64();
                 let tc = Instant::now();
                 let mtp_out = self.forward_hidden_step(
@@ -316,7 +383,7 @@ impl MtpDraftModel {
                 commit_secs += tc.elapsed().as_secs_f64();
                 verify_steps += 1;
                 produced += 1;
-                cur_tok = TokenId(next_id);
+                cur_tok = next_tok;
                 let _ = on_token(cur_tok);
                 break;
             }
@@ -487,6 +554,55 @@ impl MtpDraftModel {
     }
 }
 
+/// Executes a final `remaining == 1` MTP verification step via Direct Metal 3/4 when eligible
+/// (mandatory for HYPREX tiered Qwen4 MoE and faster on every Direct Metal checkpoint), falling
+/// back to `libmlx` only when Direct Metal declines the model or cache.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_mtp_single_direct_or_mlx(
+    model: &Qwen4MoeModel,
+    backend: &MlxBackend,
+    cur_tok: TokenId,
+    target_cache: &mut Qwen4Cache,
+    sample_cfg: Option<MtpSampleConfig>,
+    rng: Option<&mut SplitMixRng>,
+    seen_tokens: Option<&HashSet<u32>>,
+    scratch: &mut DecodeScratchGuard,
+) -> Result<(TokenId, Tensor), ModelError> {
+    let need_logits = sample_cfg.is_some();
+    if let Some(dir) = model.try_forward_verify_direct_cached(
+        backend,
+        &[cur_tok],
+        &[-1],
+        target_cache,
+        &[],
+        DFlashTapMode::PostNextHcMix,
+        need_logits,
+        true,
+        Some(&mut scratch.qwen4_caches),
+    )? {
+        let next_tok = if let Some(logits) = dir.logits.as_ref() {
+            select_single_token(backend, logits, sample_cfg, rng, seen_tokens)?
+        } else {
+            let id = dir.argmax_tokens.first().copied().ok_or_else(|| {
+                ModelError::InvalidShape("missing direct MTP single-step argmax".into())
+            })?;
+            TokenId(id)
+        };
+        let h_out = dir.target_hiddens.ok_or_else(|| {
+            ModelError::InvalidShape("missing direct MTP single-step hidden".into())
+        })?;
+        let _ = model.commit_verify_direct(backend, target_cache, &dir.state, &[0], 0, false)?;
+        sync_direct_qwen4()?;
+        return Ok((next_tok, h_out));
+    }
+    sync_direct_qwen4()?;
+    scratch.invalidate_qwen4();
+    let (logits, h_out, _) =
+        model.forward_verify_batch_logits(backend, &[cur_tok], target_cache)?;
+    let next_tok = select_single_token(backend, &logits, sample_cfg, rng, seen_tokens)?;
+    Ok((next_tok, h_out))
+}
+
 #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 pub(super) fn build_mtp_stats(
     draft_k: usize,
@@ -528,88 +644,5 @@ pub(super) fn build_mtp_stats(
 }
 
 #[cfg(test)]
-mod sampled_tests {
-    use std::collections::HashSet;
-
-    use oxil_backend::TokenId;
-
-    use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
-
-    #[test]
-    #[allow(clippy::cast_precision_loss)]
-    fn leviathan_rejection_sampling_preserves_exact_target_distribution() {
-        let cfg = MtpSampleConfig {
-            temperature: 0.7,
-            top_p: 1.0,
-            top_k: 0,
-            seed: Some(12345),
-            presence_penalty: 0.0,
-        };
-        let target_logits = [2.2_f32, 1.5, 0.4, -0.3, 1.1];
-        let draft_logits = [1.4_f32, 2.3, 0.9, 0.2, 0.1];
-        let p = SparseDist::from_logits(&target_logits, cfg);
-        let q = SparseDist::from_logits(&draft_logits, cfg);
-
-        let mut rng = SplitMixRng::from_seed(cfg.seed);
-        let mut counts = [0u64; 5];
-        let draws = 200_000u64;
-        for _ in 0..draws {
-            let d = q.sample(&mut rng);
-            let out = if rng.next_unit() * q.prob(d).max(1e-12) <= p.prob(d) {
-                d
-            } else {
-                p.sample_residual(&q, &mut rng)
-            };
-            counts[usize::try_from(out).unwrap_or(0)] += 1;
-        }
-        let mut tvd = 0.0_f64;
-        for (i, &c) in counts.iter().enumerate() {
-            let emp = (c as f64) / (draws as f64);
-            tvd += (emp - p.prob(u32::try_from(i).unwrap_or(0))).abs();
-        }
-        tvd *= 0.5;
-        assert!(
-            tvd < 0.005,
-            "stochastic MTP marginal diverged from exact target: TVD={tvd:.5}"
-        );
-    }
-
-    #[test]
-    fn presence_penalty_subtracts_once_for_base_and_speculative_prefix_tokens() {
-        let cfg = MtpSampleConfig {
-            temperature: 1.0,
-            top_p: 1.0,
-            top_k: 0,
-            seed: Some(7),
-            presence_penalty: 1.5,
-        };
-        let logits = [3.0_f32, 2.5, 2.0];
-        let seen = HashSet::from([0u32]);
-        let r0 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[]);
-        assert!(r0.prob(1) > r0.prob(2) && r0.prob(2) > r0.prob(0));
-        let r1 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(1)]);
-        assert!(r1.prob(2) > r1.prob(0) && r1.prob(0) > r1.prob(1));
-        let dup = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(0)]);
-        assert!((dup.prob(0) - r0.prob(0)).abs() < 1e-12);
-    }
-
-    #[test]
-    fn greedy_presence_penalty_produces_exact_point_mass_penalized_argmax() {
-        let cfg = MtpSampleConfig {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            seed: Some(1),
-            presence_penalty: 1.5,
-        };
-        assert!(cfg.is_greedy());
-        let logits = [3.0_f32, 2.5, 2.5];
-        let seen = HashSet::from([0u32]);
-        let r0 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[]);
-        assert!((r0.prob(1) - 1.0).abs() < 1e-12);
-        assert_eq!(r0.prob(0), 0.0);
-        assert_eq!(r0.prob(2), 0.0);
-        let r1 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(1)]);
-        assert!((r1.prob(2) - 1.0).abs() < 1e-12);
-    }
-}
+#[path = "mtp_decode_tests.rs"]
+mod sampled_tests;

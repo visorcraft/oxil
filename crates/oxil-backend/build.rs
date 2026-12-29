@@ -70,6 +70,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=cpp/kernels_tq4_common.hpp");
     println!("cargo:rerun-if-changed=cpp/bridge.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_nn.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling_kernels.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_compile.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling_runner.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling_primitive.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling_decode.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling_attn.cpp");
+    println!("cargo:rerun-if-changed=cpp/ops_inkling_experts.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_hypic.cpp");
     println!("cargo:rerun-if-changed=cpp/ops_gdn_int8.cpp");
     println!("cargo:rerun-if-changed=cpp/kernels_qwen4.cpp");
@@ -112,6 +120,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     cxx_build::bridges(["src/ffi.rs", "src/ffi_extra.rs", "src/ffi_fitq.rs"])
         .file("cpp/bridge.cpp")
         .file("cpp/ops_nn.cpp")
+        .file("cpp/ops_inkling.cpp")
+        .file("cpp/ops_inkling_kernels.cpp")
+        .file("cpp/ops_inkling_decode.cpp")
+        .file("cpp/ops_compile.cpp")
+        .file("cpp/ops_inkling_runner.cpp")
+        .file("cpp/ops_inkling_primitive.cpp")
+        .file("cpp/ops_inkling_attn.cpp")
+        .file("cpp/ops_inkling_experts.cpp")
         .file("cpp/ops_hypic.cpp")
         .file("cpp/ops_gdn_int8.cpp")
         .file("cpp/kernels_qwen4.cpp")
@@ -139,8 +155,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .file("cpp/kernels_fitq_moe.cpp")
         .file("cpp/kernels_fitq_moe_prefill.cpp")
         .include("cpp")
+        .include("../oxil-metal/cpp")
         .flag("-isystem")
         .flag(include_dir.to_string_lossy().as_ref())
+        .flag("-isystem")
+        .flag(include_dir.join("metal_cpp").to_string_lossy().as_ref())
         .flag_if_supported("-std=c++20")
         .flag_if_supported("-Wno-unused-parameter")
         .compile("oxil_mlx_bridge");

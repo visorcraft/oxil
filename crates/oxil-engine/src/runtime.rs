@@ -82,15 +82,28 @@ impl Drop for WorkerJoinGuard {
 pub(crate) struct InitResult {
     pub(crate) info: LoadedModelInfo,
     pub(crate) vision_cfg: Option<VisionConfig>,
+    pub(crate) hyprex: Option<Arc<oxil_backend::oxil_metal::ffi_q4_hyprex::Qwen4HyprexHandle>>,
 }
 
-/// Unified RAM threshold (`<= 28 GiB`) at or below which loading `MTP` alongside `DFlash2`
-/// is skipped by default to save ~530 MiB of wired GPU memory on 24 GB Macs.
-const COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES: u64 = 28 * 1024 * 1024 * 1024;
+/// Unified RAM threshold (`<= 40 GiB`) at or below which loading `MTP` alongside `DFlash2`
+/// is skipped by default to save ~0.5-1.6 GiB of wired GPU memory on 16-36 GB Macs.
+const COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+/// Unified RAM threshold (`<= 28 GiB`) at or below which prefill `chunk_tokens` is clamped to
+/// `2048` to bound transient activation memory on 16-24 GB Macs.
+const COMPACT_CHUNK_CLAMP_RAM_BYTES: u64 = 28 * 1024 * 1024 * 1024;
 
 #[must_use]
-const fn should_skip_redundant_mtp(phys_ram: u64, has_dflash: bool, force_mtp: bool) -> bool {
-    phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES && has_dflash && !force_mtp
+const fn should_skip_redundant_mtp(
+    phys_ram: u64,
+    has_dflash: bool,
+    bulk_bits: Option<u8>,
+    force_mtp: bool,
+) -> bool {
+    let tight_high_prec = matches!(bulk_bits, Some(b) if b >= 6);
+    phys_ram > 0
+        && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES
+        && (has_dflash || tight_high_prec)
+        && !force_mtp
 }
 
 pub(crate) fn init_runtime(
@@ -128,16 +141,18 @@ pub(crate) fn init_runtime(
     };
     let force_mtp = std::env::var("OXIL_FORCE_MTP")
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-    let skip_mtp =
-        cfg.enable_mtp && should_skip_redundant_mtp(phys_ram, dflash.is_some(), force_mtp);
+    let skip_mtp = cfg.enable_mtp
+        && should_skip_redundant_mtp(phys_ram, dflash.is_some(), default_bits, force_mtp);
     if skip_mtp {
         tracing::info!(
             system_ram_gib = phys_ram / (1024 * 1024 * 1024),
-            "skipping redundant MTP head on <=28 GiB Mac while DFlash2 is active (~530 MiB wired RAM saved; set OXIL_FORCE_MTP=1 to keep both)"
+            has_dflash = dflash.is_some(),
+            bulk_bits = ?default_bits,
+            "skipping MTP head on <=40 GiB Mac to preserve working-set headroom (~0.5-1.6 GiB wired RAM saved; set OXIL_FORCE_MTP=1 to keep)"
         );
     }
     let effective_enable_mtp = cfg.enable_mtp && !skip_mtp;
-    let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
+    let (model, mtp) = Qwen4MoeModel::load_with_options_and_spec(
         &cfg.model_dir,
         Qwen4LoadOptions {
             ple_backing,
@@ -145,8 +160,28 @@ pub(crate) fn init_runtime(
             vision_mode: requested_vision,
         },
         effective_enable_mtp,
+        dflash.is_some(),
     )?;
     let max_context_tokens = model.config().max_position_embeddings;
+    let qcfg = model.config();
+    let effective_kv_mode = if cfg.kv_mode == KvQuantMode::TurboQuant4
+        && (qcfg.head_dim != 256 || qcfg.num_attention_heads != qcfg.num_key_value_heads * 8)
+    {
+        tracing::info!(
+            num_heads = qcfg.num_attention_heads,
+            num_kv_heads = qcfg.num_key_value_heads,
+            head_dim = qcfg.head_dim,
+            "auto-selecting BF16 KV cache for non-GQA8 Qwen4 geometry so Direct Metal 4 stays active"
+        );
+        KvQuantMode::Bf16
+    } else {
+        cfg.kv_mode
+    };
+    let moe_batch_cap = if model.hyprex_active() {
+        1
+    } else {
+        DIRECT_BATCH_MAX_STREAMS.min(256 / qcfg.num_experts_per_tok.max(1))
+    };
     // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
     // even before lazy on-demand `Qwen4VisionTower` loading.
     let vision_cfg = model.vision_config().cloned();
@@ -154,7 +189,7 @@ pub(crate) fn init_runtime(
     let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
 
     let warmup_secs =
-        model.warmup_serving_shaders(&backend, cfg.kv_mode, mtp.as_ref(), dflash.as_ref())?;
+        model.warmup_serving_shaders(&backend, effective_kv_mode, mtp.as_ref(), dflash.as_ref())?;
     let direct_qwen4_ready = model.direct_metal_ready();
     let direct_qwen4_decline = model.direct_metal_decline_reason();
     let direct_dflash_ready = dflash
@@ -214,8 +249,8 @@ pub(crate) fn init_runtime(
     } else {
         cfg.max_batch_size
     };
-    let max_batch_size = requested_batch.clamp(1, DIRECT_BATCH_MAX_STREAMS);
-    if cfg.max_batch_size > DIRECT_BATCH_MAX_STREAMS {
+    let max_batch_size = requested_batch.clamp(1, moe_batch_cap);
+    if cfg.max_batch_size > moe_batch_cap {
         tracing::warn!(
             requested = cfg.max_batch_size,
             clamped = max_batch_size,
@@ -232,17 +267,19 @@ pub(crate) fn init_runtime(
         dflash_loaded: dflash.is_some(),
         vision_loaded: model.has_vision(),
         vision_mode,
-        kv_mode: cfg.kv_mode,
+        kv_mode: effective_kv_mode,
         ple_backing: if model.ple_is_mmap() {
             ResolvedPleBacking::Mmap
         } else {
             ResolvedPleBacking::Ram
         },
         decode_backend,
+        hyprex_active: model.hyprex_active(),
         max_batch_size,
         load_secs: t0.elapsed().as_secs_f64(),
         qwen4_geometry: Some(model.mongrelkv_geometry()),
     };
+    let hyprex_arc = model.hyprex_handle_arc();
     let runtime = WorkerRuntime {
         backend,
         model,
@@ -265,8 +302,8 @@ pub(crate) fn init_runtime(
         telemetry,
         cache_namespace,
         max_context_tokens,
-        kv_mode: cfg.kv_mode,
-        chunk_tokens: if phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES {
+        kv_mode: effective_kv_mode,
+        chunk_tokens: if phys_ram > 0 && phys_ram <= COMPACT_CHUNK_CLAMP_RAM_BYTES {
             let clamped = cfg.chunk_tokens.clamp(512, 2_048);
             if clamped != cfg.chunk_tokens {
                 tracing::info!(
@@ -294,7 +331,14 @@ pub(crate) fn init_runtime(
         active_requests: shared.active_requests,
         reclaim_pending: shared.reclaim_pending,
     };
-    Ok((runtime, InitResult { info, vision_cfg }))
+    Ok((
+        runtime,
+        InitResult {
+            info,
+            vision_cfg,
+            hyprex: hyprex_arc,
+        },
+    ))
 }
 
 /// Computes a fast, deterministic 16-hex-char `blake3` fingerprint over the checkpoint's config
@@ -512,10 +556,16 @@ mod tests {
     #[test]
     fn compact_mac_skips_redundant_mtp_only_when_dflash_is_loaded() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        assert!(should_skip_redundant_mtp(24 * GIB, true, false));
-        assert!(!should_skip_redundant_mtp(24 * GIB, false, false));
-        assert!(!should_skip_redundant_mtp(24 * GIB, true, true));
-        assert!(!should_skip_redundant_mtp(32 * GIB, true, false));
-        assert!(!should_skip_redundant_mtp(64 * GIB, true, false));
+        assert!(should_skip_redundant_mtp(16 * GIB, true, None, false));
+        assert!(should_skip_redundant_mtp(24 * GIB, true, Some(4), false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, false, Some(4), false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, true, Some(4), true));
+        assert!(should_skip_redundant_mtp(32 * GIB, true, Some(4), false));
+        assert!(should_skip_redundant_mtp(36 * GIB, true, Some(6), false));
+        // 6-bit/8-bit on <=40 GiB Mac also skips MTP without DFlash2 to stay under the working set.
+        assert!(should_skip_redundant_mtp(36 * GIB, false, Some(6), false));
+        assert!(!should_skip_redundant_mtp(36 * GIB, false, Some(6), true));
+        assert!(!should_skip_redundant_mtp(48 * GIB, true, Some(6), false));
+        assert!(!should_skip_redundant_mtp(64 * GIB, true, Some(6), false));
     }
 }

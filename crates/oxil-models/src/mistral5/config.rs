@@ -694,4 +694,55 @@ mod tests {
         assert_eq!(blocks[3].ffn, Mistral5FfnKind::ShortcutMoE);
         Ok(())
     }
+
+    #[test]
+    fn flash_422b_params_json_parses_cleanly() -> Result<(), ModelError> {
+        let flash_pat = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+        let flash_sharing = "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off";
+        let raw = format!(
+            r#"{{
+              "dim": 5632, "n_layers": 92, "head_dim": 256, "hidden_dim": 22528,
+              "n_heads": 32, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 262144,
+              "max_position_embeddings": 1048576,
+              "hybrid_layer_pattern": "{flash_pat}",
+              "squared_relu_tanh_clamp_scale": 16.0,
+              "gdp": {{
+                "n_qk_heads": 40, "n_v_heads": 40, "qk_head_dim": 128, "v_head_dim": 64,
+                "conv_kernel_size": 4, "num_householder": 3,
+                "decay": {{ "lower_bound": -20.0 }}
+              }},
+              "dsa": {{
+                "topk": 2048, "n_heads": 8, "head_dim": 128, "norm_eps": 1e-6,
+                "sharing": "{flash_sharing}", "fp8_kv_cache": true
+              }},
+              "moe": {{
+                "num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16,
+                "expert_hidden_dim": 7168, "num_shared_experts": 1,
+                "expert_latent_dim": 1536, "router_bias_space": "logit"
+              }},
+              "residual": {{ "wide_residual": {{ "num_residuals": 3, "retention": {{ "max_forget": 0.1 }} }} }},
+              "mtp": {{ "n_layers": 1, "depth": 3, "is_moe": true }}
+            }}"#
+        );
+        let cfg = Mistral5Config::from_json_str(&raw)?;
+        assert_eq!(cfg.dim, 5632);
+        assert_eq!(cfg.n_heads, 32);
+        assert_eq!(cfg.gdp_n_qk_heads, 40);
+        assert_eq!(cfg.dsa_n_heads, 8);
+        assert_eq!(cfg.moe_latent_dim, 1536);
+        assert_eq!(cfg.moe_expert_hidden_dim, 7168);
+        assert!(!cfg.moe_bias_on_score);
+        assert_eq!(cfg.gdp_decay_lower_bound, Some(-20.0));
+        assert!(!cfg.mtp_shortcut_moe);
+        assert_eq!(cfg.blocks.len(), 52);
+        assert_eq!(cfg.num_gdp_blocks(), 40);
+        assert_eq!(cfg.num_dsa_blocks(), 12);
+        assert!(
+            cfg.blocks
+                .iter()
+                .filter(|b| b.mixer == Mistral5MixerKind::Dsa)
+                .all(|b| b.use_sparse && b.has_indexer)
+        );
+        Ok(())
+    }
 }

@@ -15,10 +15,6 @@ namespace oxil::metal {
 
 namespace {
 
-struct UnivEmbedParamsHost {
-  std::uint32_t M, H, bits, gs, is_f16, weightless_norm;
-  float eps, embed_scale;
-};
 struct UnivRmsParamsHost {
   std::uint32_t M, H;
   float eps;
@@ -189,9 +185,9 @@ void UnivEngineImpl::run_target_forward(
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(m) * 4ULL);
 
     const bool has_bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
-    const bool use_nax_pre_base = stream->using_metal4() && oxil_attn_nax_prefill_ok() &&
+    const bool use_nax_pre_base = stream->nax_enabled() && oxil_attn_nax_prefill_ok() &&
         (head_dim == 128u || head_dim == 256u) && !tree_active && m >= 16u && m * gqa >= 32u;
-    const bool use_nax_dec_base = stream->using_metal4() && oxil_attn_nax_decode_ok() &&
+    const bool use_nax_dec_base = stream->nax_enabled() && oxil_attn_nax_decode_ok() &&
         (head_dim == 128u || head_dim == 256u) && !use_nax_pre_base && !tree_active && m >= 2u && m * gqa >= 8u;
     const bool use_q_kvh = use_nax_pre_base && num_kv_heads > 1u;
     const BufRef q_kvh_buf = use_q_kvh ? arena->alloc_scratch(std::uint64_t(m) * q_dim * 2ULL) : q_buf;
@@ -211,7 +207,7 @@ void UnivEngineImpl::run_target_forward(
     const BufRef* px_ptr = (emit_pre_mode != 0u) ? &x_mma : nullptr;
     const BufRef* pu_ptr = (emit_pre_mode != 0u) ? &x_unscale : nullptr;
 
-    const bool use_a8_nax = stream->using_metal4() &&
+    const bool use_a8_nax = stream->nax_enabled() &&
         oxil_a8_nax_prefill_enabled(m, static_cast<std::uint32_t>(I), static_cast<std::uint32_t>(H),
             num_layers > 0u ? layers[0].gate_proj.bits : 0u,
             num_layers > 0u ? layers[0].gate_proj.gs : 64u,
@@ -241,18 +237,7 @@ void UnivEngineImpl::run_target_forward(
     stream->begin(/*retained=*/want_kick);
     attach_residency(cap_taps);
 
-    {
-      UnivEmbedParamsHost ep{
-          m, hidden_size, embed_tokens.bits, embed_tokens.gs,
-          embed_tokens.is_f16 ? 1u : 0u, norm_embed_weightless ? 1u : 0u, rms_norm_eps, embed_scale};
-      stream->set_pipeline(psos.embed);
-      stream->set_buffer(tok_ref, 0); stream->set_buffer(embed_tokens.w, 1);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.s : embed_tokens.w, 2);
-      stream->set_buffer(embed_tokens.bits > 0u ? embed_tokens.b : embed_tokens.w, 3);
-      stream->set_buffer(hidden_a, 4); stream->set_bytes(&ep, sizeof(ep), 5);
-      stream->dispatch(MTLSizeMake(1, m, 1), MTLSizeMake(256, 1, 1));
-      stream->barrier();
-    }
+    encode_univ_embed(*stream, *this, tok_ref, hidden_a, m);
 
     BufRef cur_h = hidden_a, tmp_h = hidden_b;
     const std::uint32_t zc = layer_norms_zero_centered ? 1u : 0u;
@@ -277,7 +262,13 @@ void UnivEngineImpl::run_target_forward(
       const auto& ly = layers[li];
       const auto& kv = sl.kv_caches[li];
 
-      if (!use_a8_nax && !use_a9_t16 && m >= 3u && m <= 16u) {
+      if (m == 1u && ly.q_proj.is_ggml && ly.q_proj.has_hadamard_512) {
+        const UnivGpuLinear* qkv_l[4] = {&ly.q_proj, &ly.k_proj, &ly.v_proj, &ly.attn_gate_proj};
+        const BufRef qkv_y[4] = {q_buf, k_buf, v_buf, attn_gate};
+        encode_univ_rotated_ggml_group(
+            *stream, *arena, x_norm, qkv_l, qkv_y, ly.attn_gate_proj.present ? 4u : 3u,
+            m, px_ptr, pu_ptr);
+      } else if (!use_a8_nax && !use_a9_t16 && m >= 3u && m <= 16u) {
         encode_univ_qkvg_multi4(*stream, *arena, x_norm, ly, q_buf, k_buf, v_buf, attn_gate, m, px_ptr, pu_ptr);
       } else {
         if (use_a8_nax) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, m, hidden_size, false); stream->barrier(); }
@@ -299,7 +290,7 @@ void UnivEngineImpl::run_target_forward(
         UnivQkPrepParamsHost qp{
             m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
             ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u, neg_log2_step, rms_norm_eps, qk_scale_factor,
-            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, 0u, 0u,
+            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, interleaved_rope ? 1u : 0u, 0u,
             step_q_kvh ? 1u : 0u, tree_active ? 1u : 0u, {depth_packed[0], depth_packed[1]}};
         stream->set_pipeline(psos.qk_prep);
         stream->set_buffer(q_buf, 0); stream->set_buffer(k_buf, 1); stream->set_buffer(v_buf, 2);
@@ -468,9 +459,15 @@ void UnivEngineImpl::run_target_forward(
         if (step_emit_pre == 2u) { encode_table16_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
         else if (step_emit_pre == 1u) { encode_prescale_x(*stream, mlp_gate, x_mma, x_unscale, step_m, intermediate_size, false); stream->barrier(); }
       } else {
-        if (mlp_a8) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, step_m, hidden_size, false); stream->barrier(); }
-        run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
-        run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
+        if (step_m == 1u && ly.gate_proj.is_ggml && ly.gate_proj.has_hadamard_512) {
+          const UnivGpuLinear* gu_l[2] = {&ly.gate_proj, &ly.up_proj};
+          const BufRef gu_y[2] = {mlp_gate, mlp_up};
+          encode_univ_rotated_ggml_group(*stream, *arena, x_norm, gu_l, gu_y, 2u, step_m, step_px, step_pu);
+        } else {
+          if (mlp_a8) { encode_quantize_x_i8_blk64(*stream, x_norm, a8_x, a8_sc, a8_sum, step_m, hidden_size, false); stream->barrier(); }
+          run_lin_a8(x_norm, ly.gate_proj, mlp_gate, step_m, step_px, step_pu, mlp_a8);
+          run_lin_a8(x_norm, ly.up_proj, mlp_up, step_m, step_px, step_pu, mlp_a8);
+        }
         stream->barrier();
         encode_gated_elem(*stream, psos.gated_elem, mlp_gate, mlp_up, mlp_gate, x_mma, x_unscale,
                           step_m, intermediate_size, use_gelu_tanh ? 2u : 1u, step_emit_pre, step_dispatch_m);

@@ -184,6 +184,14 @@ impl MlxBackend {
         &self,
         tensor: &mut Tensor,
     ) -> Result<MetalBufInfo, BackendError> {
+        // Lifetime law: while the Metal 4 queue is poisoned, refuse the CoW detach outright. The
+        // dead submission may still reference the shared source buffer; replacing/freeing it
+        // would be the use-after-free class this fail-fast exists to prevent.
+        if oxil_metal::m4_poisoned() {
+            return Err(BackendError::GpuStall {
+                secs: oxil_metal::m4_wait_timeout_secs(),
+            });
+        }
         let info = raw_direct::mlx_metal_inspect_buf(&tensor.inner)?;
         if info.is_donatable && info.is_contiguous && (info.offset % 16) == 0 {
             return Ok(MetalBufInfo {
@@ -248,10 +256,20 @@ impl MlxBackend {
     /// Batch CoW detach: inspects all `tensors` and detaches every shared, non-contiguous, or
     /// unaligned tensor in ONE `mx::synchronize` + ONE Metal blit command buffer (`< 0.8 ms`
     /// instead of `~25 ms` on Step 1 after `HotSessionSnapshot` restore!).
+    ///
+    /// Ordering is load-bearing: the Metal 4 residency drains run BEFORE any shared source buffer
+    /// is replaced or freed (otherwise MLX could recycle a `MTLBuffer` the dead submission still
+    /// holds). While the process is poisoned the whole call fails fast with
+    /// [`BackendError::GpuStall`] because that drain is skipped and the sources are quarantined.
     pub fn ensure_mutable_metal_buf_batch(
         &self,
         tensors: &mut [&mut Tensor],
     ) -> Result<Vec<MetalBufInfo>, BackendError> {
+        if oxil_metal::m4_poisoned() {
+            return Err(BackendError::GpuStall {
+                secs: oxil_metal::m4_wait_timeout_secs(),
+            });
+        }
         let mut infos = Vec::with_capacity(tensors.len());
         let mut to_detach: Vec<usize> = Vec::new();
         for (idx, t) in tensors.iter().enumerate() {
@@ -336,6 +354,33 @@ impl MlxBackend {
             group_size,
             bits,
         )?))
+    }
+
+    /// Returns whether MLX's private-metallib Q4 affine GEMV kernel is available.
+    #[must_use]
+    pub fn inkling_lmhead_q4_supported(&self) -> bool {
+        crate::ffi::raw::inkling_lmhead_q4_supported()
+    }
+
+    /// Projects `[1, 1, K]` BF16 hidden states through a Q4 affine gs=64 lm_head using
+    /// MLX's private-metallib `affine_qmv` kernel via the external Metal encoder path.
+    pub fn inkling_lmhead_q4_direct(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        n_valid: i32,
+    ) -> Result<Tensor, BackendError> {
+        Ok(Tensor::from_raw(
+            crate::ffi::raw::op_inkling_lmhead_q4_direct(
+                &x.inner,
+                &w.inner,
+                &scales.inner,
+                &biases.inner,
+                n_valid,
+            )?,
+        ))
     }
 }
 

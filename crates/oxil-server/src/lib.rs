@@ -6,6 +6,8 @@ mod compat;
 mod constraints;
 pub mod discovery;
 pub mod health_diag;
+mod inkling_routes;
+mod inkling_worker;
 mod mistral5_anthropic;
 mod mistral5_batch;
 mod mistral5_batch_mtp;
@@ -25,6 +27,9 @@ mod univ_batch;
 mod univ_batch_spec;
 mod univ_routes;
 
+pub use inkling_routes::{
+    InklingAppState, build_inkling_router, is_inkling2_dir, serve_inkling, serve_inkling_checked,
+};
 pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
 pub use mongrelkv::MongrelKvCliArgs;
 pub use routes::{
@@ -98,6 +103,24 @@ mod tests {
 
         let inv = ApiError(EngineError::InvalidRequest("empty messages".into())).into_response();
         assert_eq!(inv.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn gpu_stall_maps_to_503_with_gpu_stall_code() {
+        let resp = ApiError(EngineError::for_co_tenant(
+            oxil_models::ModelError::GpuStall { secs: 30 },
+        ))
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let direct = ApiError(EngineError::GpuStall { secs: 30 }).into_response();
+        assert_eq!(direct.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Co-tenant mapping keeps the stall typed through `ModelError::Backend`.
+        let from_backend = EngineError::from(oxil_models::ModelError::Backend(
+            oxil_backend::BackendError::GpuStall { secs: 30 },
+        ));
+        assert!(matches!(from_backend, EngineError::GpuStall { secs: 30 }));
     }
 
     #[test]

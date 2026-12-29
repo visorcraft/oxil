@@ -393,7 +393,7 @@ uint64_t cohere_asr_create(const CohereAsrInitDesc& desc) {
     impl->dev = dev;
     impl->queue = queue;
     impl->mmap_len = static_cast<std::size_t>(st.st_size);
-    void* ptr = ::mmap(nullptr, impl->mmap_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    void* ptr = ::mmap(nullptr, impl->mmap_len, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
     if (ptr == MAP_FAILED) {
       throw std::runtime_error("oxil-metal asr: mmap failed for " + path);

@@ -99,6 +99,7 @@ impl Drop for ActiveGuard {
 pub struct InferenceEngine {
     tx: mpsc::UnboundedSender<WorkerCmd>,
     info: LoadedModelInfo,
+    hyprex: Option<Arc<oxil_backend::oxil_metal::ffi_q4_hyprex::Qwen4HyprexHandle>>,
     vision_cfg: Option<VisionConfig>,
     media_cfg: MediaConfig,
     cached_visual_keys: Arc<Mutex<HashSet<[u8; 32]>>>,
@@ -155,6 +156,7 @@ impl InferenceEngine {
         Ok(Self {
             tx: cmd_tx,
             info: init.info,
+            hyprex: init.hyprex,
             vision_cfg: init.vision_cfg,
             media_cfg: MediaConfig {
                 allow_local_paths: allow_local_media,
@@ -179,6 +181,14 @@ impl InferenceEngine {
     #[must_use]
     pub const fn model_info(&self) -> &LoadedModelInfo {
         &self.info
+    }
+
+    /// Returns a lock-free snapshot of live Qwen4 HYPREX arena telemetry (`active = false` when OFF).
+    #[must_use]
+    pub fn hyprex_stats(&self) -> oxil_backend::oxil_metal::ffi_q4_hyprex::Q4HyprexStats {
+        self.hyprex
+            .as_ref()
+            .map_or_else(Default::default, |h| h.stats())
     }
 
     /// Returns the live active GPU memory footprint from `libmlx` (falling back to the last

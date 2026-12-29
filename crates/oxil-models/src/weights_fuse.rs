@@ -7,7 +7,27 @@ use crate::fitq::weights::{fuse_plain8_run, fuse_trellis_run, fuse_trellis_switc
 use crate::fitq::{TrellisCode, TrellisMixedSwitchLinear, TrellisSwitchLinear, TrellisWarmupSig};
 use crate::weights::{EmbeddingWeights, LinearWeights};
 
+/// Metadata for a HYPREX SSD-tiered `MoE` projection (zero GPU RAM allocated at load time).
+#[derive(Debug, Clone, Copy)]
+pub struct HyprexTieredSwitchDesc {
+    /// Total expert count (`NE`).
+    pub num_experts: usize,
+    /// Logical output rows per expert (`2 * NI` for `gate_up`, `H` for `down`).
+    pub out_features: usize,
+    /// Logical input columns per expert (`H` for `gate_up`, `NI` for `down`).
+    pub in_features: usize,
+    /// Quantization bit-width (`0` for dense BF16/F16, or `2/3/4/5/6/8` for MLX affine).
+    pub bits: u32,
+    /// Quantization group size (`32/64/128`, or `64` for dense).
+    pub group_size: u32,
+    /// Whether scales/biases (or dense weights) are stored as `F16` (`true`) vs `BF16` (`false`).
+    pub is_f16: bool,
+    /// Zero-based index into the model's `Qwen4HyprexHandle` tiered layer array.
+    pub tiered_layer_idx: i32,
+}
+
 /// Stacked `MoE` expert projection supporting both dense (`gather_mm`) and MLX quantized (`gather_qmm`) weights.
+#[derive(Clone)]
 pub enum SwitchLinearWeights {
     /// Unquantized stacked expert matrix `[num_experts, out_features, in_features]`.
     Dense(Tensor),
@@ -30,6 +50,8 @@ pub enum SwitchLinearWeights {
     Trellis(Box<TrellisSwitchLinear>),
     /// Heterogeneous FITQ v1.0 stacked trellis expert matrix (per-expert codes, §8.2).
     TrellisMixed(Box<TrellisMixedSwitchLinear>),
+    /// HYPREX SSD-tiered expert matrix streamed on demand into `HyprexArena`.
+    HyprexTiered(Box<HyprexTieredSwitchDesc>),
 }
 
 impl SwitchLinearWeights {
@@ -61,7 +83,7 @@ impl SwitchLinearWeights {
         match self {
             Self::Trellis(t) => Some((t.num_experts, t.as_switch_proj())),
             Self::TrellisMixed(tm) => Some((tm.num_experts, tm.as_switch_proj())),
-            Self::Dense(_) | Self::Quantized { .. } => None,
+            Self::Dense(_) | Self::Quantized { .. } | Self::HyprexTiered(_) => None,
         }
     }
 
@@ -89,6 +111,7 @@ impl SwitchLinearWeights {
                 backend.register_resident_weight(&tm.words);
                 backend.register_resident_weight(&tm.rscale);
             }
+            Self::HyprexTiered(_) => {}
         }
     }
 
@@ -113,7 +136,7 @@ impl SwitchLinearWeights {
                     });
                 }
             }
-            Self::Dense(_) | Self::Quantized { .. } => {}
+            Self::Dense(_) | Self::Quantized { .. } | Self::HyprexTiered(_) => {}
         }
     }
 
@@ -150,6 +173,9 @@ impl SwitchLinearWeights {
             Self::Trellis(_) | Self::TrellisMixed(_) => {
                 self.forward_trellis(backend, x, rhs_indices, sorted_indices)
             }
+            Self::HyprexTiered(_) => Err(ModelError::UnsupportedFormat(
+                "HYPREX tiered Qwen4 MoE requires Direct Metal execution".into(),
+            )),
         }
     }
 
@@ -655,6 +681,7 @@ impl SwitchLinearWeights {
             }
             Self::Trellis(t) => t.push_eval(batch),
             Self::TrellisMixed(tm) => tm.push_eval(batch),
+            Self::HyprexTiered(_) => {}
         }
     }
 }

@@ -1,7 +1,69 @@
 //! Deterministic `SplitMix64` PRNG and exact `top_k` / `min_p` / `top_p` / MTP rejection sampling
 //! for Mistral 5 (`NemoChonk`).
 
+use std::sync::OnceLock;
+
+use oxil_metal::ffi_sampling::{GpuSampleRowDescFfi, NO_INDEX, ROW_FLAG_SPEC_VERIFY};
+
 use crate::mistral5::Mistral5SampleParams;
+
+/// Whether zero-readback GPU sampling is active on Mistral 5 `temp > 0` decode steps
+/// (default `true`; opt out via `OXIL_M5_GPU_SAMPLE=0` for CPU logits A/B comparison).
+#[must_use]
+pub fn m5_gpu_sample_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OXIL_M5_GPU_SAMPLE").map_or(true, |v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+    })
+}
+
+/// Builds a [`GpuSampleRowDescFfi`] row descriptor from Mistral 5 sampling parameters and PRNG.
+/// When `draft_cand` is `Some(tok)`, enables exact zero-bias Leviathan speculative verification.
+#[must_use]
+pub(crate) fn m5_gpu_row_desc(
+    sample: Mistral5SampleParams,
+    rng: &mut SplitMix64,
+    draft_cand: Option<u32>,
+) -> GpuSampleRowDescFfi {
+    let temp = if sample.temperature.is_finite() && sample.temperature > 0.0 {
+        sample.temperature
+    } else {
+        0.0
+    };
+    let top_p = if sample.top_p.is_finite() {
+        sample.top_p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let min_p = if sample.min_p.is_finite() && sample.min_p > 0.0 {
+        sample.min_p.min(1.0)
+    } else {
+        0.0
+    };
+    let top_k = u32::try_from(sample.top_k).unwrap_or(u32::MAX);
+    let (u_accept, u_draw, draft_child_id, row_flags) = if let Some(cand) = draft_cand {
+        let ua = if temp > 0.0 { rng.next_f32() } else { 0.0 };
+        let ud = if temp > 0.0 { rng.next_f32() } else { 0.0 };
+        (ua, ud, cand, ROW_FLAG_SPEC_VERIFY)
+    } else {
+        let ud = if temp > 0.0 { rng.next_f32() } else { 0.0 };
+        (0.0, ud, NO_INDEX, 0)
+    };
+    GpuSampleRowDescFfi {
+        temperature: temp,
+        top_p,
+        min_p,
+        top_k,
+        u_draw,
+        u_accept,
+        draft_child_id,
+        row_flags,
+        ..GpuSampleRowDescFfi::neutral()
+    }
+}
 
 /// Graceful `[THINK]` budget closure guard for Mistral 5 bounded-`max_tokens` generation.
 ///
@@ -436,5 +498,87 @@ mod tests {
         let mut g3 = M5ThinkBudgetGuard::with_enabled(34, 35, 2, 64, true);
         assert_eq!(g3.filter_and_observe(34, 0), 34);
         assert_eq!(g3.filter_and_observe(99, 60), 99);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn m5_gpu_sampler_matches_cpu_filtered_probs_and_leviathan_zero_kl() {
+        use oxil_metal::ffi_sampling::{DTYPE_F32, gpu_sample_eval};
+
+        let vocab = 1024usize;
+        let mut logits = vec![-25.0f32; vocab];
+        let peaks = [
+            (7usize, 12.2f32),
+            (42, 11.7),
+            (100, 10.9),
+            (255, 9.8),
+            (512, 8.6),
+            (777, 7.1),
+        ];
+        for (i, v) in peaks {
+            logits[i] = v;
+        }
+        let cfg = Mistral5SampleParams {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.005,
+            seed: 42,
+        };
+        let cpu_dist = filtered_probs(&logits, cfg);
+        let mut expected = vec![0.0f64; vocab];
+        for &(id, p) in &cpu_dist {
+            expected[id as usize] = f64::from(p);
+        }
+
+        let batch = 512usize;
+        let rounds = 32usize;
+        let total = batch * rounds;
+        let mut bytes = Vec::with_capacity(batch * vocab * 4);
+        for _ in 0..batch {
+            for &v in &logits {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let draft_id = 42u32;
+        let mut rng = SplitMix64::new(0xBEEF_1234);
+        let mut counts = vec![0u64; vocab];
+        let mut accepted = 0u64;
+        for _ in 0..rounds {
+            let rows: Vec<GpuSampleRowDescFfi> = (0..batch)
+                .map(|_| m5_gpu_row_desc(cfg, &mut rng, Some(draft_id)))
+                .collect();
+            let out = gpu_sample_eval(
+                &bytes,
+                u32::try_from(vocab).unwrap_or(0),
+                u32::try_from(vocab).unwrap_or(0),
+                DTYPE_F32,
+                1.0,
+                0.0,
+                &rows,
+                &[],
+                0,
+                &[],
+                &[],
+                0,
+                true,
+            );
+            assert!(out.is_ok(), "gpu_sample_eval failed: {out:?}");
+            if let Ok(eval) = out {
+                for (&tok, &acc) in eval.tokens.iter().zip(&eval.accepted) {
+                    counts[tok as usize] += 1;
+                    accepted += u64::from(acc != 0);
+                }
+            }
+        }
+        let tv: f64 = 0.5
+            * (0..vocab)
+                .map(|i| ((counts[i] as f64) / (total as f64) - expected[i]).abs())
+                .sum::<f64>();
+        let acc_err = ((accepted as f64) / (total as f64) - expected[draft_id as usize]).abs();
+        assert!(
+            tv < 0.015 && acc_err < 0.015,
+            "Mistral 5 GPU-vs-CPU sampling parity drift: tv={tv:.5} acc_err={acc_err:.5}"
+        );
     }
 }

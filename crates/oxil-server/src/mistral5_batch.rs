@@ -23,6 +23,7 @@ use crate::mistral5_routes::M5PreparedPrompt;
 const SHORT_SIDE_CALL_MAX_TOKENS: usize = 2_048;
 const SHORT_QUEUED_MAX_TOKENS: usize = 4_096;
 const SHORT_SIDE_FINISH_GRACE_TOKENS: usize = 1_024;
+const HEAVY_PREFILL_DEFER_TOKENS: usize = 8_192;
 
 /// Incremental token or completion event emitted by [`Mistral5BatchWorker`].
 pub(crate) enum M5StreamEvent {
@@ -483,9 +484,20 @@ fn run_worker_loop(
             if pending.front().is_some_and(|j| j.constraint.is_some()) {
                 break;
             }
+            // Never freeze active decoding streams behind a multi-minute cold prefill (>8K).
+            if !active.is_empty()
+                && pending.front().is_some_and(|j| {
+                    sessions
+                        .estimate_uncached_tokens(&j.prepared.prompt_ids, &j.prepared.media_spans)
+                        > HEAVY_PREFILL_DEFER_TOKENS
+                })
+            {
+                break;
+            }
             let Some(job) = pending.pop_front() else {
                 break;
             };
+            let had_active = !active.is_empty();
             queued.dec(&job);
             if job.cancel.is_cancelled() || job.event_tx.is_closed() {
                 continue;
@@ -592,6 +604,9 @@ fn run_worker_loop(
                 }
             }
             drain_and_prune_queue(&mut rx, &mut pending, queued);
+            if had_active {
+                break;
+            }
         }
 
         // Prune cancelled / closed streams before GPU dispatch, sending real Done metrics.
@@ -601,8 +616,6 @@ fn run_worker_loop(
             continue;
         }
 
-        // Shared-weight concurrent MTP fast path (`B = 1..=4`): verifies all `B * L` tokens in ONE
-        // weight pass (`~1.8x-2.3x` faster than `L = 1` batching on M1-M6 with 100% lossless parity!).
         if crate::mistral5_batch_mtp::can_run_batch_mtp(&model, &active) {
             if let Err(err) = crate::mistral5_batch_mtp::run_batch_mtp_step(
                 &model,
@@ -612,15 +625,7 @@ fn run_worker_loop(
                 eos,
                 &mut commit_finished,
             ) {
-                let msg = err.to_string();
-                for st in active.drain(..) {
-                    let _ =
-                        st.job
-                            .event_tx
-                            .send(M5StreamEvent::Error(ModelError::UnsupportedFormat(
-                                msg.clone(),
-                            )));
-                }
+                broadcast_batch_err(&mut active, &err);
             }
             active_ctr.store(active.len(), Ordering::Release);
             continue;
@@ -628,170 +633,47 @@ fn run_worker_loop(
         for st in &mut active {
             st.mtp.clear_prefetch();
         }
-
-        // Execute ONE lockstep Direct Metal 4 batched decode step across all `B` active streams!
         let slot_ids: Vec<u32> = active.iter().map(|st| st.slot.slot_id()).collect();
         let in_toks: Vec<u32> = active.iter().map(|st| st.next_input_token).collect();
         let any_sampled = active.iter().any(|st| st.job.sample.temperature > 0.0);
-
+        let use_gpu_sample = any_sampled && oxil_models::m5_gpu_sample_enabled();
         let t_step = Instant::now();
-        let step_res = model.forward_batch_step(&slot_ids, &in_toks, any_sampled, &mut logits_buf);
+        let step_res = if use_gpu_sample {
+            let samples: Vec<_> = active.iter().map(|st| st.job.sample).collect();
+            let mut rngs: Vec<_> = active.iter_mut().map(|st| &mut st.rng).collect();
+            model.forward_batch_step_sampled(&slot_ids, &in_toks, &samples, &mut rngs)
+        } else {
+            model.forward_batch_step(&slot_ids, &in_toks, any_sampled, &mut logits_buf)
+        };
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-
         match step_res {
             Ok(argmax_toks) => apply_batch_step_outputs(
                 &mut active,
                 &argmax_toks,
                 &logits_buf,
-                any_sampled,
+                any_sampled && !use_gpu_sample,
                 vocab,
                 eos,
                 step_ms,
                 &mut commit_finished,
             ),
-            Err(err) => {
-                let msg = err.to_string();
-                for st in active.drain(..) {
-                    let _ =
-                        st.job
-                            .event_tx
-                            .send(M5StreamEvent::Error(ModelError::UnsupportedFormat(
-                                msg.clone(),
-                            )));
-                }
-            }
+            Err(err) => broadcast_batch_err(&mut active, &err),
         }
         active_ctr.store(active.len(), Ordering::Release);
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_stream(
-        slot: u32,
-        sample: Mistral5SampleParams,
-        max_tokens: usize,
-    ) -> (
-        ActiveBatchStream<u32>,
-        mpsc::UnboundedReceiver<M5StreamEvent>,
-    ) {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let st = ActiveBatchStream {
-            slot,
-            job: M5BatchJob {
-                prepared: M5PreparedPrompt {
-                    prompt_ids: vec![1, 2],
-                    img_token_id: 10,
-                    mm_embeds_bf16: Vec::new(),
-                    media_spans: Vec::new(),
-                },
-                max_tokens,
-                sample,
-                constraint: None,
-                cancel: CancellationToken::new(),
-                event_tx,
-            },
-            next_input_token: 10,
-            rng: SplitMix64::new(42),
-            think_guard: M5ThinkBudgetGuard::with_enabled(34, 35, 2, max_tokens, true),
-            generated_count: 0,
-            stats: Mistral5DecodeStats::default(),
-            prefill: M5PrefillReport::default(),
-            prefill_checkpoint: None,
-            mtp: M5BatchMtpState::new(3),
-            decode_start: Instant::now(),
+fn broadcast_batch_err(active: &mut Vec<ActiveBatchStream>, err: &ModelError) {
+    let msg = err.to_string();
+    for st in active.drain(..) {
+        let e = match *err {
+            ModelError::GpuStall { secs } => ModelError::GpuStall { secs },
+            _ => ModelError::UnsupportedFormat(msg.clone()),
         };
-        (st, event_rx)
-    }
-
-    fn mk_job(prompt_len: usize) -> M5BatchJob {
-        let (event_tx, _rx) = mpsc::unbounded_channel();
-        M5BatchJob {
-            prepared: M5PreparedPrompt {
-                prompt_ids: vec![1u32; prompt_len],
-                img_token_id: 10,
-                mm_embeds_bf16: Vec::new(),
-                media_spans: Vec::new(),
-            },
-            max_tokens: 64,
-            sample: Mistral5SampleParams::default(),
-            constraint: None,
-            cancel: CancellationToken::new(),
-            event_tx,
-        }
-    }
-
-    #[test]
-    fn solo_fast_lane_unblocks_tiny_side_call_ahead_of_huge_cold_prefill_only() {
-        // OpenCode title (451 tok) + main prompt (21K tok) -> runs 451 tok solo first!
-        let mut q = VecDeque::from([mk_job(21_230), mk_job(451)]);
-        let picked = pop_solo_fast_lane(&mut q, 8);
-        assert_eq!(picked.map(|j| j.prepared.prompt_ids.len()), Some(451));
-        assert_eq!(q.len(), 1);
-
-        // B=4 short swarm -> must NOT serialize; returns None so B=4 batches together!
-        let mut swarm_short = VecDeque::from([mk_job(200), mk_job(200), mk_job(200), mk_job(200)]);
-        assert!(pop_solo_fast_lane(&mut swarm_short, 8).is_none());
-
-        // B=2 long swarm -> must NOT serialize; returns None so B=2 batches together!
-        let mut swarm_long = VecDeque::from([mk_job(16_000), mk_job(16_000)]);
-        assert!(pop_solo_fast_lane(&mut swarm_long, 8).is_none());
-
-        // max_batch_size == 1 -> ALWAYS pops front so B=1 keeps MTP + HotLive!
-        let mut solo_cap = VecDeque::from([mk_job(200), mk_job(300)]);
-        assert_eq!(
-            pop_solo_fast_lane(&mut solo_cap, 1).map(|j| j.prepared.prompt_ids.len()),
-            Some(200)
-        );
-    }
-
-    #[test]
-    fn batch_step_row_cursor_survives_early_eos_removal_without_shifting() {
-        let greedy = Mistral5SampleParams::default();
-        let sampled = Mistral5SampleParams {
-            temperature: 0.1,
-            top_k: 1,
-            ..Mistral5SampleParams::default()
-        };
-        let (s0, mut rx0) = mk_stream(1, greedy, 8);
-        let (s1, mut rx1) = mk_stream(2, greedy, 8);
-        let (s2, mut rx2) = mk_stream(3, sampled, 8);
-        let mut active = vec![s0, s1, s2];
-        let mut committed = Vec::new();
-
-        // Row 0 emits EOS (2), Row 1 emits 41 (greedy), Row 2 has peak logit at token 3.
-        let argmax = [2u32, 41u32, 99u32];
-        let vocab = 4usize;
-        let logits = vec![
-            0.0, 0.0, 10.0, 0.0, // row 0 -> EOS
-            0.0, 10.0, 0.0, 0.0, // row 1 -> ignored (greedy uses argmax=41)
-            0.0, 0.0, 0.0, 20.0, // row 2 -> sampled top_k=1 must pick token 3!
-        ];
-        apply_batch_step_outputs(
-            &mut active,
-            &argmax,
-            &logits,
-            true,
-            vocab,
-            2,
-            12.5,
-            &mut |slot, _, _, _| committed.push(slot),
-        );
-
-        assert_eq!(committed, vec![1]);
-        assert_eq!(active.len(), 2);
-        assert_eq!(active[0].slot, 2);
-        assert_eq!(active[0].next_input_token, 41);
-        assert_eq!(active[1].slot, 3);
-        assert_eq!(active[1].next_input_token, 3);
-
-        assert!(matches!(rx0.try_recv(), Ok(M5StreamEvent::Token(2))));
-        assert!(matches!(rx0.try_recv(), Ok(M5StreamEvent::Done { .. })));
-        assert!(matches!(rx1.try_recv(), Ok(M5StreamEvent::Token(41))));
-        assert!(rx1.try_recv().is_err());
-        assert!(matches!(rx2.try_recv(), Ok(M5StreamEvent::Token(3))));
-        assert!(rx2.try_recv().is_err());
+        let _ = st.job.event_tx.send(M5StreamEvent::Error(e));
     }
 }
+
+#[cfg(test)]
+#[path = "mistral5_batch_tests.rs"]
+mod tests;

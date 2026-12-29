@@ -17,6 +17,7 @@ use crate::qwen4::qsa_indexer::{
     QUEST_EXACT_DIRECT_LIMIT, QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT, QUEST_MID_PAGE_TOPK,
     QUEST_PAGE_BLOCKS, QsaIndexer,
 };
+use crate::qwen4::tap_quarantine::{QuarantinedTensor, sync_for_taps};
 use crate::qwen4::{AttentionBranch, Qwen4DecoderLayer, Qwen4MoeModel};
 
 /// RAII drop guard placed FIRST in [`DecodeScratchGuard`] so any in-flight async Metal 3/4
@@ -216,7 +217,7 @@ pub(super) struct DecodeScratchGuard {
     /// MUST stay FIRST: Rust drops fields in declaration order, so Metal 4 residency sets clear
     /// and any in-flight commit CB drains BEFORE `taps_buf` / `mtp_slab` return to MLX's pool.
     _residency_guard: ClearResidencyOnDrop,
-    taps_buf: Option<(Tensor, RawBuf, bool, usize)>,
+    taps_buf: Option<(QuarantinedTensor, RawBuf, bool, usize)>,
     mtp_slab: Option<MtpHiddenSlab>,
     pub(super) qwen4_caches: Option<CachedDirectQwen4>,
     pub(super) dflash_ring: Option<CachedDirectRing>,
@@ -270,14 +271,13 @@ impl DecodeScratchGuard {
             return Ok((*raw, *is_f16));
         }
         if self.taps_buf.is_some() {
-            oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-            oxil_metal::clear_transient_residency();
+            sync_for_taps()?;
             self.taps_buf = None;
         }
         let t = backend.alloc_uninit_act(&[1, 16, to_i32(tap_width)?], act_is_f16)?;
         let info = backend.inspect_metal_buf(&t)?;
         let raw = info.raw;
-        self.taps_buf = Some((t, raw, act_is_f16, tap_width));
+        self.taps_buf = Some((QuarantinedTensor::new(t), raw, act_is_f16, tap_width));
         Ok((raw, act_is_f16))
     }
 
@@ -289,9 +289,8 @@ impl DecodeScratchGuard {
         n_ctx: usize,
         tap_width_i32: i32,
     ) -> Result<Option<Tensor>, ModelError> {
-        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-        oxil_metal::clear_transient_residency();
-        let Some((tensor, _, _, _)) = self.taps_buf.take() else {
+        sync_for_taps()?;
+        let Some(tensor) = self.taps_buf.take().and_then(|(t, ..)| t.into_inner()) else {
             return Ok(None);
         };
         if tensor.shape().get(1).copied().unwrap_or(0) == n_ctx {
@@ -361,7 +360,7 @@ impl DecodeScratchGuard {
         if self.mtp_slab.is_none() {
             return Ok(());
         }
-        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        oxil_metal::qwen4_sync().map_err(ModelError::from)?;
         oxil_metal::clear_transient_residency();
         if let Some(slab) = self.mtp_slab.take()
             && slab.len > 0
@@ -410,7 +409,7 @@ impl Qwen4MoeModel {
             return Ok(Some((cached.descs.clone(), true)));
         }
         // Drain any pending async Metal 3/4 commit CB before MLX inspects or grows target caches.
-        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        oxil_metal::qwen4_sync().map_err(ModelError::from)?;
         let act_f16 = plan.act_is_f16;
         let act_dt = u32::from(act_f16);
         if !self.validate_caches_readonly(backend, cache, act_dt)? {

@@ -207,7 +207,7 @@ impl Qwen4MoeModel {
         add_len: usize,
         capture_gdn: bool,
     ) -> Result<Option<PreparedPrefillCaches>, ModelError> {
-        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        oxil_metal::qwen4_sync().map_err(ModelError::from)?;
         let act_f16 = plan.act_is_f16;
         let act_dt = u32::from(act_f16);
         if !self.validate_caches_readonly(backend, cache, act_dt)? {

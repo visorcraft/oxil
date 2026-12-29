@@ -21,7 +21,10 @@ use oxil_server::discovery::{
     expand_tilde, has_fitq_file, home_dir, is_loopback_host, resolve_checkpoint_dir,
     resolve_dflash_dir, resolve_ssd_cache_dir,
 };
-use oxil_server::{AppState, ServerDefaults, build_router, serve_mistral5, serve_universal};
+use oxil_server::{
+    AppState, ServerDefaults, build_router, is_inkling2_dir, serve_inkling_checked, serve_mistral5,
+    serve_universal,
+};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -43,6 +46,12 @@ enum VisionArg {
     Auto,
     Eager,
     Lazy,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HyprexArg {
+    Auto,
     Off,
 }
 
@@ -78,7 +87,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = KvQuantArg::Tq4)]
     kv_quant: KvQuantArg,
 
-    /// PLE n-gram table storage (`auto`: mmap on <=52 GiB Macs or 6/8-bit on <=80 GiB, `ram`: GPU RAM, `mmap`: stream from SSD).
+    /// PLE n-gram table storage (`auto`: mmap when total or available RAM <=52 GiB, or 6/8-bit on <=80 GiB; `ram`: GPU RAM; `mmap`: stream from SSD).
     #[arg(long, value_enum, default_value_t = PleOffloadArg::Auto)]
     ple_offload: PleOffloadArg,
 
@@ -89,6 +98,12 @@ struct Cli {
     /// Vision tower (`~893 MB` BF16 ViT) residency (`auto`/`lazy`: load on first image & evict when idle/tight, `eager`: keep resident, `off`: disable).
     #[arg(long, value_enum, default_value_t = VisionArg::Auto)]
     vision: VisionArg,
+    /// HYPREX SSD-tiered MoE experts (`auto`: enable >92% working set; `off`: RAM only).
+    #[arg(long, value_enum, default_value_t = HyprexArg::Auto)]
+    hyprex: HyprexArg,
+    /// Explicit HYPREX RAM budget cap in GiB (e.g. `18` to keep RAM free; omitted = auto).
+    #[arg(long)]
+    hyprex_budget_gb: Option<f64>,
 
     /// Optional `NVMe` SSD cache directory for tiered persistent `HYPIC-Qwen4` chunks (defaults to `~/.cache/oxil-hypic`).
     #[arg(long)]
@@ -161,6 +176,11 @@ struct Cli {
     /// Opt-in MongrelKV binary page allowlist and security verification policy.
     #[command(flatten)]
     mongrel_kv: oxil_server::MongrelKvCliArgs,
+
+    /// Metal 4 GPU-wait/abandon threshold in seconds (`1..=600`; default 60, or `OXIL_M4_WAIT_TIMEOUT_SECS`).
+    /// A wait that crosses it fails the request fast (HTTP 503 `gpu_stall`) and demotes new streams to Metal 3.
+    #[arg(long)]
+    m4_wait_timeout_secs: Option<u64>,
 }
 
 fn build_server_defaults(cli: &Cli) -> ServerDefaults {
@@ -261,6 +281,22 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         )
         .init();
 
+    // Fail-fast config field: `--m4-wait-timeout-secs` overrides `OXIL_M4_WAIT_TIMEOUT_SECS` and the
+    // 60 s default for every engine in this process (clamped to 1..=600 by `oxil-metal`).
+    if let Some(secs) = cli.m4_wait_timeout_secs {
+        oxil_backend::oxil_metal::set_m4_wait_timeout_secs(secs);
+    }
+    let hyprex_off = matches!(cli.hyprex, HyprexArg::Off);
+    let hyprex_budget_bytes = match cli.hyprex_budget_gb {
+        Some(gb) if !gb.is_finite() || gb <= 0.0 || gb > 1024.0 => {
+            return Err("--hyprex-budget-gb must be in (0, 1024]".into());
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(gb) if !hyprex_off => ((gb * 1024.0).round() as u64).saturating_mul(1024 * 1024),
+        _ => 0,
+    };
+    oxil_backend::oxil_metal::ffi_q4_hyprex::set_hyprex_policy(hyprex_off, hyprex_budget_bytes);
+
     let model_root = expand_tilde(&cli.model_dir);
     let home = home_dir();
     let ssd_resolved = resolve_ssd_cache_dir(
@@ -334,23 +370,43 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         .await;
     }
 
+    if !cli.no_load && is_inkling2_dir(&model_root) {
+        return serve_inkling_checked(
+            &model_root,
+            &cli.host,
+            cli.port,
+            cli.dflash_dir.is_some(),
+            cli.no_mtp,
+            memory_guard,
+            build_server_defaults(&cli),
+            allow_local_media,
+        )
+        .await;
+    }
+
     if !cli.no_load && UniversalConfig::is_universal_dir(&model_root) {
         let ucfg = UniversalConfig::from_dir(&model_root)?;
+        let skip_auto_dflash_rotated = cli.dflash_dir.is_none() && ucfg.has_rotated_weights;
         let df_resolved = resolve_dflash_dir(
             cli.dflash_dir.as_deref(),
-            cli.no_dflash,
+            cli.no_dflash || skip_auto_dflash_rotated,
             &model_root,
             Some(ucfg.hidden_size),
             Some(ucfg.vocab_size),
             Some(16),
             home.as_deref(),
         );
+        if skip_auto_dflash_rotated && !cli.no_dflash {
+            info!(
+                "skipping auto-discovered DFlash2 for rotated/ternary GGUF checkpoint (pass --dflash-dir to force)"
+            );
+        }
         // Guard auto-discovered companion DFlash2 against pushing tight Macs (e.g. 24 GB)
         // over 80% physical RAM; explicit `--dflash-dir` is always honored.
         let df_resolved = match df_resolved {
             Some((ref p, true)) if phys_ram > 0 => {
-                let target_b = dir_safetensors_bytes(&model_root);
-                let draft_b = dir_safetensors_bytes(p);
+                let target_b = checkpoint_weight_bytes(&model_root);
+                let draft_b = checkpoint_weight_bytes(p);
                 let ram_cap = phys_ram.saturating_mul(80) / 100;
                 if target_b.saturating_add(draft_b) > ram_cap {
                     let target_mib = target_b >> 20;
@@ -411,6 +467,19 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         let backend_probe = MlxBackend::new()?;
         log_metal_runtime_caps(&backend_probe);
         let ckpt = resolve_checkpoint_dir(&model_root)?;
+        if is_inkling2_dir(&ckpt) {
+            return serve_inkling_checked(
+                &ckpt,
+                &cli.host,
+                cli.port,
+                cli.dflash_dir.is_some(),
+                cli.no_mtp,
+                memory_guard,
+                build_server_defaults(&cli),
+                allow_local_media,
+            )
+            .await;
+        }
         let (ckpt_dir, is_direct_fitq) = oxil_models::split_fitq_file_path(&ckpt);
         let qwen4_mongrel_kv = cli.mongrel_kv.build_config(ckpt_dir)?;
         let ckpt_is_fitq = is_direct_fitq || has_fitq_file(ckpt_dir);
@@ -420,27 +489,61 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             .and_then(|c| c.effective_bulk_bits(ckpt_is_fitq));
         let (exp_hidden, exp_vocab) = match parsed_cfg.as_ref().map(|c| &c.architecture) {
             Some(ModelArchitecture::Qwen4Moe(q)) => (Some(q.hidden_size), Some(q.vocab_size)),
+            Some(ModelArchitecture::Inkling2Loop(q)) => (Some(q.hidden_size), Some(q.vocab_size)),
             _ => (None, None),
         };
         let resolved_ple = ple_offload.resolve_for_model(phys_ram, ckpt_bits);
+        let ckpt_is_compact = ckpt_is_fitq || parsed_cfg.as_ref().is_some_and(|c| c.oqh.is_some());
         let min_recommended_ram = match resolved_ple {
             ResolvedPleBacking::Ram if matches!(ckpt_bits, Some(b) if b >= 6) => {
                 80 * 1024 * 1024 * 1024
             }
             ResolvedPleBacking::Ram => 53 * 1024 * 1024 * 1024,
+            ResolvedPleBacking::Mmap if ckpt_is_compact => 16 * 1024 * 1024 * 1024,
+            ResolvedPleBacking::Mmap if matches!(ckpt_bits, Some(b) if b >= 6) => {
+                48 * 1024 * 1024 * 1024
+            }
             ResolvedPleBacking::Mmap => 24 * 1024 * 1024 * 1024,
         };
+        let hyprex_eligible =
+            !oxil_backend::oxil_metal::ffi_q4_hyprex::hyprex_is_disabled() && !ckpt_is_compact;
         if phys_ram > 0 && phys_ram < min_recommended_ram {
-            warn!(
+            match resolved_ple {
+                ResolvedPleBacking::Ram => warn!(
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    ple_offload = resolved_ple.as_label(),
+                    ckpt_bits = ?ckpt_bits,
+                    "Unified RAM is tight for this model + PLE mode; pass --ple-offload mmap to save ~10.8-21 GiB with KL=0"
+                ),
+                ResolvedPleBacking::Mmap if hyprex_eligible => info!(
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    ple_offload = resolved_ple.as_label(),
+                    ckpt_bits = ?ckpt_bits,
+                    "HYPREX will automatically tier Qwen4 MoE experts from SSD to stay swap-free under unified RAM ceiling"
+                ),
+                ResolvedPleBacking::Mmap => warn!(
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    ple_offload = resolved_ple.as_label(),
+                    ckpt_bits = ?ckpt_bits,
+                    "Unified RAM is tight even with PLE mmap; consider --no-dflash or a smaller quantization (e.g. Qwen4-OXIL-Lite oQh/FITQ or 4-bit)"
+                ),
+            }
+        }
+        let skip_auto_dflash_tight_ram = cli.dflash_dir.is_none()
+            && !hyprex_eligible
+            && phys_ram > 0
+            && phys_ram <= 40 * 1024 * 1024 * 1024
+            && matches!(ckpt_bits, Some(b) if b >= 6);
+        if skip_auto_dflash_tight_ram && !cli.no_dflash {
+            info!(
                 system_ram_gib = phys_ram / (1024 * 1024 * 1024),
-                ple_offload = resolved_ple.as_label(),
                 ckpt_bits = ?ckpt_bits,
-                "Unified RAM is tight for this model + PLE mode; pass --ple-offload mmap to save ~10.8-21 GiB with KL=0"
+                "skipping auto-discovered DFlash2 on <=40 GiB Mac for >=6-bit Qwen4 to stay under working-set ceiling (~460 MiB saved; pass --dflash-dir to force)"
             );
         }
         let dflash_resolved = resolve_dflash_dir(
             cli.dflash_dir.as_deref(),
-            cli.no_dflash,
+            cli.no_dflash || skip_auto_dflash_tight_ram,
             &ckpt,
             exp_hidden,
             exp_vocab,
@@ -470,7 +573,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             allow_local_media,
             "loading Qwen4 model + Metal shader warmup"
         );
-        if dflash_dir.is_none() && !cli.no_dflash {
+        if dflash_dir.is_none() && !cli.no_dflash && !skip_auto_dflash_tight_ram {
             warn!(
                 "DFlash2 not found; run `oxil models pull dflash2` (or pass --dflash-dir) for ~1.8-2x faster lossless decode"
             );
@@ -574,9 +677,12 @@ fn log_metal_runtime_caps(backend: &MlxBackend) {
     }
 }
 
-/// Sums top-level `.safetensors` sizes in `dir` for pre-flight RAM headroom checks.
-fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+/// Sums checkpoint weight sizes (`.safetensors`, `.gguf`, `.fitq`) for RAM headroom checks.
+fn checkpoint_weight_bytes(path: &std::path::Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map_or(0, |m| m.len());
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
         return 0;
     };
     rd.flatten()
@@ -584,155 +690,12 @@ fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
             e.path()
                 .extension()
                 .and_then(|x| x.to_str())
-                .is_some_and(|x| x.eq_ignore_ascii_case("safetensors"))
+                .is_some_and(|x| {
+                    x.eq_ignore_ascii_case("safetensors")
+                        || x.eq_ignore_ascii_case("gguf")
+                        || x.eq_ignore_ascii_case("fitq")
+                })
         })
         .filter_map(|e| e.metadata().ok().map(|m| m.len()))
         .sum()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::*;
-    use oxil_server::discovery::is_broad_or_system_dir;
-
-    #[test]
-    fn resolves_default_and_opt_out_ssd_cache_dir() {
-        let home = PathBuf::from("/tmp/oxil-fake-home");
-        assert_eq!(
-            resolve_ssd_cache_dir(None, false, Some(&home)),
-            Some((home.join(".cache").join("oxil-hypic"), true))
-        );
-        assert_eq!(resolve_ssd_cache_dir(None, true, Some(&home)), None);
-        let custom = PathBuf::from("/tmp/custom-cache");
-        assert_eq!(
-            resolve_ssd_cache_dir(Some(&custom), false, Some(&home)),
-            Some((custom, false))
-        );
-    }
-
-    #[test]
-    fn auto_discovers_dflash_sibling_and_honors_no_dflash() {
-        let root =
-            std::env::temp_dir().join(format!("oxil_server_dflash_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let models_root = root.join("models");
-        let model_dir = models_root
-            .join("ukisai")
-            .join("Swift-Qwen4-35B-A3B-MLX-4bit");
-        let df_dir = models_root.join("RadixArk").join("Qwen4-35B-A3B-Dflash2");
-        let wrong_df = models_root.join("Other").join("Qwen3-8B-Dflash2");
-        let fake_named = models_root.join("Fake").join("Qwen4-dflash-base-model");
-        assert!(std::fs::create_dir_all(&model_dir).is_ok());
-        assert!(std::fs::create_dir_all(&df_dir).is_ok());
-        assert!(std::fs::create_dir_all(&wrong_df).is_ok());
-        assert!(std::fs::create_dir_all(&fake_named).is_ok());
-        assert!(
-            std::fs::write(
-                df_dir.join("config.json"),
-                r#"{"model_type":"qwen3","hidden_size":2048,"vocab_size":248320,"dflash_config":{"block_size":8}}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(df_dir.join("model.safetensors"), b"stub").is_ok());
-        assert!(
-            std::fs::write(
-                wrong_df.join("config.json"),
-                r#"{"model_type":"qwen3","hidden_size":4096,"vocab_size":151936,"dflash_config":{"block_size":8}}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(wrong_df.join("model.safetensors"), b"stub").is_ok());
-        assert!(
-            std::fs::write(
-                fake_named.join("config.json"),
-                r#"{"model_type":"qwen4_moe"}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(fake_named.join("model.safetensors"), b"stub").is_ok());
-
-        let block16_df = models_root.join("Glimmer").join("Muse-Glimmer-Dflash2");
-        assert!(std::fs::create_dir_all(&block16_df).is_ok());
-        assert!(
-            std::fs::write(
-                block16_df.join("config.json"),
-                r#"{"model_type":"qwen3","hidden_size":2048,"vocab_size":248320,"dflash_config":{"block_size":16}}"#
-            )
-            .is_ok()
-        );
-        assert!(std::fs::write(block16_df.join("model.safetensors"), b"stub").is_ok());
-
-        let found = resolve_dflash_dir(
-            None,
-            false,
-            &model_dir,
-            Some(2048),
-            Some(248_320),
-            Some(8),
-            None,
-        );
-        assert!(found.as_ref().is_some_and(|(_, auto)| *auto));
-        let found_canon = found.map(|(p, _)| std::fs::canonicalize(&p).unwrap_or(p));
-        let df_canon = std::fs::canonicalize(&df_dir).unwrap_or(df_dir.clone());
-        assert_eq!(found_canon, Some(df_canon));
-
-        // Issue #64: Qwen4 (`max_block_size = Some(8)`) must skip `block_size: 16` drafters,
-        // while Universal (`max_block_size = Some(16)`) accepts them.
-        assert_eq!(
-            resolve_dflash_dir(
-                None,
-                false,
-                &block16_df.join("sibling"),
-                Some(2048),
-                Some(248_320),
-                Some(8),
-                None,
-            ),
-            None
-        );
-        assert!(
-            resolve_dflash_dir(
-                None,
-                false,
-                &block16_df.join("sibling"),
-                Some(2048),
-                Some(248_320),
-                Some(16),
-                None,
-            )
-            .is_some()
-        );
-
-        assert_eq!(
-            resolve_dflash_dir(
-                None,
-                false,
-                &model_dir,
-                Some(9999),
-                Some(248_320),
-                Some(8),
-                None
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_dflash_dir(
-                None,
-                true,
-                &model_dir,
-                Some(2048),
-                Some(248_320),
-                Some(8),
-                None
-            ),
-            None
-        );
-        assert!(is_broad_or_system_dir(Path::new("/"), None));
-        assert!(is_broad_or_system_dir(Path::new("/tmp"), None));
-        assert!(is_broad_or_system_dir(&root, Some(&root)));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

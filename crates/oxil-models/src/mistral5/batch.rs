@@ -39,7 +39,10 @@ pub const fn default_m5_max_batch_size(phys_ram_bytes: u64) -> usize {
 
 /// Opaque pre-decode GDP checkpoint captured at prompt end for lossless batch-slot commit.
 #[derive(Clone)]
-pub struct M5SlotCheckpoint(pub(crate) M5GdpCheckpoint);
+pub struct M5SlotCheckpoint {
+    pub(crate) prefill: M5GdpCheckpoint,
+    pub(crate) aligned: Option<M5GdpCheckpoint>,
+}
 
 /// Owned RAII guard for an isolated batch `M5SessionSlot` (`slot_id != 0`).
 ///
@@ -227,12 +230,10 @@ impl Mistral5Model {
             if is_cancelled() {
                 return Ok(None);
             }
-            let max_step = if pos >= 524_288 {
-                128
-            } else if pos >= 262_144 {
-                256
-            } else {
-                512
+            let max_step = match pos {
+                524_288.. => 256,
+                262_144.. => 512,
+                _ => 1024,
             };
             let end = (pos + max_step).min(total);
             let is_last = end == total;
@@ -402,6 +403,7 @@ impl Mistral5SessionManager {
                     }
                 }
             }
+            let keep_src = best.as_ref().map(|b| b.0);
             if let Some((src_id, mlen, cp_opt)) = best
                 && let Ok(mlen_u32) = u32::try_from(mlen)
             {
@@ -438,7 +440,12 @@ impl Mistral5SessionManager {
             // Shed stale idle hot slots if this incoming batch slot would push pooled RAM over budget,
             // sparing the sole hot slot when this request is an ephemeral `< 1K` side-call.
             let incoming_est = self.est_slot_bytes(prompt_tokens.len());
-            self.evict_for_incoming_locked(&mut guard, incoming_est, usize::from(!should_persist));
+            self.evict_for_incoming_except_locked(
+                &mut guard,
+                incoming_est,
+                usize::from(!should_persist),
+                keep_src,
+            );
             self.publish_stats_locked(&guard);
 
             if start_pos == 0 && media_spans.is_empty() && self.ssd.is_some() {
@@ -447,6 +454,7 @@ impl Mistral5SessionManager {
                     tokens: Vec::new(),
                     media_spans: Vec::new(),
                     checkpoints: Vec::new(),
+                    last_aligned_checkpoint: None,
                     last_used: 0,
                     gpu_mem_bytes: 0,
                 };
@@ -472,7 +480,7 @@ impl Mistral5SessionManager {
                 .slot_mtp_kv_pos(slot_id)
                 .is_ok_and(|mp| mp.saturating_add(1) as usize == start_pos);
         let sync_mtp = self.model.mtp_enabled() && mtp_prefix_synced;
-        let (first_tok, logits, pre_ms, ssd_recorded) =
+        let (first_tok, logits, pre_ms, ssd_recorded, aligned_cp) =
             if should_persist && media_spans.is_empty() && self.ssd.is_some() && !chunks.is_empty()
             {
                 let Some(res) = self.prefill_batch_with_ssd(
@@ -501,7 +509,7 @@ impl Mistral5SessionManager {
                 else {
                     return Ok(None);
                 };
-                (ft, lg, ms, 0)
+                (ft, lg, ms, 0, None)
             };
 
         let prefill_checkpoint = if should_persist
@@ -509,11 +517,14 @@ impl Mistral5SessionManager {
             && let Ok(gdp_bytes) = self.capture_gdp_snapshot(slot_id)
             && let Ok(mtp_kv_pos) = self.model.engine().slot_mtp_kv_pos(slot_id)
         {
-            Some(M5SlotCheckpoint(M5GdpCheckpoint {
-                len: prompt_tokens.len(),
-                mtp_kv_pos,
-                gdp_bytes,
-            }))
+            Some(M5SlotCheckpoint {
+                prefill: M5GdpCheckpoint {
+                    len: prompt_tokens.len(),
+                    mtp_kv_pos,
+                    gdp_bytes,
+                },
+                aligned: aligned_cp,
+            })
         } else {
             None
         };
@@ -540,7 +551,7 @@ impl Mistral5SessionManager {
         need_logits: bool,
         sync_mtp: bool,
         is_cancelled: &C,
-    ) -> Result<Option<(u32, Vec<f32>, f64, usize)>, ModelError>
+    ) -> Result<Option<(u32, Vec<f32>, f64, usize, Option<M5GdpCheckpoint>)>, ModelError>
     where
         C: Fn() -> bool,
     {
@@ -560,18 +571,21 @@ impl Mistral5SessionManager {
             .unwrap_or(chunks.len());
         let mut pos = start_pos;
         let mut recorded = 0usize;
+        let mut last_aligned_cp: Option<M5GdpCheckpoint> = None;
+        let ssd_cfg = oxil_kv::SsdWriteConfig::from_env();
+        if start_pos > 0 && batch_prefill_admits_ssd(ssd_cfg, total) {
+            recorded += self.backfill_missing_ssd_prefix_chunks(slot_id, start_pos, chunks);
+        }
         let mut progress = self.begin_prefill_progress(pos, total);
 
         while pos < total {
             if is_cancelled() {
                 return Ok(None);
             }
-            let max_step = if pos >= 524_288 {
-                128
-            } else if pos >= 262_144 {
-                256
-            } else {
-                512
+            let max_step = match pos {
+                524_288.. => 256,
+                262_144.. => 512,
+                _ => 1024,
             };
             let mut end = (pos + max_step).min(total);
             if let Some(ch) = chunks.get(next_chunk_idx) {
@@ -605,12 +619,16 @@ impl Mistral5SessionManager {
                 if ch.end() > pos {
                     break;
                 }
-                if ch.end() == pos
-                    && let Some((_, queued)) =
+                if ch.end() == pos {
+                    if let Some((_, queued)) =
                         self.maybe_record_chunk_to_ssd(slot_id, ch, total, Vec::new(), 0)
-                    && queued
-                {
-                    recorded += 1;
+                        && queued
+                    {
+                        recorded += 1;
+                    }
+                    if pos < total && ssd_cfg.admits_prompt(total) {
+                        last_aligned_cp = self.capture_aligned_checkpoint(slot_id, pos);
+                    }
                 }
                 next_chunk_idx += 1;
             }
@@ -621,6 +639,7 @@ impl Mistral5SessionManager {
             logits,
             t0.elapsed().as_secs_f64() * 1000.0,
             recorded,
+            last_aligned_cp,
         )))
     }
 
@@ -637,7 +656,11 @@ impl Mistral5SessionManager {
         if prompt_tokens.len() < M5_BATCH_PERSIST_MIN_TOKENS {
             return;
         }
-        let Some(M5SlotCheckpoint(cp)) = prefill_checkpoint else {
+        let Some(M5SlotCheckpoint {
+            prefill: cp,
+            aligned: aligned_cp,
+        }) = prefill_checkpoint
+        else {
             return;
         };
         let Ok(kv_u32) = u32::try_from(cp.len) else {
@@ -679,30 +702,28 @@ impl Mistral5SessionManager {
             tokens: prompt_tokens,
             media_spans,
             checkpoints: Vec::new(),
+            last_aligned_checkpoint: None,
             last_used: tick,
             gpu_mem_bytes,
         };
+        self.supersede_prefix_ancestors(&mut guard, &mut new_slot);
+        if let Some(acp) = aligned_cp {
+            new_slot.set_aligned_checkpoint(acp.clone());
+            new_slot.push_checkpoint(acp, self.cfg.max_checkpoints);
+        }
         new_slot.push_checkpoint(cp, self.cfg.max_checkpoints);
         guard.hot_slots.push(new_slot);
 
         while guard.hot_slots.len() > self.cfg.max_slots {
-            let victim = guard
-                .hot_slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.slot_id != raw_id)
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(i, _)| i);
-            let Some(idx) = victim else {
+            let Some(idx) = crate::mistral5::hot_pool_evict::select_eviction_victim(
+                &guard.hot_slots,
+                guard.clock,
+                Some(raw_id),
+            ) else {
                 break;
             };
             let removed = guard.hot_slots.remove(idx);
-            if removed.slot_id == 0 {
-                let _ = self.model.engine().slot_reset(0);
-                guard.slot0_claimed = false;
-            } else {
-                let _ = self.model.engine().slot_destroy(removed.slot_id);
-            }
+            self.evict_and_release_slot(&mut guard, &removed);
         }
         self.evict_over_ram_budget_locked(&mut guard, raw_id);
         self.publish_stats_locked(&guard);

@@ -168,7 +168,7 @@ bool try_encode_qgemm_nax_or_a9(
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
     const QgemmParams& params, const BufRef* prescaled_x, const BufRef* prescaled_unscale) {
   const auto& caps = OxilContext::instance().caps();
-  if (stream.using_metal4() && caps.has_metal4_nax) {
+  if (stream.nax_enabled()) {
     if (params.M <= 32u && nax_reg_qgemm_eligible(params, w.offset)) {
       encode_qgemm_nax_reg(stream, arena, x, w, s, b, y, params);
       return true;
@@ -280,6 +280,10 @@ std::uint32_t encode_lm_head_argmax_nax_stage1(
     const BufRef& tile_vals,
     const BufRef& tile_ids,
     const QgemmParams& params) {
+  if (const std::uint32_t fast_tiles = try_encode_lm_head_argmax_nax_fast(
+          stream, x, w, s, b, tile_vals, tile_ids, params)) {
+    return fast_tiles;
+  }
   auto& ctx = OxilContext::instance();
   const bool x_f16 = ((params.flags & 1u) != 0u);
   const std::uint32_t tm_i = (params.M <= 8u) ? 0u : 1u;
@@ -377,7 +381,10 @@ bool encode_qgemm_multi4(
     return (targets[i].n > 0u) ? targets[i] : targets[first_active];
   };
 
-  if (stream.using_metal4() && ctx.caps().has_metal4_nax) {
+  if (stream.nax_enabled()) {
+    if (try_encode_qgemm_multi4_nax_fast(stream, x, targets, m, k, bits, gs, dtype_flags)) {
+      return true;
+    }
     const bool x_f16 = ((dtype_flags & 1u) != 0u);
     stream.set_pipeline(get_qgemm_nax_multi_pso(x_f16, is_l16));
     stream.set_buffer(x, 0);
@@ -508,10 +515,11 @@ void encode_qgemm_nax(
 bool oxil_a8_nax_prefill_enabled(
     std::uint32_t m, std::uint32_t n, std::uint32_t k,
     std::uint32_t bits, std::uint32_t gs, std::uint64_t w_off) noexcept {
+  // Exact `m128_n64` NAX prefill hits ~51+ TFLOP/s on Apple10 with zero INT8 activation error,
+  // so keep INT8 A8 opt-in via `OXIL_ENABLE_A8_PREFILL=1`.
   static const bool kEnabled = []() {
-    const char* no = std::getenv("OXIL_NO_A8_PREFILL");
-    if (no && (no[0] == '1' || no[0] == 't' || no[0] == 'T')) return false;
-    return true;
+    const char* en = std::getenv("OXIL_ENABLE_A8_PREFILL");
+    return en != nullptr && (en[0] == '1' || en[0] == 't' || en[0] == 'T');
   }();
   if (!kEnabled) return false;
   const auto& caps = OxilContext::instance().caps();
@@ -575,9 +583,18 @@ bool encode_qgemm_swiglu_auto(
   const bool gs_ok = (gs == 32u || gs == 64u || gs == 128u || gs == 256u);
   if (!gs_ok || (k % 64u) != 0u) return false;
   if (m == 1u) {
-    if (bits == 4u && (k & 255u) == 0u && (wg.offset % 8u) == 0u && (wu.offset % 8u) == 0u &&
-        (x.offset % 8u) == 0u) {
-      encode_q4_m1_swiglu(stream, x, wg, sg, bg, wu, su, bu, y, n, k, gs, dtype_flags);
+    if ((bits == 4u || bits == 8u) && (k & 255u) == 0u && (wg.offset % 8u) == 0u &&
+        (wu.offset % 8u) == 0u && (x.offset % 8u) == 0u) {
+      if (bits == 4u) {
+        encode_q4_m1_swiglu(stream, x, wg, sg, bg, wu, su, bu, y, n, k, gs, dtype_flags);
+      } else {
+        QgemmParams qp{1u, n, k, gs, 8u, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
+        stream.set_pipeline(get_qgemm_pso("oxil_qmv_q8_m1_swiglu", 8u, gs));
+        stream.set_buffer(x, 0); stream.set_buffer(wg, 1); stream.set_buffer(sg, 2); stream.set_buffer(bg, 3);
+        stream.set_buffer(wu, 4); stream.set_buffer(su, 5); stream.set_buffer(bu, 6); stream.set_buffer(y, 7);
+        stream.set_bytes(&qp, sizeof(qp), 8);
+        stream.dispatch(MTLSizeMake(1, (n + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+      }
       return true;
     }
     return false;
@@ -588,9 +605,12 @@ bool encode_qgemm_swiglu_auto(
   if ((wg.offset % w_al) != 0u || (wu.offset % w_al) != 0u) return false;
   QgemmParams params{m, n, k, gs, bits, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
 
-  // Tier 2 (M5/M6 Apple10+ NAX): fused gate+up+SwiGLU/GELU for M=3..24 (zero mlp_up write; M>=25
-  // uses double-buffered TN=128 / 42 TOP/s INT8-Act A8 NAX concurrently!).
-  if (stream.using_metal4() && ctx.caps().has_metal4_nax &&
+  // Tier 2 (M5/M6 Apple10+ NAX): ping-pong minimal-SRAM fused gate+up+SwiGLU/GELU for M=3..64.
+  if (try_encode_qgemm_swiglu_nax_fast(
+          stream, x, wg, sg, bg, wu, su, bu, y, params)) {
+    return true;
+  }
+  if (stream.nax_enabled() &&
       (dtype_flags & 1u) == 0u && (bits == 4u || bits == 6u || bits == 8u) && m <= 24u) {
     const std::uint32_t tm = 16u;
     const std::uint32_t bi = (bits == 4u) ? 0u : ((bits == 6u) ? 1u : 2u);
@@ -673,6 +693,7 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
   auto& ctx = OxilContext::instance();
   (void)get_qgemm_pso("oxil_prescale_x", 4, 64);
   warmup_qgemm_direct_psos(bits, gs);
+  warmup_qgemm_nax_fast_psos(bits);
   // Routed skinny shapes (`M = 3..4`; `M = 5..8` for 8-bit and small-`N` 4-bit): compile ahead of first decode.
   if (ctx.caps().has_metal4_nax && (bits == 4u || bits == 8u)) {
     for (std::uint32_t tg : {64u, 128u}) {
@@ -715,6 +736,13 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs) {
     (void)get_qgemm_pso("oxil_qgemm_mma_wn4", bits, gs, true);
     (void)get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs, true);
     if (!ctx.caps().has_metal4_nax) warmup_a9_reg_psos(bits, gs);
+  }
+  if (bits == 8u) {
+    for (const char* fn : {"oxil_qmv_q8_m1_32l1r", "oxil_qmv_q8_m1_1rq", "oxil_qmv_q8_m1_swiglu",
+                           "oxil_qgemm_q8_yt_m8_n64", "oxil_qgemm_q8_yt_m16_n64",
+                           "oxil_lm_head_argmax_q8_yt_m8_n64", "oxil_lm_head_argmax_q8_yt_m16_n64"}) {
+      (void)get_qgemm_pso(fn, 8, gs);
+    }
   }
   if (bits == 4u) {
     for (const char* fn : {"oxil_qmv_q4_m1_2rq", "oxil_qmv_q4_m1_32l2r", "oxil_qmv_q4_m1_swiglu",

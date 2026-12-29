@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -293,7 +294,7 @@ void m5_encode_linear(
   }
 
   // Tier 2B Apple10/M5 Register-Direct NAX (`TM in {8, 16, 32}`, 0 B weight/act SRAM) for T = 3..32!
-  if (s.using_metal4() && oxil_nax_reg_available() && T >= 3u && T <= 32u &&
+  if (s.nax_enabled() && oxil_nax_reg_available() && T >= 3u && T <= 32u &&
       (lin.in_dim % 64u) == 0u && lin.format <= 3u && (lin.format != 0u || (lin.w_off % 16u) == 0u)) {
     const M5LinearRegDesc rd{
         mk_buf(lin.w_buf, lin.w_off),
@@ -308,7 +309,7 @@ void m5_encode_linear(
   // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`TM in {8, 16, 32, 64}` for T >= 5).
   // `T <= 4` (MTP verify & small decode) stays on zero-SRAM-round-trip `gemv_t4`!
   const bool use_nax =
-      s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
+      s.nax_enabled() &&
       T >= 5u && (lin.in_dim % 64u) == 0u && psos.bf16_gemm_nax != nil &&
       (lin.format != 0u || (lin.w_off % 16u) == 0u);
   if (use_nax) {
@@ -370,6 +371,21 @@ void m5_encode_linear(
   }
 }
 
+std::uint32_t m5_lm_head_argmax_blocks(
+    std::uint32_t eff_v, std::uint32_t T, id<MTLBuffer> blk_v, id<MTLBuffer> blk_i) noexcept {
+  const std::uint32_t cap_blocks = static_cast<std::uint32_t>(
+      std::min(blk_v.length, blk_i.length) / (std::size_t(std::max(1u, T)) * sizeof(float)));
+  static const std::uint32_t target_blocks = []() -> std::uint32_t {
+    if (const char* env = std::getenv("OXIL_M5_LM_BLOCKS")) {
+      const long v = std::strtol(env, nullptr, 10);
+      if (v >= 64 && v <= 4096) return static_cast<std::uint32_t>(v);
+    }
+    return 2048u;
+  }();
+  return std::clamp<std::uint32_t>(
+      (eff_v + 63u) / 64u, 1u, std::max<std::uint32_t>(1u, std::min(cap_blocks, target_blocks)));
+}
+
 void m5_encode_lm_head_argmax(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,
@@ -381,10 +397,11 @@ void m5_encode_lm_head_argmax(
     std::size_t out_ids_off,
     std::uint32_t T,
     std::uint32_t V_scan) {
-  const std::uint32_t n_blocks = 256u;
   const std::uint32_t eff_v = std::min<std::uint32_t>(V_scan, lm_head.out_dim);
+  const bool is_ggml = (lm_head.format == kM5GpuLinearGgml);
+  const std::uint32_t n_blocks = m5_lm_head_argmax_blocks(eff_v, T, blk_v, blk_i);
   const M5LmHeadArgmaxParamsHost lhp{T, eff_v, lm_head.in_dim, n_blocks};
-  if (lm_head.format == kM5GpuLinearGgml) {
+  if (is_ggml) {
     m5_encode_ggml_lm_head_argmax(s, psos, x_buf, x_off, lm_head, blk_v, blk_i, T, eff_v, n_blocks);
   } else if (lm_head.format == 1u) {
     s.set_pipeline(psos.fp8_lm_head_argmax);
@@ -416,7 +433,7 @@ void m5_encode_lm_head_argmax(
     s.set_buffer(mk_buf(blk_i), 3u);
     s.set_bytes(&lhp, sizeof(lhp), 4u);
   }
-  s.dispatch(MTLSizeMake(n_blocks, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+  s.dispatch(MTLSizeMake(n_blocks, 1u, 1u), MTLSizeMake(is_ggml ? 256u : 128u, 1u, 1u));
   s.barrier();
 
   const M5ArgmaxParamsHost ap{T, eff_v, n_blocks, 0u};

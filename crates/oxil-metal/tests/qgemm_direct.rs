@@ -380,12 +380,14 @@ fn sweep_row(k: u32, bits: u32, gs: u32, n: u32, m: u32) {
         return argmax_row(k, bits, gs, n, m);
     }
     let mut cases = vec![("old", mk(Route::Legacy, 0)), ("auto", mk(Route::Auto, 0))];
-    cases.push(("d64", mk(Route::DirectSums, 64)));
-    if m <= 32 {
-        cases.push(("d128", mk(Route::DirectSums, 128)));
-    }
-    if m <= 16 {
-        cases.push(("ik", mk(Route::DirectInKernel, 0)));
+    if direct_supported() {
+        cases.push(("d64", mk(Route::DirectSums, 64)));
+        if m <= 32 {
+            cases.push(("d128", mk(Route::DirectSums, 128)));
+        }
+        if m <= 16 {
+            cases.push(("ik", mk(Route::DirectInKernel, 0)));
+        }
     }
     if (3..=8).contains(&m) {
         cases.push(("sk", mk(Route::Skinny, 0)));
@@ -433,4 +435,44 @@ fn argmax_row(k: u32, bits: u32, gs: u32, n: u32, m: u32) {
         "k{k} b{bits} gs{gs:<3} n{n:<6} m{m:<3} argmax old={:.4} auto={:.4}",
         best[0], best[1]
     );
+}
+
+#[test]
+#[ignore = "fast Q8 roofline sweep; run with --release -- --ignored q8_roofline_bench --nocapture"]
+fn q8_roofline_bench() {
+    use oxil_metal::bench_qgemm;
+    // Wake GPU clocks to steady-state P-state before timing small M=1 shapes.
+    let _ = bench_qgemm(1, 248_320, 2048, 8, 64, 7, false, 2);
+    let shapes: &[(&str, u32, u32, u32, u32)] = &[
+        ("Q8 N=512    K=2048 M=1 old", 1, 512, 2048, 3),
+        ("Q8 N=512    K=2048 M=1 new", 1, 512, 2048, 0),
+        ("Q8 N=2048   K=2048 M=1 old", 1, 2048, 2048, 3),
+        ("Q8 N=2048   K=2048 M=1 new", 1, 2048, 2048, 0),
+        ("Q8 N=6144   K=2048 M=1 old", 1, 6144, 2048, 3),
+        ("Q8 N=6144   K=2048 M=1 new", 1, 6144, 2048, 0),
+        ("Q8 N=12352  K=2048 M=1 old", 1, 12352, 2048, 3),
+        ("Q8 N=12352  K=2048 M=1 new", 1, 12352, 2048, 0),
+        ("Q8 N=248320 K=2048 M=1*   ", 1, 248_320, 2048, 2),
+        ("Q8 N=2048   K=2048 M=2    ", 2, 2048, 2048, 0),
+        ("Q8 N=12352  K=2048 M=2    ", 2, 12352, 2048, 0),
+        ("Q8 N=248320 K=2048 M=2*   ", 2, 248_320, 2048, 2),
+        ("Q8 N=2048   K=2048 M=4    ", 4, 2048, 2048, 0),
+        ("Q8 N=12352  K=2048 M=4 old", 4, 12352, 2048, 1),
+        ("Q8 N=12352  K=2048 M=4 new", 4, 12352, 2048, 0),
+        ("Q8 N=2048   K=2048 M=8    ", 8, 2048, 2048, 0),
+        ("Q8 N=12352  K=2048 M=8    ", 8, 12352, 2048, 0),
+        ("Q8 N=248320 K=2048 M=8*   ", 8, 248_320, 2048, 2),
+        ("Q8 N=12352  K=2048 M=16old", 16, 12352, 2048, 1),
+        ("Q8 N=12352  K=2048 M=16new", 16, 12352, 2048, 0),
+        ("Q8 N=248320 K=2048 M=16*  ", 16, 248_320, 2048, 2),
+        ("Q8 N=12352  K=2048 M=64   ", 64, 12352, 2048, 0),
+    ];
+    for &(label, m, n, k, var) in shapes {
+        let r =
+            bench_qgemm(m, n, k, 8, 64, 7, false, var).unwrap_or_else(|e| panic!("{label}: {e}"));
+        eprintln!(
+            "  {label:<26} | {:7.1} us | {:6.1} GB/s",
+            r.median_us, r.achieved_gb_s
+        );
+    }
 }

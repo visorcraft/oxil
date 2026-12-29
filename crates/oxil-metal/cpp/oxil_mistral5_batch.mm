@@ -1,5 +1,9 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_mistral5_hyprex.hpp"
 #include "oxil_mistral5_state.hpp"
+#include "oxil_gpu_sampling.hpp"
+
+#include "oxil-metal/src/ffi_sampling.rs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,10 +23,6 @@ inline BufRef mk_buf(id<MTLBuffer> b, std::size_t off = 0u) {
 
 inline BufRef mk_ref(const M5BufRef& r) {
   return mk_buf(r.buf, r.off);
-}
-
-inline std::size_t align64_b(std::size_t n) {
-  return (n + 63u) & ~std::size_t(63u);
 }
 
 struct M5WideReadParamsHost {
@@ -72,7 +72,7 @@ void ensure_batch_buffers(Mistral5EngineImpl& eng, std::uint32_t B, bool need_lo
 #endif
   }
   const std::size_t argmax_blocks =
-      std::max<std::size_t>(256u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
+      std::max<std::size_t>(4096u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
   const std::size_t need_av = std::size_t(B) * argmax_blocks * sizeof(float);
   const std::size_t need_ai = std::size_t(B) * argmax_blocks * sizeof(std::uint32_t);
   if (!eng.argmax_v_buf || eng.argmax_v_buf.length < need_av ||
@@ -334,12 +334,14 @@ void encode_dsa_batch_block(
 
 }  // namespace
 
-rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
+rust::Vec<std::uint32_t> m5_forward_batch_core(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> slot_ids,
     rust::Slice<const std::uint32_t> tokens,
     bool copy_logits,
-    rust::Slice<float> out_logits) {
+    rust::Slice<float> out_logits,
+    const GpuSampleRowDesc* sample_rows,
+    GpuSampleEvalOut* sample_out) {
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -362,10 +364,12 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
       max_total_kv = std::max<std::uint32_t>(max_total_kv, sl.kv_pos + 1u);
     }
 
-    const bool need_logits_buf = copy_logits && !out_logits.empty();
+    const bool gpu_sample = (sample_rows != nullptr && sample_out != nullptr);
+    const bool need_logits_buf = gpu_sample || (copy_logits && !out_logits.empty());
     M5ScratchLayout L{};
     m5_ensure_exact_scratch(*eng, B, max_total_kv, L, true);
     ensure_batch_buffers(*eng, B, need_logits_buf);
+    if (gpu_sample) m5_ensure_sample_arena(*eng, B);
 
     // Populate per-layer GPU address tables for batched GDP conv_state & ssm_state ONCE on CPU.
     auto* conv_tbl = static_cast<std::uint64_t*>(eng->batch_gdp_conv_ptrs_buf.contents);
@@ -413,6 +417,20 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
 
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
         const auto& b = eng->blocks[bi];
+        if (b.ffn_kind == 2u && b.stream_experts_ondemand && B <= 16u &&
+            m5_hyprex_async_mode_a_enabled()) {
+          m5_hyprex_run_block_async_mode_a(
+              *eng, s, psos, b, si, slot_ids.data(), B, L, B, [&](OxilCommandStream& ms) {
+                if (!b.is_dsa) {
+                  encode_gdp_batch_block(ms, psos, *eng, b, L, B);
+                } else {
+                  encode_dsa_batch_block(ms, psos, *eng, b, bslots, L, B, max_total_kv);
+                }
+              });
+          m5_encode_wide_write_read_next(
+              s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, B, bi, st);
+          continue;
+        }
         if (!b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand && B >= 2u && B <= 4u) {
           m5_encode_gdp_and_moe_batch_concurrent(s, psos, *eng, b, bslots, L, B, 1u, false);
           m5_encode_wide_write_read_next(
@@ -466,58 +484,8 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
               b.fitq_shared_w1_isign,
               sc, L.norm1, sc, L.norm2, sc, L.upd1, sc, L.upd2, L, B);
         } else {
-          m5_encode_moe_router_and_shared(
-              s, psos, *eng,
-              b.moe_gate, b.moe_router_bias_f32, b.moe_down, b.shared_w1, b.shared_w2,
-              sc, L.norm1, sc, L.norm2, sc, L.upd2, L, B);
-          s.commit_and_wait();
-
-          const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
-              static_cast<const std::uint8_t*>(sc.contents) + L.ws9);
-          const std::size_t total_slots = std::size_t(B) * eng->moe_top_k;
-          std::uint8_t seen[512] = {};
-          std::uint32_t uniq[512];
-          std::size_t u_cnt = 0u;
-          for (std::size_t i = 0u; i < total_slots; ++i) {
-            const std::uint32_t eid = topk_ids[i];
-            if (eid < eng->moe_num_experts && !seen[eid]) {
-              seen[eid] = 1u;
-              uniq[u_cnt++] = eid;
-            }
-          }
-          m5_ensure_staged_experts(*eng, u_cnt);
-
-          struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
-          const std::size_t w1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 2u);
-          const std::size_t s1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 32u);
-          const std::size_t w2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 2u);
-          const std::size_t s2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 32u);
-          const std::size_t o_s1 = align64_b(w1_b);
-          const std::size_t o_w2 = o_s1 + align64_b(s1_b);
-          const std::size_t o_s2 = o_w2 + align64_b(w2_b);
-          const std::size_t stride = o_s2 + align64_b(s2_b);
-          auto* dst_base = static_cast<std::uint8_t*>(eng->staged_experts_buf.contents);
-          const std::uint64_t gpu_base = eng->staged_experts_buf.gpuAddress;
-          auto* eptrs = static_cast<GpuMxfp4*>(eng->staged_eptrs_buf.contents);
-          for (std::size_t ui = 0u; ui < u_cnt; ++ui) {
-            const std::uint32_t eid = uniq[ui];
-            const auto& hloc = b.host_mxfp4_experts[eid];
-            const std::size_t off = ui * stride;
-            auto* dp = dst_base + off;
-            std::memcpy(dp, hloc.w1, w1_b);
-            std::memcpy(dp + o_s1, hloc.s1, s1_b);
-            std::memcpy(dp + o_w2, hloc.w2, w2_b);
-            std::memcpy(dp + o_s2, hloc.s2, s2_b);
-            eptrs[eid] = GpuMxfp4{
-                gpu_base + off, gpu_base + off + o_s1,
-                gpu_base + off + o_w2, gpu_base + off + o_s2};
-          }
-
-          s.begin();
-          eng->sync_residency_and_attach_stage_slots(s, si, slot_ids.data(), B);
-          m5_encode_moe_routed_tail(
-              s, psos, *eng, b.moe_up, b.moe_latent_norm,
-              eng->staged_eptrs_buf, 0u, -1, -1, false, sc, L.upd1, L, B);
+          m5_hyprex_run_moe_block(
+              *eng, s, psos, b, si, slot_ids.data(), B, L, B, false, false);
         }
 
         m5_encode_wide_write_read_next(
@@ -547,30 +515,100 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
               eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
               B, eng->vocab_size);
         } else {
-          m5_encode_linear(
-              s, psos, sc, L.final_h, eng->lm_head, eng->logits_buf, 0u,
-              B, false, true, eng->relu2_clamp);
+          const bool lm_xt =
+              (B == 4u && eng->lm_head.format == kM5GpuLinearGgml &&
+               eng->ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil);
+          if (lm_xt) {
+            m5_encode_ggml_transpose_x4(s, psos, sc, L.final_h, eng->ggml_tile_w_buf, 0u, eng->dim);
+            s.barrier();
+          }
+          m5_encode_linear_xt(
+              s, psos, sc, L.final_h, lm_xt ? eng->ggml_tile_w_buf : nil, 0u,
+              eng->lm_head, eng->logits_buf, 0u, B, false, true, eng->relu2_clamp);
           s.barrier();
-          m5_encode_argmax(
-              s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
-              eng->argmax_out_buf, 0u, B, eng->vocab_size);
+          if (gpu_sample) {
+            eng->sample_arena->reset_scratch();
+            GpuSampleInputs gs_in{};
+            gs_in.logits = OxilArena::wrap(
+                eng->logits_buf, 0u, std::uint64_t(B) * eng->vocab_size * sizeof(float));
+            gs_in.num_rows = B;
+            gs_in.vocab_size = eng->vocab_size;
+            gs_in.logits_stride = eng->vocab_size;
+            gs_in.logits_dtype = kGpuSampleDtypeF32;
+            gs_in.rows = sample_rows;
+            GpuSampleOutputs gs_out{
+                eng->sample_arena->shared_ref(0u, std::uint64_t(B) * sizeof(std::uint32_t)),
+                eng->sample_arena->shared_ref(256u, std::uint64_t(B) * sizeof(std::uint32_t))};
+            sample_out->skipped_large_passes =
+                encode_gpu_sampling(s, *eng->sample_arena, 512u, gs_in, gs_out);
+          } else {
+            m5_encode_argmax(
+                s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
+                eng->argmax_out_buf, 0u, B, eng->vocab_size);
+          }
         }
       }
 
       s.commit_and_wait();
+      if (eng->hyprex_aux_stream) eng->hyprex_aux_stream->wait_and_check_committed();
     }
 
-    const auto* fh_ptr = static_cast<const std::uint8_t*>(sc.contents) + L.final_h;
     const std::size_t row_bytes = std::size_t(eng->dim) * 2u;
+    std::vector<std::uint8_t> final_h_copy(std::size_t(B) * row_bytes);
+    std::memcpy(
+        final_h_copy.data(),
+        static_cast<const std::uint8_t*>(sc.contents) + L.final_h,
+        final_h_copy.size());
+
+    // Keep MTP KV caches synced across transient `B = 2..4` non-speculative `L = 1` steps so
+    // a brief `B >= 3` burst never permanently disables MTP for subsequent `B = 1..2` steps!
+    if (eng->mtp.enabled && B <= 4u) {
+      const std::uint32_t prev_active = eng->active_slot_id;
+      for (std::uint32_t r = 0u; r < B; ++r) {
+        auto& sl = *bslots[r];
+        if (sl.kv_pos == 0u || sl.mtp_kv_pos + 1u != sl.kv_pos) continue;
+        eng->active_slot_id = slot_ids[r];
+        eng->ensure_slot_kv_capacity(sl, sl.mtp_kv_pos + 4u, true);
+        M5ScratchLayout L_mtp{};
+        m5_ensure_exact_scratch(*eng, 1u, sl.mtp_kv_pos + 1u, L_mtp);
+        m5_fill_cpu_embeds(
+            *eng, &tokens[r], 1u, 0u, nullptr, nullptr, 0u, 1u,
+            static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L_mtp.ws3);
+        s.begin();
+        eng->sync_residency_and_attach_mtp(s);
+        m5_encode_mtp_layer(
+            s, psos, *eng, eng->scratch_buf, L_mtp.ws3, sl.saved_hidden_buf, 0u,
+            sl.mtp_work_hidden, 0u, L_mtp, 1u, sl.mtp_kv_pos);
+        s.commit_and_wait();
+        sl.mtp_kv_pos += 1u;
+      }
+      eng->active_slot_id = prev_active;
+    }
+
     for (std::uint32_t r = 0u; r < B; ++r) {
-      std::memcpy(bslots[r]->last_hidden_buf.contents, fh_ptr + std::size_t(r) * row_bytes, row_bytes);
-      std::memcpy(bslots[r]->saved_hidden_buf.contents, fh_ptr + std::size_t(r) * row_bytes, row_bytes);
+      const auto* rh = final_h_copy.data() + std::size_t(r) * row_bytes;
+      std::memcpy(bslots[r]->last_hidden_buf.contents, rh, row_bytes);
+      std::memcpy(bslots[r]->saved_hidden_buf.contents, rh, row_bytes);
       bslots[r]->kv_pos += 1u;
       bslots[r]->last_spec_len = 0u;
       bslots[r]->mtp_step0_synced = false;
     }
 
     rust::Vec<std::uint32_t> argmax_out;
+    if (gpu_sample) {
+      const auto* stoks = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(0u));
+      const auto* saccs = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(256u));
+      sample_out->tokens.clear();
+      sample_out->accepted.clear();
+      sample_out->tokens.reserve(B);
+      sample_out->accepted.reserve(B);
+      sample_out->used_metal4 = eng->stream->using_metal4();
+      for (std::uint32_t r = 0u; r < B; ++r) {
+        sample_out->tokens.push_back(stoks[r]);
+        sample_out->accepted.push_back(saccs[r]);
+      }
+      return argmax_out;
+    }
     argmax_out.reserve(B);
     const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
     for (std::uint32_t r = 0u; r < B; ++r) {
@@ -584,6 +622,43 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
     }
     return argmax_out;
   }
+}
+
+rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens,
+    bool copy_logits,
+    rust::Slice<float> out_logits) {
+  return m5_forward_batch_core(
+      handle, slot_ids, tokens, copy_logits, out_logits, nullptr, nullptr);
+}
+
+GpuSampleEvalOut oxil_metal_m5_forward_batch_sampled(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens,
+    rust::Slice<const GpuSampleRowDescFfi> sample_rows) {
+  if (sample_rows.size() != slot_ids.size()) {
+    throw std::runtime_error("oxil-metal m5: forward_batch_sampled row count mismatch");
+  }
+  std::vector<GpuSampleRowDesc> host_rows(sample_rows.size());
+  for (std::size_t r = 0u; r < sample_rows.size(); ++r) {
+    const auto& s = sample_rows[r];
+    auto& d = host_rows[r];
+    d.temperature = s.temperature; d.top_p = s.top_p; d.min_p = s.min_p; d.top_k = s.top_k;
+    d.repetition_penalty = s.repetition_penalty; d.frequency_penalty = s.frequency_penalty;
+    d.presence_penalty = s.presence_penalty; d.u_draw = s.u_draw; d.u_accept = s.u_accept;
+    d.draft_child_id = s.draft_child_id; d.row_flags = s.row_flags; d.lane_id = s.lane_id;
+    d.lane_row_first = s.lane_row_first; d.ancestors_mask = s.ancestors_mask;
+    d.mask_row_idx = s.mask_row_idx;
+    for (int i = 0; i < 4; ++i) d.exclude_eos[i] = s.exclude_eos[i];
+  }
+  GpuSampleEvalOut out{};
+  rust::Slice<float> empty_logits;
+  (void)m5_forward_batch_core(
+      handle, slot_ids, tokens, false, empty_logits, host_rows.data(), &out);
+  return out;
 }
 
 float oxil_metal_m5_verify_batch_kernels() {

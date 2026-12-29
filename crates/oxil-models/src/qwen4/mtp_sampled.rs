@@ -14,7 +14,9 @@ use crate::qwen4::direct_scratch::DecodeScratchGuard;
 use crate::qwen4::direct_spec_ops::{VerifyBackendState, sync_direct_qwen4};
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::mtp::{MtpDraftModel, to_i32};
-use crate::qwen4::mtp_decode::{MtpDecodeStats, SpecDecodeOutcome, build_mtp_stats};
+use crate::qwen4::mtp_decode::{
+    MtpDecodeStats, SpecDecodeOutcome, build_mtp_stats, verify_mtp_single_direct_or_mlx,
+};
 
 /// Stochastic sampling controls for lossless speculative `Lightning MTP` decoding.
 #[derive(Debug, Clone, Copy)]
@@ -573,19 +575,16 @@ impl MtpDraftModel {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
                 let tv = Instant::now();
-                sync_direct_qwen4()?;
-                scratch.invalidate_qwen4();
-                let (logits, h_out, _) =
-                    model.forward_verify_batch_logits(backend, &[cur_tok], target_cache)?;
-                let dists = SparseDist::from_tensor_rows_penalized(
+                let (next_tok, h_out) = verify_mtp_single_direct_or_mlx(
+                    model,
                     backend,
-                    &logits,
-                    1,
-                    cfg,
+                    cur_tok,
+                    target_cache,
+                    Some(cfg),
+                    Some(&mut rng),
                     seen_tokens.as_ref(),
-                    &[],
+                    &mut scratch,
                 )?;
-                let next_tok = TokenId(dists[0].sample(&mut rng));
                 verify_secs += tv.elapsed().as_secs_f64();
                 let tc = Instant::now();
                 let mtp_out = self.forward_hidden_step(

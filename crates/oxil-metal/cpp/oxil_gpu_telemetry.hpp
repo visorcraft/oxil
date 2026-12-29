@@ -16,7 +16,7 @@ struct GpuQueueStatsRaw;
 enum class M4WaitOutcome : std::uint8_t {
   Signaled,  // the stream's MTLSharedEvent reached the target value
   Failed,    // the commit feedback handler reported a GPU error for this generation
-  TimedOut,  // `OXIL_M4_WAIT_TIMEOUT_SECS` elapsed without either of the above
+  TimedOut,  // the wait/abandon threshold elapsed without either of the above
 };
 
 // Lock-free Metal 4 GPU queue-wait / stall telemetry. Updated only at the single patient wait
@@ -35,6 +35,9 @@ struct GpuQueueTelemetry {
   std::atomic<std::uint64_t> timeout_cap_secs{0};
   std::atomic<bool> stall_active{false};
   std::atomic<std::int64_t> stall_since_ns{0};
+  // Process-wide fail-fast poison: stays `true` for the rest of the process after the first
+  // confirmed GPU-wait timeout. `/health`'s `gpu_wait_stalled` reads `stall_active || poisoned`.
+  std::atomic<bool> poisoned{false};
 };
 
 // C++17 inline function-local static: one instance shared by every translation unit.
@@ -43,8 +46,11 @@ inline GpuQueueTelemetry& gpu_queue_telemetry() noexcept {
   return telemetry;
 }
 
-// Wait (seconds) at which the patient wait emits `[oxil-metal] warn: Metal 4 GPU wait > 30s`.
-inline constexpr std::uint64_t kM4StallWarnSecs = 30ULL;
+// Default wait/abandon threshold (seconds): the wait that crosses this threshold fails the request
+// at the server boundary, quarantines the submission, and demotes new work to Metal 3.
+// 60 s gives base 7/8-core M1 Macs plenty of headroom for large cold-prefill commits while still
+// failing fast well before an indefinite driver hang (`--m4-wait-timeout-secs` overrides down to 1 s).
+inline constexpr std::uint64_t kM4StallWarnSecs = 60ULL;
 
 inline std::int64_t gpu_wait_now_ns() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -52,8 +58,8 @@ inline std::int64_t gpu_wait_now_ns() noexcept {
       .count();
 }
 
-// A wait crossed the 30 s warning threshold: bump `stalls_total` and arm the live
-// `stall_active` / `stall_secs` gauge that `/health` reports while the thread stays blocked.
+// A wait is about to be abandoned at the threshold: bump `stalls_total` and arm the live
+// `stall_active` / `stall_secs` gauge that `/health` reports while the wait is still blocked.
 inline void gpu_queue_note_stall_begin() noexcept {
   auto& t = gpu_queue_telemetry();
   t.stalls_total.fetch_add(1, std::memory_order_relaxed);
@@ -62,7 +68,7 @@ inline void gpu_queue_note_stall_begin() noexcept {
 }
 
 // End of one Metal 4 completion wait (`waited_secs` is 0 for an already-signalled event).
-// `cap_secs` mirrors `OXIL_M4_WAIT_TIMEOUT_SECS` so `/health` reports the effective cap.
+// `cap_secs` mirrors the effective wait/abandon threshold so `/health` reports it.
 inline void gpu_queue_note_wait_end(
     std::uint64_t waited_secs,
     std::uint64_t cap_secs,
@@ -109,10 +115,69 @@ inline void gpu_queue_note_recovery() noexcept {
   gpu_queue_telemetry().recoveries.fetch_add(1, std::memory_order_relaxed);
 }
 
+// First confirmed GPU wait timeout: poison the process for its remaining lifetime. `gpu_stalled`
+// on `/health` stays `true` while poisoned (see `oxil_metal_gpu_queue_stats`).
+inline void gpu_queue_note_poisoned() noexcept {
+  auto& t = gpu_queue_telemetry();
+  if (t.stall_since_ns.load(std::memory_order_relaxed) == 0) {
+    t.stall_since_ns.store(gpu_wait_now_ns(), std::memory_order_relaxed);
+  }
+  t.poisoned.store(true, std::memory_order_release);
+}
+
+// Test-only reset so unit tests can verify the no-poison control path in the same process.
+inline void gpu_queue_reset_poison_for_test() noexcept {
+  auto& t = gpu_queue_telemetry();
+  t.poisoned.store(false, std::memory_order_release);
+  t.stall_active.store(false, std::memory_order_release);
+  t.stall_since_ns.store(0, std::memory_order_relaxed);
+}
+
+// Effective Metal 4 wait/abandon threshold (seconds): `oxil_metal_set_m4_wait_timeout_secs` wins,
+// else `OXIL_M4_WAIT_TIMEOUT_SECS`, else `kM4StallWarnSecs` (30), clamped to `1..600`.
+std::uint64_t gpu_m4_wait_timeout_secs() noexcept;
+
+// Process-wide fail-fast poison flag (set on the first confirmed GPU-wait timeout).
+bool oxil_metal_m4_poisoned();
+// Effective Metal 4 wait/abandon threshold in seconds (drives `/health.gpu_wait_timeout_secs`).
+std::uint64_t oxil_metal_m4_wait_timeout_secs();
+// Config field setter: overrides the env/default threshold (clamped to `1..600` seconds).
+void oxil_metal_set_m4_wait_timeout_secs(std::uint64_t secs);
+// Whether the stalled submission's `MTLSharedEvent` reached its target value (`true` when no
+// stall is recorded). Tap quarantine holds backing buffers until this returns `true`.
+bool oxil_metal_m4_stall_event_signaled();
+
+// Thread-local typed error classification, set immediately before the timeout throw in
+// `wait_and_check_committed` so the Rust `MetalError` conversion does not depend on string parsing.
+// `g_oxil_error_kind == 1` means `GpuWaitTimeout` with `g_oxil_error_secs` elapsed.
+inline thread_local std::uint32_t g_oxil_error_kind = 0;
+inline thread_local std::uint64_t g_oxil_error_secs = 0;
+
+inline void oxil_error_note_gpu_wait_timeout(std::uint64_t secs) noexcept {
+  g_oxil_error_kind = 1;
+  g_oxil_error_secs = secs;
+}
+
+inline std::uint32_t oxil_metal_take_error_kind() noexcept {
+  const std::uint32_t kind = g_oxil_error_kind;
+  g_oxil_error_kind = 0;
+  return kind;
+}
+
+inline std::uint64_t oxil_metal_take_error_secs() noexcept {
+  const std::uint64_t secs = g_oxil_error_secs;
+  g_oxil_error_secs = 0;
+  return secs;
+}
+
+// Test hooks used by `oxil-metal` lib unit tests (see `src/fail_fast.rs`).
+void oxil_metal_test_set_m4_poisoned(bool poisoned);
+bool oxil_metal_test_stream_uses_metal4(bool prefer_metal4);
+
 #ifdef __OBJC__
-// Patient Metal 4 completion wait (1 s poll cadence, `OXIL_M4_WAIT_TIMEOUT_SECS` cap). Keeps the
-// exact 30 s `[oxil-metal] warn: Metal 4 GPU wait > 30s; waiting up to %ds` log line and records
-// the wait in `gpu_queue_telemetry()`.
+// Patient Metal 4 completion wait (1 s poll cadence, effective threshold cap). Emits one
+// `[oxil-metal] warn:` line when the wait crosses the threshold and records the wait in
+// `gpu_queue_telemetry()`.
 M4WaitOutcome wait_m4_event_tracked(
     id<MTLSharedEvent> ev,
     std::uint64_t target,

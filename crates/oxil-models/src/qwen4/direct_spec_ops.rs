@@ -25,6 +25,7 @@ use crate::qwen4::spec_tree::{SpecTreePlan, gather_tree_seq_3d, verify_greedy_tr
 use crate::qwen4::spec_tree_builder::AdaptiveSpecTree;
 use crate::qwen4::spec_tree_stochastic::{verify_greedy_tree_observed, verify_stochastic_tree};
 use crate::qwen4::spec_verify::VerifyState;
+use crate::qwen4::tap_quarantine::QuarantinedTensor;
 
 /// Owned or scratch-backed tap buffer carried between verify/commit and the next `DFlash2` step.
 pub(super) enum PendingTaps {
@@ -38,7 +39,9 @@ pub(super) enum PendingTaps {
         /// Dropped FIRST (declaration order) so any async Metal 3/4 commit CB drains BEFORE
         /// `tensor` returns its backing `MTLBuffer` to MLX's pool on early `Err` / unwind!
         sync_guard: DirectCommitSyncGuard,
-        tensor: Tensor,
+        /// Quarantined: while the Metal 4 queue is poisoned the backing `MTLBuffer` is parked for
+        /// the process lifetime until the stalled submission's shared event signals.
+        tensor: QuarantinedTensor,
         raw: RawBuf,
         is_f16: bool,
         n_ctx: usize,
@@ -47,7 +50,13 @@ pub(super) enum PendingTaps {
 
 /// Drains any pending asynchronous Direct Metal commit CB before MLX accesses caches or taps.
 pub(super) fn sync_direct_qwen4() -> Result<(), ModelError> {
-    oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))
+    // Fail fast while poisoned: the dead submission may still own every direct buffer.
+    if oxil_metal::m4_poisoned() {
+        return Err(ModelError::GpuStall {
+            secs: oxil_metal::m4_wait_timeout_secs(),
+        });
+    }
+    oxil_metal::qwen4_sync().map_err(ModelError::from)
 }
 
 /// RAII guard ensuring any in-flight async Direct Metal commit CB drains on early error exit.
@@ -55,6 +64,10 @@ pub(super) struct DirectCommitSyncGuard;
 
 impl Drop for DirectCommitSyncGuard {
     fn drop(&mut self) {
+        // Lifetime law: a poisoned stream never re-enters the GPU wait on unwind.
+        if oxil_metal::m4_poisoned() {
+            return;
+        }
         let _ = oxil_metal::qwen4_sync();
     }
 }
@@ -73,6 +86,9 @@ impl PendingTaps {
                 .ok_or_else(|| ModelError::InvalidShape("missing scratch taps tensor".into())),
             Self::OwnedDirect { tensor, n_ctx, .. } => {
                 sync_direct_qwen4()?;
+                let Some(tensor) = tensor.into_inner() else {
+                    return Err(ModelError::InvalidShape("missing owned taps tensor".into()));
+                };
                 if tensor.shape().get(1).copied().unwrap_or(0) == n_ctx {
                     Ok(tensor)
                 } else {
@@ -637,7 +653,7 @@ pub(super) fn commit_block_direct_or_mlx(
                         n_ctx,
                     } => PendingTaps::OwnedDirect {
                         sync_guard: DirectCommitSyncGuard,
-                        tensor,
+                        tensor: QuarantinedTensor::new(tensor),
                         raw,
                         is_f16,
                         n_ctx,
@@ -725,7 +741,7 @@ pub(super) fn verify_single_direct_or_mlx(
             )?
             .map(|(tensor, raw, is_f16, n_ctx)| PendingTaps::OwnedDirect {
                 sync_guard: DirectCommitSyncGuard,
-                tensor,
+                tensor: QuarantinedTensor::new(tensor),
                 raw,
                 is_f16,
                 n_ctx,

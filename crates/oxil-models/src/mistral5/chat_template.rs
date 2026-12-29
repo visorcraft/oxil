@@ -1,6 +1,9 @@
 //! Mistral v15 chat template (`[MODEL_SETTINGS]`, `[INST]`, `[THINK]`, `[TOOL_CALLS]`, `[ARGS]`)
 //! and response parsers for Mistral 5 (`NemoChonk`).
 
+#[path = "chat_template_repair.rs"]
+mod repair;
+
 use oxil_backend::TokenId;
 
 use crate::chat_template::{ChatMessage, ChatRole, ReasoningEffort};
@@ -368,18 +371,25 @@ pub fn parse_mistral5_completion(
         let valid_name = !name.is_empty() && has_declared_tool(declared_tools, name);
         let mut stream =
             serde_json::Deserializer::from_str(json_slice).into_iter::<serde_json::Value>();
-        if valid_name
+        let parsed_args = if valid_name
             && let Some(Ok(val)) = stream.next()
             && val.is_object()
         {
             let json_end = stream.byte_offset();
-            let consumed = trimmed_lead + json_end;
             let raw_json = json_slice[..json_end].trim_end();
             let arguments_json = if raw_json.is_empty() {
                 serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned())
             } else {
                 raw_json.to_owned()
             };
+            Some((val, json_end, arguments_json))
+        } else if valid_name && explicit_tc {
+            repair::try_repair_m5_tool_args(json_slice)
+        } else {
+            None
+        };
+        if let Some((val, json_end, arguments_json)) = parsed_args {
+            let consumed = trimmed_lead + json_end;
             let call_idx = calls.len();
             calls.push(ParsedToolCall {
                 id: format!("call_oxil_m5_{call_idx}"),

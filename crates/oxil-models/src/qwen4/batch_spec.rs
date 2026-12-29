@@ -55,12 +55,31 @@ pub fn plan_qwen4_batch_spec_lens(
         9..=16 => 2.min(max_blk),
         _ => 1,
     };
+    let min_ema = match b {
+        1..=2 => BATCH_SPEC_MIN_ACCEPT_EMA,
+        3..=4 => 1.85,
+        _ => 2.20,
+    };
     let mut lens = vec![1usize; b];
     if b <= 16 {
         for (i, ln) in lanes.iter().enumerate() {
-            if ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= BATCH_SPEC_MIN_ACCEPT_EMA
-            {
-                lens[i] = base_cap.min(ln.remaining_tokens).max(1);
+            if ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= min_ema {
+                let eff_cap = if b <= 2 {
+                    if ln.accept_ema < 2.2 {
+                        base_cap.min(4)
+                    } else if ln.accept_ema < 3.5 {
+                        base_cap.min(6)
+                    } else if ln.accept_ema < 5.5 {
+                        base_cap.min(8)
+                    } else {
+                        base_cap
+                    }
+                } else if (3..=4).contains(&b) && ln.accept_ema < 2.6 {
+                    base_cap.min(4)
+                } else {
+                    base_cap
+                };
+                lens[i] = eff_cap.min(ln.remaining_tokens).max(1);
             }
         }
     } else {
@@ -68,9 +87,7 @@ pub fn plan_qwen4_batch_spec_lens(
         let mut ranked: Vec<(usize, f32)> = lanes
             .iter()
             .enumerate()
-            .filter(|(_, ln)| {
-                ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= BATCH_SPEC_MIN_ACCEPT_EMA
-            })
+            .filter(|(_, ln)| ln.eligible && ln.remaining_tokens > 1 && ln.accept_ema >= min_ema)
             .map(|(i, ln)| (i, ln.accept_ema))
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -261,7 +278,7 @@ impl Qwen4MoeModel {
             mask_words_per_row,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
         for (i, cache) in caches.iter_mut().enumerate() {
             self.commit_direct_metadata(cache, &[tokens[i]], &[0]);
@@ -382,7 +399,7 @@ impl Qwen4MoeModel {
             mask_words_per_row,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
 
         for (i, cache) in cache_refs.iter_mut().enumerate() {
@@ -457,7 +474,7 @@ impl Qwen4MoeModel {
             prefer_metal4_queue(),
             sync_wait,
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
 
         for (i, cache) in caches.iter_mut().enumerate() {
             if !state.lane_in_place[i] {
@@ -658,7 +675,7 @@ impl DFlash2DraftModel {
             plan.vocab_size,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
 
         let mut out = Vec::with_capacity(b);
         for (i, ln) in lanes.iter().enumerate() {
@@ -722,70 +739,5 @@ impl DFlash2DraftModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk(eligible: bool, accept_ema: f32, remaining_tokens: usize) -> BatchSpecLaneBudgetInput {
-        BatchSpecLaneBudgetInput {
-            eligible,
-            accept_ema,
-            remaining_tokens,
-        }
-    }
-
-    #[test]
-    fn budget_planner_respects_all_tiers_and_hard_32_row_cap() {
-        assert_eq!(
-            plan_qwen4_batch_spec_lens(&[mk(true, 4.0, 64); 2], 16),
-            vec![16, 16]
-        );
-        assert_eq!(
-            plan_qwen4_batch_spec_lens(&[mk(true, 4.0, 64); 2], 8),
-            vec![8, 8]
-        );
-        assert_eq!(
-            plan_qwen4_batch_spec_lens(&[mk(true, 3.5, 64); 4], 8),
-            vec![8; 4]
-        );
-        assert_eq!(
-            plan_qwen4_batch_spec_lens(&[mk(true, 3.0, 64); 8], 8),
-            vec![4; 8]
-        );
-        assert_eq!(
-            plan_qwen4_batch_spec_lens(&[mk(true, 2.5, 64); 16], 8),
-            vec![2; 16]
-        );
-        let lanes20: Vec<_> = (0u16..20)
-            .map(|i| mk(true, 1.5 + f32::from(i) * 0.1, 64))
-            .collect();
-        let p20 = plan_qwen4_batch_spec_lens(&lanes20, 8);
-        assert_eq!(p20.iter().sum::<usize>(), 32);
-        assert_eq!(p20.iter().filter(|&&l| l == 2).count(), 12);
-        assert!(p20[8..].iter().all(|&l| l == 2));
-        assert_eq!(
-            plan_qwen4_batch_spec_lens(&[mk(true, 5.0, 64); 32], 8),
-            vec![1; 32]
-        );
-    }
-
-    #[test]
-    fn budget_planner_throttles_low_ema_ineligible_and_last_token_lanes() {
-        let lanes = [
-            mk(true, 4.0, 64),
-            mk(true, 1.1, 64),
-            mk(false, 4.0, 64),
-            mk(true, 4.0, 1),
-        ];
-        assert_eq!(plan_qwen4_batch_spec_lens(&lanes, 8), vec![8, 1, 1, 1]);
-    }
-
-    #[test]
-    fn budget_planner_invariant_holds_for_every_batch_size_1_to_32() {
-        for b in 1..=32 {
-            let plan = plan_qwen4_batch_spec_lens(&vec![mk(true, 3.0, 128); b], 16);
-            assert_eq!(plan.len(), b);
-            assert!(plan.iter().sum::<usize>() <= QWEN4_BATCH_SPEC_MAX_ROWS);
-            assert!(plan.iter().all(|&l| (1..=16).contains(&l)));
-        }
-    }
-}
+#[path = "batch_spec_tests.rs"]
+mod tests;

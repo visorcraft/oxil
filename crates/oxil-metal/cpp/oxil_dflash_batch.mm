@@ -190,10 +190,10 @@ struct DFlashBatchRuntime {
   OxilCommandStream& ensure_stream(bool prefer_metal4) {
     auto& ctx = OxilContext::instance();
     if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set) {
-      if (!stream_m4) stream_m4 = std::make_unique<OxilCommandStream>(true, false);
+      if (!stream_m4) stream_m4 = std::make_unique<OxilCommandStream>(true, false, 1);
       return *stream_m4;
     }
-    if (!stream_m3) stream_m3 = std::make_unique<OxilCommandStream>(false);
+    if (!stream_m3) stream_m3 = std::make_unique<OxilCommandStream>(false, true, 1);
     return *stream_m3;
   }
 

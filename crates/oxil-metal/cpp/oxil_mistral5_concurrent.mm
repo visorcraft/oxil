@@ -73,14 +73,23 @@ void m5_encode_gdp_and_moe_concurrent(
       T, e.moe_num_experts, e.moe_top_k, e.moe_bias_on_score ? 1u : 0u, e.moe_routed_scale, 0u};
 
   // Wave 1: 6 GDP projections + MoE router gate + MoE down projection (all read norm1/norm2).
-  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wq, sc, L.ws0, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wk, sc, L.ws1, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wv, sc, L.ws2, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_wo_gate, sc, L.ws3, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_w_decay, sc, L.ws4, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm1, b.gdp_w_beta, sc, L.ws5, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm2, b.moe_gate, sc, L.mws_gate, T, false, true, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm2, b.moe_down, sc, L.mws_lat, T, false, false, e.relu2_clamp);
+  const bool use_xt =
+      (T == 4u && e.ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil &&
+       b.gdp_wq.format == kM5GpuLinearGgml);
+  id<MTLBuffer> xt_buf = use_xt ? e.ggml_tile_w_buf : nil;
+  if (use_xt) {
+    m5_encode_ggml_transpose_x4(s, psos, sc, L.norm1, xt_buf, 0u, e.dim);
+    m5_encode_ggml_transpose_x4(s, psos, sc, L.norm2, xt_buf, 65536u, e.dim);
+    s.barrier();
+  }
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, b.gdp_wq, sc, L.ws0, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, b.gdp_wk, sc, L.ws1, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, b.gdp_wv, sc, L.ws2, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, b.gdp_wo_gate, sc, L.ws3, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, b.gdp_w_decay, sc, L.ws4, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, b.gdp_w_beta, sc, L.ws5, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm2, xt_buf, 65536u, b.moe_gate, sc, L.mws_gate, T, false, true, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm2, xt_buf, 65536u, b.moe_down, sc, L.mws_lat, T, false, false, e.relu2_clamp);
   s.barrier();
 
   // Wave 2: GDP prep (133 TGs) + MoE router (T TGs).
@@ -129,7 +138,14 @@ void m5_encode_gdp_and_moe_concurrent(
   s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
   s.barrier();
 
-  // Wave 3: GDP recurrence H=3 (96 TGs) + (T>=2 ? bucket_compact : moe_w1).
+  // Wave 3: GDP recurrence H=3 (96 TGs) + (use_dedup ? bucket_compact : moe_w1).
+  // For GGML (`expert_format == 4`), direct half-SIMD `w1` (`128 rows/TG, TG=256`) + `w2_par`
+  // (`32 rows/TG, TG=256`) beats `bucket_compact` + `dedup` at `T <= 4` AND hides `gdp_recur_h3`!
+  const bool is_ggml_moe = (b.expert_format == kM5ExpertGgml);
+  const bool use_dedup = (T >= 2u && !is_ggml_moe);
+  const std::uint32_t w1_rtg = is_ggml_moe ? 128u : 32u;
+  const std::uint32_t w2_rtg = is_ggml_moe ? 32u : 8u;
+  const std::uint32_t moe_tg = is_ggml_moe ? 256u : 128u;
   M5GdpParamsHost gp_rec = gp_prep;
   gp_rec.save_step_states = 0u;  // Speculative commit replays tiny (k,v,g,beta) on GPU!
   s.set_pipeline(psos.gdp_recur_h3);
@@ -144,7 +160,7 @@ void m5_encode_gdp_and_moe_concurrent(
   s.set_bytes(&gp_rec, sizeof(gp_rec), 8u);
   s.dispatch(MTLSizeMake(4u, e.gdp_heads, 1u), MTLSizeMake(128u, 1u, 1u));
 
-  if (T >= 2u) {
+  if (use_dedup) {
     s.set_pipeline(psos.moe_bucket_compact);
     s.set_buffer(mk_buf(sc, L.mws_ids), 0u);
     s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
@@ -160,11 +176,11 @@ void m5_encode_gdp_and_moe_concurrent(
     s.set_buffer(mk_buf(b.expert_ptrs_buf), 2u);
     s.set_buffer(mk_buf(sc, L.mws_mid), 3u);
     s.set_bytes(&mp, sizeof(mp), 4u);
-    s.dispatch(MTLSizeMake((e.moe_inter_dim + 31u) / 32u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((e.moe_inter_dim + w1_rtg - 1u) / w1_rtg, e.moe_top_k, T), MTLSizeMake(moe_tg, 1u, 1u));
   }
   s.barrier();
 
-  // Wave 4: GDP gated RMSNorm (24 TGs) + (T>=2 ? moe_w1_dedup : moe_w2).
+  // Wave 4: GDP gated RMSNorm (24 TGs) + (use_dedup ? moe_w1_dedup : moe_w2_par).
   s.set_pipeline(psos.gdp_gated_rmsnorm);
   s.set_buffer(mk_buf(sc, L.ws11), 0u);
   s.set_buffer(mk_buf(sc, L.ws3), 1u);
@@ -173,7 +189,7 @@ void m5_encode_gdp_and_moe_concurrent(
   s.set_bytes(&gp_rec, sizeof(gp_rec), 4u);
   s.dispatch(MTLSizeMake(e.gdp_heads, T, 1u), MTLSizeMake(64u, 1u, 1u));
 
-  if (T >= 2u) {
+  if (use_dedup) {
     s.set_pipeline(m5_moe_psos(psos, b.expert_format, b.fitq_w1_code, b.fitq_w2_code).w1_dedup);
     s.set_buffer(mk_buf(sc, L.mws_lat), 0u);
     s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
@@ -191,13 +207,13 @@ void m5_encode_gdp_and_moe_concurrent(
     s.set_buffer(mk_buf(b.expert_ptrs_buf), 3u);
     s.set_buffer(mk_buf(sc, L.mws_slot_out), 4u);
     s.set_bytes(&mp, sizeof(mp), 5u);
-    s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake((e.moe_latent_dim + w2_rtg - 1u) / w2_rtg, e.moe_top_k, T), MTLSizeMake(moe_tg, 1u, 1u));
   }
   s.barrier();
 
-  // Wave 5: GDP output projection `gdp_wo` + (T>=2 ? moe_w2_dedup : moe_w2_reduce_rmsnorm).
+  // Wave 5: GDP output projection `gdp_wo` + (use_dedup ? moe_w2_dedup : moe_w2_reduce_rmsnorm).
   m5_encode_linear(s, psos, sc, L.ws12, b.gdp_wo, sc, L.upd1, T, false, false, e.relu2_clamp);
-  if (T >= 2u) {
+  if (use_dedup) {
     s.set_pipeline(m5_moe_psos(psos, b.expert_format, b.fitq_w1_code, b.fitq_w2_code).w2_dedup);
     s.set_buffer(mk_buf(sc, L.mws_mid), 0u);
     s.set_buffer(mk_buf(sc, L.mws_w), 1u);
@@ -219,7 +235,7 @@ void m5_encode_gdp_and_moe_concurrent(
   }
   s.barrier();
 
-  // Wave 6: Fused mixer `wide_write_read_norm` (-> norm1 = ffn_norm) + (T>=2 ? w2_reduce : moe_up!).
+  // Wave 6: Fused mixer `wide_write_read_norm` (-> norm1 = ffn_norm) + (use_dedup ? w2_reduce : optional XT).
   const M5WideFusedParamsHost wfp{
       T, e.dim, e.num_residuals, 0u, 0u, 0u, e.wide_max_forget, e.norm_eps};
   s.set_pipeline(psos.wide_write_read_norm);
@@ -237,7 +253,7 @@ void m5_encode_gdp_and_moe_concurrent(
   s.set_bytes(&wfp, sizeof(wfp), 11u);
   s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
 
-  if (T >= 2u) {
+  if (use_dedup) {
     struct { std::uint32_t T, top_k, latent_dim; float eps; } rnp{T, e.moe_top_k, e.moe_latent_dim, e.norm_eps};
     s.set_pipeline(psos.moe_w2_reduce_rmsnorm);
     s.set_buffer(mk_buf(sc, L.mws_slot_out), 0u);
@@ -245,16 +261,26 @@ void m5_encode_gdp_and_moe_concurrent(
     s.set_buffer(mk_buf(sc, L.mws_routed_norm), 2u);
     s.set_bytes(&rnp, sizeof(rnp), 3u);
     s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+  } else if (use_xt) {
+    m5_encode_ggml_transpose_x4(s, psos, sc, L.mws_routed_norm, xt_buf, 65536u, e.moe_latent_dim);
   }
   s.barrier();
 
-  // Wave 7: `shared_w1` (-> L.ws1) || `moe_up` (-> free `L.upd1`) CONCURRENT for BOTH T=1 and T>=2!
-  m5_encode_linear(s, psos, sc, L.norm1, b.shared_w1, sc, L.ws1, T, true, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.mws_routed_norm, b.moe_up, sc, L.upd1, T, false, false, e.relu2_clamp);
+  // Wave 7: `shared_w1` (-> L.ws1) || `moe_up` (-> free `L.upd1`) CONCURRENT!
+  if (use_xt) {
+    m5_encode_ggml_transpose_x4(s, psos, sc, L.norm1, xt_buf, 0u, e.dim);
+    s.barrier();
+  }
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, b.shared_w1, sc, L.ws1, T, true, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.mws_routed_norm, xt_buf, 65536u, b.moe_up, sc, L.upd1, T, false, false, e.relu2_clamp);
   s.barrier();
 
   // Wave 8: `shared_w2` (-> L.upd2).
-  m5_encode_linear(s, psos, sc, L.ws1, b.shared_w2, sc, L.upd2, T, false, false, e.relu2_clamp);
+  if (use_xt && b.shared_w2.format == kM5GpuLinearGgml) {
+    m5_encode_ggml_transpose_x4(s, psos, sc, L.ws1, xt_buf, 0u, b.shared_w2.in_dim);
+    s.barrier();
+  }
+  m5_encode_linear_xt(s, psos, sc, L.ws1, xt_buf, 0u, b.shared_w2, sc, L.upd2, T, false, false, e.relu2_clamp);
   s.barrier();
 }
 
@@ -327,8 +353,10 @@ void m5_encode_draft_argmax(
     OxilCommandStream& s, const Mistral5PsoTable& psos, const Mistral5EngineImpl& eng,
     id<MTLBuffer> h_buf, std::size_t h_off, std::size_t out_ids_off = 0u) {
   if (eng.draft_lm_q3_ready) {
+    const std::uint32_t n_blocks =
+        m5_lm_head_argmax_blocks(eng.vocab_size, 1u, eng.argmax_v_buf, eng.argmax_i_buf);
     struct M5LmHeadArgmaxHost { std::uint32_t T, V, K, n_blocks; };
-    const M5LmHeadArgmaxHost lhp{1u, eng.vocab_size, eng.dim, 256u};
+    const M5LmHeadArgmaxHost lhp{1u, eng.vocab_size, eng.dim, n_blocks};
     s.set_pipeline(psos.q3_lm_head_argmax);
     s.set_buffer(mk_buf(h_buf, h_off), 0u);
     s.set_buffer(mk_buf(eng.draft_lm_q3_w), 1u);
@@ -337,10 +365,10 @@ void m5_encode_draft_argmax(
     s.set_buffer(mk_buf(eng.argmax_v_buf), 4u);
     s.set_buffer(mk_buf(eng.argmax_i_buf), 5u);
     s.set_bytes(&lhp, sizeof(lhp), 6u);
-    s.dispatch(MTLSizeMake(256u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+    s.dispatch(MTLSizeMake(n_blocks, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
     struct M5ArgmaxHost { std::uint32_t T, V, n_blocks, pad0; };
-    const M5ArgmaxHost ap{1u, eng.vocab_size, 256u, 0u};
+    const M5ArgmaxHost ap{1u, eng.vocab_size, n_blocks, 0u};
     s.set_pipeline(psos.argmax_s2);
     s.set_buffer(mk_buf(eng.argmax_v_buf), 0u);
     s.set_buffer(mk_buf(eng.argmax_i_buf), 1u);
@@ -481,6 +509,10 @@ void oxil_metal_m5_commit_spec(
     const std::size_t row_bytes = std::size_t(eng->dim) * 2u;
     const std::uint32_t start_i = (eng->mtp.enabled && slot.mtp_step0_synced) ? 1u : 0u;
     const std::uint32_t rem = (eng->mtp.enabled && k > start_i) ? (k - start_i) : 0u;
+
+    if (eng->mtp.enabled) {
+      eng->ensure_slot_kv_capacity(slot, slot.mtp_kv_pos + k + 4u, true);
+    }
 
     M5ScratchLayout L{};
     if (rem > 0u) {

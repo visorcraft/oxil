@@ -55,6 +55,46 @@ kernel void oxil_ggml_dequant_to_bf16(
   }
 }
 
+// Dequantizes rows `[row_start .. row_start + n_rows)` directly into clamped IEEE FP16 (`half4`)
+// for zero-conversion `oxil_m5_f16_gemm_mma` prefill (11-bit mantissa vs 8-bit BF16, 0-ULP!).
+// Grid: {ceil(n_rows / 16), 1, 1}, TG: {128, 1, 1}.
+kernel void oxil_ggml_dequant_to_f16(
+    const device uint8_t* w [[buffer(0)]],
+    device half* out_f16 [[buffer(1)]],
+    constant GgmlDequantTileParams& p [[buffer(2)]],
+    uint tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  OXIL_GGML_SETUP_LUT(p.ggml_type, tid, 128u);
+
+  const uint r_base = tgp * 16u + sg * 4u;
+  if (r_base >= p.n_rows) return;
+  const uint nr = min(4u, p.n_rows - r_base);
+  const ulong row_b = ggml_row_bytes(p.ggml_type, p.K);
+  const uint n_b32 = p.K >> 5u;
+  const uint l = lane & 3u;
+
+  for (uint i = 0u; i < nr; ++i) {
+    const uint local_row = r_base + i;
+    const uint src_row = p.row_start + local_row;
+    const device uint8_t* w_row = w + ulong(src_row) * row_b;
+    device half* dst = out_f16 + ulong(local_row) * ulong(p.K);
+    for (uint b32 = (lane >> 2u); b32 < n_b32; b32 += 8u) {
+      float4 w_lo, w_hi;
+      ggml_decode_8(p.ggml_type, w_row, b32, l, tg_lut, tg_signs, w_lo, w_hi);
+      const uint k0 = b32 * 32u + l * 8u;
+#if !defined(OXIL_GGML_FIXED_TYPE) || OXIL_GGML_FIXED_TYPE == 0 || OXIL_GGML_FIXED_TYPE == 30
+      *reinterpret_cast<device half4*>(dst + k0)      = half4(metal::clamp(w_lo, -65504.0f, 65504.0f));
+      *reinterpret_cast<device half4*>(dst + k0 + 4u) = half4(metal::clamp(w_hi, -65504.0f, 65504.0f));
+#else
+      *reinterpret_cast<device half4*>(dst + k0)      = half4(w_lo);
+      *reinterpret_cast<device half4*>(dst + k0 + 4u) = half4(w_hi);
+#endif
+    }
+  }
+}
+
 struct GgmlScatterColsParams {
   uint T;
   uint n_tile;

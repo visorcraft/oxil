@@ -581,8 +581,8 @@ bool selftest_q4_prefill_gdn_nax(id<MTLDevice> dev) {
   fill_te_gdn_inputs(rng, M, HK, HV, D, q_b, k_b, v_b, g_b, bt_b, st_nax);
   std::memcpy(st_alu.contents, st_nax.contents, HV * D * D * 4u);
 
-  OxilCommandStream st(true, false);
-  if (!st.using_metal4()) return false;
+  OxilCommandStream st(true, false, 1);
+  if (!st.nax_enabled()) return false;
   id<MTLResidencySet> rset = nil;
   try {
     st.begin();
@@ -652,8 +652,8 @@ bool selftest_q4_prefill_moe_nax(id<MTLDevice> dev) {
   fill_te_q4(rng, gu_w, gu_s, gu_b, NE * 2u * NI, H, GS);
   fill_te_q4(rng, dn_w, dn_s, dn_b, NE * H, NI, GS);
 
-  OxilCommandStream st(true, false);
-  if (!st.using_metal4()) return false;
+  OxilCommandStream st(true, false, 1);
+  if (!st.nax_enabled()) return false;
   id<MTLResidencySet> rset = nil;
   try {
     st.begin();
@@ -724,7 +724,7 @@ void run_q4_prefill_nax_selftest_impl() noexcept {
   @autoreleasepool {
     auto& ctx = OxilContext::instance();
     const auto& caps = ctx.caps();
-    if (!caps.has_metal4_nax || !caps.has_metal4_queue || !caps.has_residency_set || q4_prefill_nax_env_disabled()) {
+    if (!caps.has_metal4_nax || q4_prefill_nax_env_disabled()) {
       g_q4_pre_nax_gdn_ok.store(false, std::memory_order_release);
       g_q4_pre_nax_moe_ok.store(false, std::memory_order_release);
       g_q4_pre_nax_done.store(true, std::memory_order_release);
@@ -755,7 +755,7 @@ void run_q4_prefill_nax_selftest_impl() noexcept {
 bool oxil_q4_prefill_nax_gdn_ok() noexcept {
   if (q4_prefill_nax_env_disabled()) return false;
   const auto& caps = OxilContext::instance().caps();
-  if (!caps.has_metal4_nax || !caps.has_metal4_queue || !caps.has_residency_set) return false;
+  if (!caps.has_metal4_nax) return false;
   if (!g_q4_pre_nax_done.load(std::memory_order_acquire)) std::call_once(g_q4_pre_nax_once, run_q4_prefill_nax_selftest_impl);
   return g_q4_pre_nax_gdn_ok.load(std::memory_order_acquire);
 }
@@ -763,7 +763,7 @@ bool oxil_q4_prefill_nax_gdn_ok() noexcept {
 bool oxil_q4_prefill_nax_moe_ok() noexcept {
   if (q4_prefill_nax_env_disabled()) return false;
   const auto& caps = OxilContext::instance().caps();
-  if (!caps.has_metal4_nax || !caps.has_metal4_queue || !caps.has_residency_set) return false;
+  if (!caps.has_metal4_nax) return false;
   if (!g_q4_pre_nax_done.load(std::memory_order_acquire)) std::call_once(g_q4_pre_nax_once, run_q4_prefill_nax_selftest_impl);
   return g_q4_pre_nax_moe_ok.load(std::memory_order_acquire);
 }

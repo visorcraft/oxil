@@ -3,6 +3,7 @@
 #include "qgemm_m3_argmax.hpp"
 #include "qgemm_m3_fast_q4.hpp"
 #include "qgemm_m3_fast_q4_ext.hpp"
+#include "qgemm_m3_fast_q8.hpp"
 #include "qgemm_m3_qmv.hpp"
 #include "qgemm_m3_qmv_m2.hpp"
 
@@ -747,6 +748,7 @@ kernel void oxil_qgemm_mma_wn4(
   hdr += build_qgemm_m3_qmv_m2_source();
   hdr += build_qgemm_m3_fast_q4_source();
   hdr += build_qgemm_m3_fast_q4_ext_source();
+  hdr += build_qgemm_m3_fast_q8_source();
   return hdr;
 }
 

@@ -99,6 +99,7 @@ impl Qwen4MoeModel {
             )));
         }
         if batch_size <= DIRECT_BATCH_MAX_STREAMS
+            && batch_size.saturating_mul(self.config.num_experts_per_tok) <= 256
             && let Some(out) =
                 self.try_forward_batch_direct(backend, stream_ids, tokens, caches, mode)?
         {
@@ -161,7 +162,7 @@ impl Qwen4MoeModel {
             compute_argmax,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         let t4 = prof.then(std::time::Instant::now);
         drop(ple_holder);
 
@@ -248,7 +249,7 @@ impl Qwen4MoeModel {
         plan: &Qwen4PlanDesc,
         caches: &mut [&mut Qwen4Cache],
     ) -> Result<Option<Vec<Qwen4LayerCacheDesc>>, ModelError> {
-        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        oxil_metal::qwen4_sync().map_err(ModelError::from)?;
         let act_f16 = plan.act_is_f16;
         let act_dt = u32::from(act_f16);
         for cache in caches.iter() {

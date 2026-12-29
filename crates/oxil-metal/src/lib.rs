@@ -4,16 +4,22 @@
 pub mod cohere_asr;
 /// Lock-free Metal performance flight recorder and offset-8 parity verification probes.
 pub mod diag;
+mod fail_fast;
 mod ffi;
 mod ffi_asr;
 mod ffi_gpu;
+mod ffi_inkling;
 mod ffi_m5;
+/// HYPREX tiered MoE expert caching FFI for Qwen4 Direct Metal 3/4.
+pub mod ffi_q4_hyprex;
 mod ffi_qgemm;
 /// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).
 pub mod ffi_qwen4_prefill;
 /// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
 pub mod ffi_sampling;
 mod ffi_univ;
+/// Direct Metal Inkling 2 decode attention slice (`OxilCommandStream`, Apple7/8).
+pub mod inkling;
 /// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
 pub mod mistral5;
 /// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).
@@ -25,6 +31,9 @@ pub mod univ;
 
 pub use diag::{
     PerfDiagSnapshot, perf_diag_snapshot, set_m4_feedback_enabled, verify_offset8_parity,
+};
+pub use fail_fast::{
+    m4_poisoned, m4_stall_event_signaled, m4_wait_timeout_secs, set_m4_wait_timeout_secs,
 };
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
@@ -43,12 +52,14 @@ pub enum MetalError {
     /// Metal runtime, shader compilation, or argument validation failure.
     #[error("oxil-metal error: {0}")]
     Runtime(String),
-}
-
-impl From<cxx::Exception> for MetalError {
-    fn from(exc: cxx::Exception) -> Self {
-        Self::Runtime(exc.what().to_owned())
-    }
+    /// A Metal 4 GPU completion wait crossed the fail-fast threshold (default 60 s). The request
+    /// was abandoned at the server boundary, the dead submission quarantined, and new work
+    /// demoted to Metal 3 (`queue_m3_`).
+    #[error("Metal 4 GPU wait timed out after {secs}s")]
+    GpuWaitTimeout {
+        /// Effective wait/abandon threshold in seconds.
+        secs: u64,
+    },
 }
 
 /// Hardware execution tier selected automatically for the current Apple Silicon GPU & macOS SDK.
@@ -190,15 +201,17 @@ pub struct GpuQueueStats {
     pub stalls_total: u64,
     /// Stalls that eventually signalled within the configured wait cap.
     pub stalls_survived: u64,
-    /// Waits that hit the `OXIL_M4_WAIT_TIMEOUT_SECS` cap (default 180 s) and threw.
+    /// Waits that hit the Metal 4 wait/abandon threshold (default 30 s) and threw a typed
+    /// [`MetalError::GpuWaitTimeout`].
     pub wait_timeouts: u64,
-    /// Successful re-initialisations of a poisoned Metal 4 stream (fresh allocators + event).
+    /// Successful re-initialisations of a stream-local poisoned Metal 4 stream (fresh allocators + event).
     pub recoveries: u64,
     /// Metal 4 command buffers committed to the queue whose completion has not been observed yet.
     pub inflight_commits: u64,
-    /// Configured wait cap in seconds (`0` until the first Metal 4 completion wait).
+    /// Configured wait/abandon threshold in seconds (`0` until configured or first wait).
     pub timeout_cap_secs: u64,
-    /// `true` while a Metal 4 wait is currently blocked past the 30 s warning threshold.
+    /// `true` while a Metal 4 wait is blocked past the threshold, and stays `true` while the
+    /// process is poisoned after a confirmed stall (`gpu_stalled` on `/health`).
     pub stall_active: bool,
     /// Seconds the active stall has lasted (`0` when `stall_active` is `false`).
     pub stall_secs: u64,
@@ -776,12 +789,10 @@ mod tests {
     fn v018_apple9_apple10_compile_and_direct_kernel_parity() -> Result<(), MetalError> {
         verify_v018_kernels()
     }
-
     #[test]
     fn v019_coup2_kernel_parity_and_compile() -> Result<(), MetalError> {
         verify_v019_kernels()
     }
-
     #[test]
     fn v021_nax_compile_and_affine_kernel_parity() -> Result<(), MetalError> {
         verify_v021_kernels()

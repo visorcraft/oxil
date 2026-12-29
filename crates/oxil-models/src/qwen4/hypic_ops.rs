@@ -270,7 +270,7 @@ impl Qwen4MoeModel {
             restored += win_ok;
             let is_terminal = win_ok < win.len() || end == prefix_count;
             if is_terminal {
-                self.restore_terminal_prefix_gdn(backend, &win[win_ok - 1], store, cache);
+                self.restore_terminal_prefix_gdn(backend, &win[win_ok - 1], store, cache)?;
             }
             cache.materialize(backend)?;
             if store.has_ssd_tier() && hydrated > 0 {
@@ -287,43 +287,64 @@ impl Qwen4MoeModel {
 
     fn restore_terminal_prefix_gdn(
         &self,
-        _backend: &MlxBackend,
+        backend: &MlxBackend,
         terminal: &PlannedChunk,
         store: &oxil_kv::HypicStore,
         cache: &mut Qwen4Cache,
-    ) {
-        if let Some(snap) = store.get_boundary(&terminal.chain_hash) {
-            let term_entry = store.get_chunk(&snap.terminal_chunk_hash);
-            let ple_idx = self.ple_layer_index();
-            let mut g_idx = 0usize;
-            for (layer_idx, slot) in cache.layers.iter_mut().enumerate() {
-                if let LayerCache::Gdn(gdn) = slot {
-                    if let Some(ov_states) = snap.override_gdn_states.as_ref() {
-                        gdn.recurrent_state = Some(ov_states[g_idx].clone());
-                    } else if let Some(entry) = term_entry {
-                        gdn.recurrent_state = Some(entry.gdn.layers[g_idx].restore_s_end());
-                    }
-                    if let Some(ov_conv) = snap.override_conv_states.as_ref() {
-                        gdn.conv_state = Some(ov_conv[g_idx].clone());
-                    } else if let Some(entry) = term_entry {
-                        gdn.conv_state = Some(entry.gdn.layers[g_idx].conv_state_end.clone());
-                    }
-                    if ple_idx == Some(layer_idx) {
-                        if snap.override_ple_history.is_some() {
-                            gdn.ple_conv_state.clone_from(&snap.override_ple_conv);
-                            if let Some(h) = snap.override_ple_history.as_ref() {
-                                gdn.ple_token_history.clone_from(h);
-                            }
-                        } else if let Some(entry) = term_entry {
-                            gdn.ple_conv_state.clone_from(&entry.gdn.ple_conv_state_end);
-                            gdn.ple_token_history
-                                .clone_from(&entry.gdn.ple_token_history_end);
-                        }
-                    }
-                    g_idx += 1;
+    ) -> Result<(), ModelError> {
+        let Some(snap) = store.get_boundary(&terminal.chain_hash) else {
+            return Ok(());
+        };
+        let term_entry = store.get_chunk(&snap.terminal_chunk_hash);
+        let f16_proto = self
+            .act_is_f16(backend)
+            .then(|| backend.zeros_f16(&[1]))
+            .transpose()?;
+        let cast_act = |t: &Tensor| -> Result<Tensor, ModelError> {
+            match f16_proto.as_ref() {
+                Some(proto) => Ok(backend.cast_like(t, proto)?),
+                None => Ok(t.clone()),
+            }
+        };
+        let ple_idx = self.ple_layer_index();
+        let mut g_idx = 0usize;
+        for (layer_idx, slot) in cache.layers.iter_mut().enumerate() {
+            if let LayerCache::Gdn(gdn) = slot {
+                // `s_end` is persisted in BF16; promote back to FP32 so Direct Metal 3/4
+                // prefill & decode stay active without silently falling back to `libmlx`.
+                if let Some(ov_states) = snap.override_gdn_states.as_ref() {
+                    gdn.recurrent_state = Some(backend.cast_f32(&ov_states[g_idx])?);
+                } else if let Some(entry) = term_entry {
+                    gdn.recurrent_state =
+                        Some(backend.cast_f32(&entry.gdn.layers[g_idx].restore_s_end())?);
                 }
+                if let Some(ov_conv) = snap.override_conv_states.as_ref() {
+                    gdn.conv_state = Some(cast_act(&ov_conv[g_idx])?);
+                } else if let Some(entry) = term_entry {
+                    gdn.conv_state = Some(cast_act(&entry.gdn.layers[g_idx].conv_state_end)?);
+                }
+                if ple_idx == Some(layer_idx) {
+                    if snap.override_ple_history.is_some() {
+                        gdn.ple_conv_state =
+                            snap.override_ple_conv.as_ref().map(cast_act).transpose()?;
+                        if let Some(h) = snap.override_ple_history.as_ref() {
+                            gdn.ple_token_history.clone_from(h);
+                        }
+                    } else if let Some(entry) = term_entry {
+                        gdn.ple_conv_state = entry
+                            .gdn
+                            .ple_conv_state_end
+                            .as_ref()
+                            .map(cast_act)
+                            .transpose()?;
+                        gdn.ple_token_history
+                            .clone_from(&entry.gdn.ple_token_history_end);
+                    }
+                }
+                g_idx += 1;
             }
         }
+        Ok(())
     }
 
     pub(super) fn restore_exact_prefix(
@@ -350,7 +371,7 @@ impl Qwen4MoeModel {
             .filter_map(|p| store.get_chunk(&p.hash).map(|e| (e, None)))
             .collect();
         self.stitch_qsa_entries(backend, cache, &entries)?;
-        self.restore_terminal_prefix_gdn(backend, &plan[prefix_end - 1], store, cache);
+        self.restore_terminal_prefix_gdn(backend, &plan[prefix_end - 1], store, cache)?;
         Ok(prefix_end)
     }
 
@@ -362,21 +383,43 @@ impl Qwen4MoeModel {
         cached_next: &CachedChunkEntry,
         cache: &mut Qwen4Cache,
     ) -> Result<(Tensor, DriftObservation), ModelError> {
-        let step_cap = self.live_prefill_step_tokens(backend).max(seam_tokens);
+        let use_direct = self.direct_prefill_active(backend);
+        let step_cap = if use_direct {
+            self.live_prefill_step_tokens(backend)
+                .min(self.direct_prefill_chunk_cap(backend))
+                .max(seam_tokens)
+        } else {
+            self.live_prefill_step_tokens(backend).max(seam_tokens)
+        };
         let split_at = tokens.len().saturating_sub(step_cap);
         if split_at > 0 {
             let _ = self.run_live_chunked(backend, &tokens[..split_at], cache)?;
         }
         let tail = &tokens[split_at..];
-        let (hidden, live_qsa, _) = self.forward_hidden_capturing(
-            backend,
-            tail,
-            cache,
-            CaptureOptions {
-                seam_tokens: 0,
-                capture_gdn: false,
-            },
-        )?;
+        let cap_opts = CaptureOptions {
+            seam_tokens: 0,
+            capture_gdn: false,
+        };
+        let direct_res = if use_direct {
+            self.try_forward_prefill_direct_capturing(
+                backend,
+                tail,
+                cache,
+                cap_opts,
+                true,
+                &[],
+                crate::qwen4::dflash_config::DFlashTapMode::LayerOutputMean,
+                crate::qwen4::direct_prefill::DirectPrefillHints::for_serving(false, false),
+            )?
+        } else {
+            None
+        };
+        let (hidden, live_qsa) = if let Some((h, qsa, _, _)) = direct_res {
+            (h, qsa)
+        } else {
+            let (h, qsa, _) = self.forward_hidden_capturing(backend, tail, cache, cap_opts)?;
+            (h, qsa)
+        };
         let obs = probe_seam_drift(
             backend,
             &live_qsa,

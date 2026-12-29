@@ -43,6 +43,31 @@ impl Qwen4MoeModel {
         dflash: Option<&DFlash2DraftModel>,
     ) -> Result<f64, ModelError> {
         let t0 = Instant::now();
+        if self.hyprex_active() {
+            // HYPREX tiered experts execute exclusively on Direct Metal 3/4; warm up Direct
+            // decode/verify (`L=1..10`), chunked prefill (`M=4`), DFlash2, and optional ViT.
+            self.warmup_direct_metal_path(backend, kv_mode, mtp, dflash)?;
+            let mut pc = self.new_cache_reserved(backend, kv_mode, 16)?;
+            let _ = self.try_forward_prefill_direct(
+                backend,
+                &[TokenId(1); 4],
+                &mut pc,
+                &[],
+                DFlashTapMode::LayerOutputMean,
+                crate::qwen4::direct_prefill::DirectPrefillHints::for_serving(true, true),
+            )?;
+            drop(pc);
+            if let Some(vt) = self.vision_tower.as_ref() {
+                let merge = vt.config().spatial_merge_size;
+                let n_floats = merge * merge * vt.config().patch_elements();
+                let zeros = vec![0.0f32; n_floats];
+                let enc = vt.encode_patches(backend, &zeros, [1, merge, merge])?;
+                backend.eval(&enc)?;
+            }
+            backend.synchronize()?;
+            backend.clear_cache();
+            return Ok(t0.elapsed().as_secs_f64());
+        }
         let rep_indices = self.representative_layer_indices();
         if rep_indices.is_empty() {
             return Ok(0.0);

@@ -1,7 +1,10 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_mistral5_hyprex.hpp"
 #include "oxil_mistral5_state.hpp"
+#include "oxil_gpu_sampling.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
+#include "oxil-metal/src/ffi_sampling.rs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,10 +24,6 @@ inline BufRef mk_buf(id<MTLBuffer> b, std::size_t off = 0u) {
 
 inline BufRef mk_ref(const M5BufRef& r) {
   return mk_buf(r.buf, r.off);
-}
-
-inline std::size_t align64_exec(std::size_t n) {
-  return (n + 63u) & ~std::size_t(63u);
 }
 
 struct M5WideReadParamsHost {
@@ -51,6 +50,43 @@ struct M5MoeParamsHost {
 
 }  // namespace
 
+void m5_ensure_sample_arena(Mistral5EngineImpl& eng, std::uint32_t num_rows) {
+  const std::uint32_t cap_rows = std::max<std::uint32_t>(num_rows, 4u);
+  const std::uint64_t need_priv = gpu_sampling_scratch_bytes(cap_rows, eng.vocab_size);
+  const std::uint64_t need_sh =
+      512ULL + ((std::uint64_t(cap_rows) * sizeof(GpuSampleRowDesc) + 255ULL) & ~255ULL) + 4096ULL;
+  if (eng.sample_arena && eng.sample_arena->private_capacity() >= need_priv &&
+      eng.sample_arena->shared_capacity() >= need_sh) {
+    return;
+  }
+  if (eng.sample_arena && OxilContext::instance().m4_poisoned()) {
+    OxilContext::instance().retire_owned(std::shared_ptr<OxilArena>(std::move(eng.sample_arena)));
+  }
+  eng.sample_arena =
+      std::make_unique<OxilArena>(OxilContext::instance().device(), need_priv, need_sh);
+#if OXIL_HAS_METAL32_SDK
+  eng.engine_res_dirty = true;
+#endif
+}
+
+static void convert_m5_sample_rows(
+    rust::Slice<const GpuSampleRowDescFfi> src,
+    std::vector<GpuSampleRowDesc>& dst) {
+  dst.resize(src.size());
+  for (std::size_t r = 0u; r < src.size(); ++r) {
+    const auto& s = src[r];
+    auto& d = dst[r];
+    d = GpuSampleRowDesc{};
+    d.temperature = s.temperature; d.top_p = s.top_p; d.min_p = s.min_p; d.top_k = s.top_k;
+    d.repetition_penalty = s.repetition_penalty; d.frequency_penalty = s.frequency_penalty;
+    d.presence_penalty = s.presence_penalty; d.u_draw = s.u_draw; d.u_accept = s.u_accept;
+    d.draft_child_id = s.draft_child_id; d.row_flags = s.row_flags; d.lane_id = s.lane_id;
+    d.lane_row_first = s.lane_row_first; d.ancestors_mask = s.ancestors_mask;
+    d.mask_row_idx = s.mask_row_idx;
+    for (int i = 0; i < 4; ++i) d.exclude_eos[i] = s.exclude_eos[i];
+  }
+}
+
 M5StepOut m5_forward_core(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> tokens,
@@ -63,7 +99,9 @@ M5StepOut m5_forward_core(
     bool save_spec_snapshots,
     bool sync_mtp_prefill,
     bool skip_lm_head,
-    rust::Slice<float> out_logits) {
+    rust::Slice<float> out_logits,
+    const GpuSampleRowDesc* sample_rows = nullptr,
+    GpuSampleEvalOut* sample_out = nullptr) {
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
@@ -139,12 +177,15 @@ M5StepOut m5_forward_core(
     id<MTLBuffer> sc = eng->scratch_buf;
     const bool score_all = (T <= 4u) && (save_spec_snapshots || copy_all_logits);
     const std::uint32_t T_lm = score_all ? T : 1u;
+    const bool gpu_sample = (sample_rows != nullptr && sample_out != nullptr && !skip_lm_head);
+    if (gpu_sample) m5_ensure_sample_arena(*eng, T_lm);
 
     const bool need_logits_buf =
-        (copy_last_logits || copy_all_logits) && !out_logits.empty();
+        gpu_sample || ((copy_last_logits || copy_all_logits) && !out_logits.empty());
     // Sampled MTP verify (`copy_all_logits && save_spec_snapshots`) consumes `out_logits` directly
     // on CPU and never reads `argmax_tokens` -> skip redundant 4.2 MB argmax scan + 2 barriers!
-    const bool skip_argmax = need_logits_buf && copy_all_logits && save_spec_snapshots;
+    const bool skip_argmax =
+        gpu_sample || (need_logits_buf && copy_all_logits && save_spec_snapshots);
 
     for (std::size_t si = 0u; si < eng->stages.size(); ++si) {
       const auto& st = eng->stages[si];
@@ -171,9 +212,40 @@ M5StepOut m5_forward_core(
       }
 
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
+        // Mid-stage CB flush every 20 blocks during long-context prefill keeps each Metal CB well
+        // below macOS's 5s watchdog so `session_exec` can sustain `T=1024` at 131K..262K (0-ULP!).
+        if (!prof && !any_probe && T >= 512u && total_kv >= 65536u &&
+            bi > st.block_begin && ((bi - st.block_begin) % 20u) == 0u) {
+          s.commit_and_wait();
+          s.begin();
+          eng->sync_residency_and_attach_stage(s, si);
+        }
         const auto& b = eng->blocks[bi];
         const bool hypic_active_here =
             eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id;
+        if (!prof && !any_probe && !hypic_active_here && T < 16u &&
+            b.ffn_kind == 2u && b.stream_experts_ondemand && m5_hyprex_async_mode_a_enabled()) {
+          m5_hyprex_run_block_async_mode_a(
+              *eng, s, psos, b, si, &eng->active_slot_id, 1u, L, T, [&](OxilCommandStream& ms) {
+                if (!b.is_dsa) {
+                  m5_encode_gdp_core(
+                      ms, psos, *eng, b, slot.gdp_states[b.gdp_idx],
+                      sc, L.norm1, sc, L.upd1, L, T, save_spec_snapshots);
+                } else {
+                  m5_encode_dsa_core(
+                      ms, psos, *eng,
+                      b.dsa_wq, b.dsa_wk, b.dsa_wv, b.dsa_wo,
+                      b.has_indexer, b.use_sparse,
+                      b.idx_q_ln_w, b.idx_q_ln_b, b.idx_k_ln_w, b.idx_k_ln_b,
+                      b.idx_wq_b, b.idx_wk, b.idx_w_proj,
+                      slot.dsa_caches[b.dsa_idx],
+                      sc, L.norm1, sc, L.upd1, L, T, pos_start);
+                }
+              });
+          m5_encode_wide_write_read_next(
+              s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, T, bi, st);
+          continue;
+        }
         if (!prof && T <= 4u && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
             !hypic_active_here) {
           if (!b.is_dsa) {
@@ -293,74 +365,9 @@ M5StepOut m5_forward_core(
                 L, T);
           }
         } else {
-          // On-demand expert streaming for overflow MXFP4 blocks on 64 GB Mac:
-          // runs router + shared expert on GPU, stages ONLY the unique active top-10 experts (~33 MB),
-          // and resumes Metal 4 execution with ZERO 29+29 GB IOGPU eviction!
-          m5_encode_moe_router_and_shared(
-              s, psos, *eng,
-              b.moe_gate, b.moe_router_bias_f32, b.moe_down,
-              b.shared_w1, b.shared_w2,
-              sc, L.norm1, sc, L.norm2, sc, L.upd2, L, T);
-          s.commit_and_wait();
-          if (any_probe) m5_cal_record_pre_moe(b.block_idx, b.shared_w1.out_dim, *eng, L, T);
-
-          const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
-              static_cast<const std::uint8_t*>(sc.contents) + L.ws9);
-          const std::size_t total_slots = std::size_t(T) * eng->moe_top_k;
-          std::uint8_t seen[512] = {};
-          std::uint32_t uniq[512];
-          std::size_t u_cnt = 0u;
-          for (std::size_t i = 0u; i < total_slots; ++i) {
-            const std::uint32_t eid = topk_ids[i];
-            if (eid < eng->moe_num_experts && !seen[eid]) {
-              seen[eid] = 1u;
-              uniq[u_cnt++] = eid;
-            }
-          }
-          m5_ensure_staged_experts(*eng, u_cnt);
-
-          struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
-          const std::size_t w1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 2u);
-          const std::size_t s1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 32u);
-          const std::size_t w2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 2u);
-          const std::size_t s2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 32u);
-          const std::size_t o_s1 = align64_exec(w1_b);
-          const std::size_t o_w2 = o_s1 + align64_exec(s1_b);
-          const std::size_t o_s2 = o_w2 + align64_exec(w2_b);
-          const std::size_t stride = o_s2 + align64_exec(s2_b);
-          auto* dst_base = static_cast<std::uint8_t*>(eng->staged_experts_buf.contents);
-          const std::uint64_t gpu_base = eng->staged_experts_buf.gpuAddress;
-          auto* eptrs = static_cast<GpuMxfp4*>(eng->staged_eptrs_buf.contents);
-          for (std::size_t ui = 0u; ui < u_cnt; ++ui) {
-            const std::uint32_t eid = uniq[ui];
-            const auto& hloc = b.host_mxfp4_experts[eid];
-            const std::size_t off = ui * stride;
-            auto* dp = dst_base + off;
-            std::memcpy(dp, hloc.w1, w1_b);
-            std::memcpy(dp + o_s1, hloc.s1, s1_b);
-            std::memcpy(dp + o_w2, hloc.w2, w2_b);
-            std::memcpy(dp + o_s2, hloc.s2, s2_b);
-            eptrs[eid] = GpuMxfp4{
-                gpu_base + off,
-                gpu_base + off + o_s1,
-                gpu_base + off + o_w2,
-                gpu_base + off + o_s2,
-            };
-          }
-
-          s.begin();
-          eng->sync_residency_and_attach_stage(s, si);
-          m5_encode_moe_routed_tail(
-              s, psos, *eng,
-              b.moe_up, b.moe_latent_norm,
-              eng->staged_eptrs_buf, 0u, -1, -1, false,
-              sc, L.upd1, L, T);
-          if (any_probe) {
-            s.commit_and_wait();
-            m5_cal_record_post_moe(b.block_idx, b.expert_format, *eng, L, T);
-            s.begin();
-            eng->sync_residency_and_attach_stage(s, si);
-          }
+          const bool hyprex_prefill = (T >= 16u && !save_spec_snapshots);
+          m5_hyprex_run_moe_block(
+              *eng, s, psos, b, si, &eng->active_slot_id, 1u, L, T, hyprex_prefill, any_probe);
         }
 
         m5_encode_wide_write_read_next(
@@ -395,7 +402,23 @@ M5StepOut m5_forward_core(
                 T_lm, eng->vocab_size);
           } else {
             m5_encode_linear(s, psos, sc, lm_x_off, eng->lm_head, eng->logits_buf, 0u, T_lm, false, true, eng->relu2_clamp);
-            if (!skip_argmax) {
+            if (gpu_sample) {
+              s.barrier();
+              eng->sample_arena->reset_scratch();
+              GpuSampleInputs gs_in{};
+              gs_in.logits = OxilArena::wrap(
+                  eng->logits_buf, 0u, std::uint64_t(T_lm) * eng->vocab_size * sizeof(float));
+              gs_in.num_rows = T_lm;
+              gs_in.vocab_size = eng->vocab_size;
+              gs_in.logits_stride = eng->vocab_size;
+              gs_in.logits_dtype = kGpuSampleDtypeF32;
+              gs_in.rows = sample_rows;
+              GpuSampleOutputs gs_out{
+                  eng->sample_arena->shared_ref(0u, std::uint64_t(T_lm) * sizeof(std::uint32_t)),
+                  eng->sample_arena->shared_ref(256u, std::uint64_t(T_lm) * sizeof(std::uint32_t))};
+              sample_out->skipped_large_passes =
+                  encode_gpu_sampling(s, *eng->sample_arena, 512u, gs_in, gs_out);
+            } else if (!skip_argmax) {
               s.barrier();
               m5_encode_argmax(
                   s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
@@ -406,6 +429,7 @@ M5StepOut m5_forward_core(
       }
 
       s.commit_and_wait();
+      if (eng->hyprex_aux_stream) eng->hyprex_aux_stream->wait_and_check_committed();
       if (act_dir && st.includes_head) {
         m5_cal_record_final_h(*eng, L, T);
       }
@@ -508,7 +532,20 @@ M5StepOut m5_forward_core(
     rust::Vec<std::uint32_t> argmax_out;
     if (!skip_lm_head) {
       bool saw_high = false;
-      if (!skip_argmax) {
+      if (gpu_sample) {
+        const auto* stoks = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(0u));
+        const auto* saccs = static_cast<const std::uint32_t*>(eng->sample_arena->shared_ptr(256u));
+        sample_out->tokens.clear();
+        sample_out->accepted.clear();
+        sample_out->tokens.reserve(T_lm);
+        sample_out->accepted.reserve(T_lm);
+        sample_out->used_metal4 = eng->stream->using_metal4();
+        for (std::uint32_t i = 0u; i < T_lm; ++i) {
+          sample_out->tokens.push_back(stoks[i]);
+          sample_out->accepted.push_back(saccs[i]);
+          if (stoks[i] >= 65536u) saw_high = true;
+        }
+      } else if (!skip_argmax) {
         argmax_out.reserve(T_lm);
         const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
         for (std::uint32_t i = 0u; i < T_lm; ++i) {
@@ -590,6 +627,29 @@ std::uint32_t oxil_metal_m5_forward_mm(
       m > 0u ? mm_embeds_bf16.data() : nullptr, m, mm_embeds_bf16.size(),
       copy_last_logits, false, false, sync_mtp_prefill, false, out_logits);
   return out.argmax_tokens.empty() ? 0u : out.argmax_tokens.back();
+}
+
+GpuSampleEvalOut oxil_metal_m5_forward_sampled(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> tokens,
+    bool save_spec_snapshots,
+    bool sync_mtp_prefill,
+    rust::Slice<const GpuSampleRowDescFfi> sample_rows) {
+  const std::uint32_t expected_rows = save_spec_snapshots
+      ? static_cast<std::uint32_t>(tokens.size())
+      : 1u;
+  if (sample_rows.size() != expected_rows) {
+    throw std::runtime_error("oxil-metal m5: forward_sampled row count mismatch");
+  }
+  std::vector<GpuSampleRowDesc> host_rows;
+  convert_m5_sample_rows(sample_rows, host_rows);
+  GpuSampleEvalOut out{};
+  rust::Slice<float> empty_logits;
+  (void)m5_forward_core(
+      handle, tokens, nullptr, nullptr, 0u, 0u, false, false,
+      save_spec_snapshots, sync_mtp_prefill, false, empty_logits,
+      host_rows.data(), &out);
+  return out;
 }
 
 }  // namespace oxil::metal

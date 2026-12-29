@@ -128,13 +128,17 @@ impl Mistral5AppState {
             0.0
         };
         let al = dec.avg_accept_len();
-        crate::health_diag::record_request_diag(
+        let dec_ts = dec.decode_tok_s();
+        let mode = pre.cache_mode.as_str();
+        crate::health_diag::record_request_summary(
             (dec.draft_proposed > 0).then_some(al),
             dec.prompt_tokens,
             pre.cached_tokens,
+            dec.prefill_ms,
+            dec_ts,
+            pre.recomputed_tokens,
+            mode,
         );
-        let dec_ts = dec.decode_tok_s();
-        let mode = pre.cache_mode.as_str();
         let phys_gb = current_phys_footprint().as_bytes() as f64 / 1e9;
         let tools_label = if tools_out.is_empty() {
             "-".to_owned()
@@ -283,7 +287,7 @@ pub(crate) async fn prepare_m5_prompt(
                     oxil_models::ModelError::InvalidShape(msg) => {
                         ApiError(oxil_engine::EngineError::InvalidRequest(msg))
                     }
-                    other => ApiError(oxil_engine::EngineError::Model(other)),
+                    other => ApiError(oxil_engine::EngineError::from(other)),
                 })?;
 
         let total_elems: usize = encoded.iter().map(|e| e.embeds_bf16.len()).sum();
@@ -378,6 +382,21 @@ pub async fn serve_mistral5(
             vision_mode,
         },
     )?;
+    let mut pool_cfg = pool_cfg;
+    if pool_cfg.max_pool_bytes > 0 {
+        let weight_bytes = model.mem_stats().map_or_else(
+            |_| model.mapped_weight_bytes(),
+            |m| m.mapped_shard_bytes.saturating_add(m.owned_weight_bytes),
+        );
+        let phys_ram = oxil_engine::physical_memory_bytes();
+        pool_cfg.max_pool_bytes =
+            pool_cfg
+                .max_pool_bytes
+                .max(oxil_models::default_m5_hot_pool_bytes_for_weights(
+                    phys_ram,
+                    weight_bytes,
+                ));
+    }
     let t_warm = std::time::Instant::now();
     let bos = model.tokenizer.bos_id().0;
     let mtp_active = model.mtp_enabled();
@@ -661,7 +680,7 @@ pub(crate) async fn m5_chat_handler(
                 break;
             }
             M5StreamEvent::Error(err) => {
-                return Err(ApiError(oxil_engine::EngineError::Model(err)));
+                return Err(ApiError(oxil_engine::EngineError::from(err)));
             }
         }
     }

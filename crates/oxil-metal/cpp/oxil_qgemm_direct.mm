@@ -330,7 +330,7 @@ std::uint32_t pick_tn(
 
 bool direct_shape_ok(
     const OxilCommandStream& stream, const BufRef& x, const BufRef& w, const QgemmParams& p) {
-  return stream.using_metal4() && OxilContext::instance().caps().has_direct_qgemm
+  return stream.nax_enabled() && OxilContext::instance().caps().has_direct_qgemm
       && (p.bits == 4u || p.bits == 8u)
       && (p.group_size == 32u || p.group_size == 64u || p.group_size == 128u)
       && p.M > 0u && p.K > 0u && (p.K % 64u) == 0u && (p.K % p.group_size) == 0u
@@ -408,7 +408,7 @@ bool segments_fit(const QgemmParams& p) {
 QgemmRowSums encode_qgemm_row_sums(
     OxilCommandStream& stream, OxilArena& arena, const BufRef& x,
     std::uint32_t m, std::uint32_t k, std::uint32_t gs, bool x_is_f16) {
-  if (!stream.using_metal4() || !OxilContext::instance().caps().has_direct_qgemm
+  if (!stream.nax_enabled() || !OxilContext::instance().caps().has_direct_qgemm
       || m == 0u || k == 0u || !(gs == 32u || gs == 64u || gs == 128u) || (k % gs) != 0u
       || (x.offset % 8u) != 0u) {
     return QgemmRowSums{};
@@ -467,8 +467,9 @@ bool qgemm_direct_preferred(
   if ((bits != 4u && bits != 8u) || k < kQgemmRoutedMinK || m < 5u) return false;
   // The skinny kernel also wins `M = 5..8` for 8-bit weights and for small-`N` 4-bit.
   if (m <= 8u && (bits == 8u || n <= 2048u)) return false;
-  // Without a handle every column tile recomputes the sums: only long, wide projections win.
-  if (!has_sums) return m <= 16u && n >= 4096u && k >= kDirectSlotsMinK;
+  // Without a handle every column tile recomputes the sums in-kernel, which regresses on
+  // Apple10 against high-occupancy 4 KB NAX (`occ16`); require a precomputed handle.
+  if (!has_sums) return false;
   // Above 16 rows the shipping kernel ties or wins below `K = 4096`.
   return m <= 16u || k >= kDirectSlotsMinK;
 }

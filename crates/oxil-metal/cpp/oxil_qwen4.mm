@@ -1,4 +1,5 @@
 #import "oxil_qwen4.hpp"
+#import "oxil_qwen4_hyprex.hpp"
 #import "oxil_qwen4_batch_spec.hpp"
 #import "oxil_qgemm.hpp"
 #import "oxil_qgemm_a9_reg.hpp"
@@ -368,8 +369,8 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       const auto& lc = caches[li];
       scan_parts(ly.attn_hc.down_proj); scan_lin(ly.attn_hc.up_proj);
       scan_parts(ly.mlp_hc.down_proj); scan_lin(ly.mlp_hc.up_proj);
-      if (ly.moe.top_k == 0u || ly.moe.top_k > 8u || ly.moe.num_experts < ly.moe.top_k ||
-          ly.moe.num_experts > 512u) {
+      if (ly.moe.top_k == 0u || ly.moe.top_k > 16u || L * ly.moe.top_k > 256u ||
+          ly.moe.num_experts < ly.moe.top_k || ly.moe.num_experts > 512u) {
         throw std::invalid_argument("oxil_metal_qwen4_forward_step MoE geometry out of bounds");
       }
       if (ly.attn_hc.hc_lowrank + HC > 1024u || ly.mlp_hc.hc_lowrank + HC > 1024u) {
@@ -400,7 +401,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       if (!ly.moe.has_packed_sg) scan_lin(ly.moe.sh_gate);
       scan_lin(ly.moe.sh_gate_up);
       scan_lin(ly.moe.sh_down);
-      if (ly.moe.rt_gate_up.kind == 2u || ly.moe.rt_down.kind == 2u) {
+      if (ly.moe.hyprex_tiered_idx >= 0) {
+        has_sep_shared = true;
+      } else if (ly.moe.rt_gate_up.kind == 2u || ly.moe.rt_down.kind == 2u) {
         has_fitq = true;
         has_fitq_moe = true;
       } else if (ly.moe.rt_gate_up.kind != 1u || ly.moe.rt_down.kind != 1u ||
@@ -477,8 +480,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         + static_cast<std::uint64_t>(max_gdn_hv) * 128ULL * 128ULL * 4ULL
         + 24ULL * 1024ULL * 1024ULL;
     const std::uint64_t inline_ple_bytes = static_cast<std::uint64_t>(ple_emb_inline.size()) * 2ULL;
-    const std::uint64_t shared_need =
-        std::max<std::uint64_t>(64ULL * 1024ULL, 256ULL + ((inline_ple_bytes + 255ULL) & ~255ULL));
+    const std::uint64_t hx_sh_base = 256ULL + ((inline_ple_bytes + 255ULL) & ~255ULL);
+    const std::uint64_t hx_sh_bytes = (plan.hyprex_handle != 0ULL) ? (16ULL * 1024ULL) : 0ULL;
+    const std::uint64_t shared_need = std::max<std::uint64_t>(64ULL * 1024ULL, hx_sh_base + hx_sh_bytes);
+    if (plan.hyprex_handle != 0ULL) (void)q4_hyprex_maybe_shrink_bypass(plan.hyprex_handle);
     OxilArena& arena = rt.ensure_arena(priv_need, shared_need);
     rt.ensure_plan_pinned(plan);
 
@@ -529,11 +534,19 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     sc.moe_rlogits = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 520ULL * 2ULL);
     sc.moe_sh_in = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 16ULL * 2ULL);
     sc.moe_sh_out = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 16ULL * 2ULL);
-    sc.moe_slot_info = arena.alloc_scratch(1024ULL * 4ULL);
+    const std::uint64_t hx_slot_off = hx_sh_base;
+    const std::uint64_t hx_ms_off = hx_slot_off + 4096ULL;
+    const std::uint64_t hx_mb_off = hx_ms_off + 4096ULL;
+    const std::uint64_t hx_mb16_off = hx_mb_off + 4096ULL;
+    sc.moe_slot_info = (plan.hyprex_handle != 0ULL) ? arena.shared_ref(hx_slot_off, 1024ULL * 4ULL)
+                                                    : arena.alloc_scratch(1024ULL * 4ULL);
     sc.moe_slot_w = arena.alloc_scratch(256ULL * 4ULL);
-    sc.moe_meta_s = arena.alloc_scratch(292ULL * 3ULL * 4ULL);
-    sc.moe_meta_b = arena.alloc_scratch(292ULL * 3ULL * 4ULL);
-    sc.moe_meta_b16 = arena.alloc_scratch(36ULL * 3ULL * 4ULL);
+    sc.moe_meta_s = (plan.hyprex_handle != 0ULL) ? arena.shared_ref(hx_ms_off, 292ULL * 3ULL * 4ULL)
+                                                 : arena.alloc_scratch(292ULL * 3ULL * 4ULL);
+    sc.moe_meta_b = (plan.hyprex_handle != 0ULL) ? arena.shared_ref(hx_mb_off, 292ULL * 3ULL * 4ULL)
+                                                 : arena.alloc_scratch(292ULL * 3ULL * 4ULL);
+    sc.moe_meta_b16 = (plan.hyprex_handle != 0ULL) ? arena.shared_ref(hx_mb16_off, 36ULL * 3ULL * 4ULL)
+                                                   : arena.alloc_scratch(36ULL * 3ULL * 4ULL);
     sc.moe_indirect = arena.alloc_scratch(18ULL * 4ULL);
     sc.moe_act = arena.alloc_scratch(288ULL * max_ni * 2ULL);
     sc.moe_slots = arena.alloc_scratch(288ULL * H * 2ULL);
@@ -605,7 +618,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     static std::uint64_t s_prof_step = 0;
     const std::uint64_t prof_step_idx = (prof_mode > 0) ? (s_prof_step++) : 0ULL;
     const bool prof_split = (prof_mode > 0 && !both_m4 && (prof_step_idx % 4ULL) == 3ULL);
-    const std::uint32_t kick_end = (n_layers >= 8u && !prof_split) ? 4u : 0u;
+    const std::uint32_t kick_end = (n_layers >= 8u && !prof_split && plan.hyprex_handle == 0ULL) ? 4u : 0u;
     OxilCommandStream& kick_stream = both_m4 ? kick_ref : rt.ensure_kick(false);
     OxilCommandStream& body_stream = both_m4 ? body_ref : rt.ensure_body(false);
     OxilStageProf stage_prof{};
@@ -636,7 +649,8 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     } else {
       body_stream.begin();
       rt.attach_transient_residency(
-          body_stream, nullptr, caches, step_ple_buf, logits_out_buf, oracle_out_buf, hidden_out_buf);
+          body_stream, nullptr, caches, step_ple_buf, logits_out_buf, oracle_out_buf, hidden_out_buf,
+          plan.hyprex_handle);
     }
     OxilCommandStream* cur_s = (kick_end > 0u) ? &kick_stream : &body_stream;
 
@@ -699,7 +713,13 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       oxil_stage_prof_mark(*cur_s, kProfHcMlp);
       std::swap(cur_hyper, alt_hyper);
 
-      encode_q4_moe_block(*cur_s, arena, plan, ly, sc, L);
+      if (ly.moe.hyprex_tiered_idx >= 0) {
+        run_q4_moe_hyprex_decode(
+            rt, *cur_s, arena, plan, ly, caches, sc, L, step_ple_buf, logits_out_buf,
+            oracle_out_buf, hidden_out_buf, hx_slot_off, hx_ms_off, hx_mb_off, hx_mb16_off);
+      } else {
+        encode_q4_moe_block(*cur_s, arena, plan, ly, sc, L);
+      }
       has_pending = true;
     }
 
@@ -727,9 +747,8 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       body_stream.wait_for(kick_stream);
     }
     body_stream.commit_and_wait();
-    if (kick_end > 0u) {
-      kick_stream.wait_and_check_committed();
-    }
+    if (kick_end > 0u) kick_stream.wait_and_check_committed();
+    if (rt.hyprex_aux_m4 && !OxilContext::instance().m4_poisoned()) rt.hyprex_aux_m4->wait_and_check_committed();
     stream_guard.armed = false;
     rt.transient_res.clear_step();
     if (prof_split) {

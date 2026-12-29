@@ -508,9 +508,12 @@ mod tests {
     }
 
     fn mini_tekken() -> Result<TekkenTokenizer, Box<dyn std::error::Error>> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "oxil_m5_grammar_test_{}_{}",
+            "oxil_m5_grammar_test_{}_{}_{}",
             std::process::id(),
+            seq,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())

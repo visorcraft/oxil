@@ -38,7 +38,7 @@ void verify_ggml_moe_nax_compile_once(id<MTLDevice> dev) {
   std::call_once(once, [dev]() {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.2, *)) {
-      constexpr int kTypes[] = {0, 1, 8, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39};
+      constexpr int kTypes[] = {0, 1, 8, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39};
       MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
       opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
 #if OXIL_HAS_METAL32_SDK
@@ -146,7 +146,13 @@ void oxil_metal_ggml_eval_linear(
 
     OxilCommandStream s(/*prefer_metal4=*/false, /*attach_weights=*/false);
     s.begin();
-    m5_encode_ggml_linear(s, psos, bx, 0u, lin, by, 0u, t, apply_relu2, true, clamp_scale);
+    if (t == 4u && psos.ggml.transpose_x4 != nil) {
+      m5_encode_ggml_transpose_x4(s, psos, bx, 0u, btw, 0u, k);
+      s.barrier();
+      m5_encode_linear_xt(s, psos, bx, 0u, btw, 0u, lin, by, 0u, t, apply_relu2, true, clamp_scale);
+    } else {
+      m5_encode_ggml_linear(s, psos, bx, 0u, lin, by, 0u, t, apply_relu2, true, clamp_scale);
+    }
     if (!out_argmax.empty() && t <= 4u) {
       const std::uint32_t nb = 64u;
       id<MTLBuffer> bv = [dev newBufferWithLength:std::size_t(t) * nb * sizeof(float)
@@ -157,7 +163,7 @@ void oxil_metal_ggml_eval_linear(
                                           options:MTLResourceStorageModeShared];
       s.barrier();
       m5_encode_ggml_lm_head_argmax(s, psos, bx, 0u, lin, bv, bi, t, n, nb);
-      s.dispatch(MTLSizeMake(nb, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake(nb, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
       struct ArgP { std::uint32_t T, V, n_blocks, pad0; };
       const ArgP ap{t, n, nb, 0u};
@@ -253,13 +259,13 @@ void oxil_metal_ggml_eval_moe(
       s.set_buffer(mk_vbuf(bx), 0u); s.set_buffer(mk_vbuf(bids), 1u);
       s.set_buffer(mk_vbuf(beptrs), 2u); s.set_buffer(mk_vbuf(bmid), 3u);
       s.set_bytes(&mp, sizeof(mp), 4u);
-      s.dispatch(MTLSizeMake((inter_dim + 31u) / 32u, top_k, 1u), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake((inter_dim + 127u) / 128u, top_k, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
       s.set_pipeline(tp2.moe_w2_par);
       s.set_buffer(mk_vbuf(bmid), 0u); s.set_buffer(mk_vbuf(bids), 1u);
       s.set_buffer(mk_vbuf(bwts), 2u); s.set_buffer(mk_vbuf(beptrs), 3u);
       s.set_buffer(mk_vbuf(bslot), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
-      s.dispatch(MTLSizeMake((latent_dim + 7u) / 8u, top_k, 1u), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake((latent_dim + 31u) / 32u, top_k, 1u), MTLSizeMake(256u, 1u, 1u));
       s.barrier();
     } else if (t < 16u) {
       s.set_pipeline(psos.moe_bucket_compact);
@@ -312,6 +318,48 @@ void oxil_metal_ggml_eval_moe(
     std::memcpy(out_bf16.data(), bout.contents, std::size_t(t) * latent_dim * 2u);
 
     if (t >= 16u) {
+      if (tp1.moe_w1_grp_m16 != nil && tp2.moe_w2_grp_m16 != nil) {
+        id<MTLBuffer> bout_m16 = [dev newBufferWithLength:std::size_t(t) * latent_dim * 2u
+                                                  options:MTLResourceStorageModeShared];
+        M5MoeParamsV mp16 = mp;
+        mp16.pad1 = 16u;
+        OxilCommandStream sm16(/*prefer_metal4=*/false, /*attach_weights=*/false);
+        sm16.begin();
+        sm16.use_resources({bw1, bw2}, MTLResourceUsageRead);
+        sm16.set_pipeline(psos.moe_bucket_slots);
+        sm16.set_buffer(mk_vbuf(bids), 0u); sm16.set_buffer(mk_vbuf(btd), 1u);
+        sm16.set_buffer(mk_vbuf(bss), 2u); sm16.set_buffer(mk_vbuf(bind), 3u);
+        sm16.set_bytes(&mp16, sizeof(mp16), 4u);
+        sm16.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+        sm16.barrier();
+        sm16.set_pipeline(tp1.moe_w1_grp_m16);
+        sm16.set_buffer(mk_vbuf(bx), 0u); sm16.set_buffer(mk_vbuf(btd), 1u);
+        sm16.set_buffer(mk_vbuf(bss), 2u); sm16.set_buffer(mk_vbuf(beptrs), 3u);
+        sm16.set_buffer(mk_vbuf(bmid), 4u); sm16.set_bytes(&mp16, sizeof(mp16), 5u);
+        sm16.dispatch_indirect(mk_vbuf(bind), MTLSizeMake(128u, 1u, 1u));
+        sm16.barrier();
+        sm16.set_pipeline(tp2.moe_w2_grp_m16);
+        sm16.set_buffer(mk_vbuf(bmid), 0u); sm16.set_buffer(mk_vbuf(bwts), 1u);
+        sm16.set_buffer(mk_vbuf(btd), 2u); sm16.set_buffer(mk_vbuf(bss), 3u);
+        sm16.set_buffer(mk_vbuf(beptrs), 4u); sm16.set_buffer(mk_vbuf(bslot), 5u);
+        sm16.set_bytes(&mp16, sizeof(mp16), 6u);
+        sm16.dispatch_indirect(mk_vbuf(bind, 16u), MTLSizeMake(128u, 1u, 1u));
+        sm16.barrier();
+        sm16.set_pipeline(psos.moe_w2_reduce);
+        sm16.set_buffer(mk_vbuf(bslot), 0u); sm16.set_buffer(mk_vbuf(bout_m16), 1u);
+        sm16.set_bytes(&mp16, sizeof(mp16), 2u);
+        sm16.dispatch(MTLSizeMake((latent_dim + 255u) / 256u, t, 1u), MTLSizeMake(256u, 1u, 1u));
+        sm16.commit_and_wait();
+        const auto* ref16 = static_cast<const std::uint16_t*>(bout.contents);
+        const auto* got16 = static_cast<const std::uint16_t*>(bout_m16.contents);
+        const std::size_t n_el = std::size_t(t) * latent_dim;
+        for (std::size_t i = 0u; i < n_el; ++i) {
+          if (ref16[i] != got16[i]) {
+            throw std::runtime_error(
+                "oxil-metal ggml MoE m16 vs m32 non-0-ULP mismatch at idx=" + std::to_string(i));
+          }
+        }
+      }
       verify_ggml_moe_nax_compile_once(dev);
       if (ctx.caps().has_metal4_nax && tp1.moe_w1_grp_nax != nil && tp2.moe_w2_grp_nax != nil &&
           (latent_dim % 64u) == 0u && (inter_dim % 64u) == 0u) {
@@ -321,6 +369,25 @@ void oxil_metal_ggml_eval_moe(
         mp_nax.pad1 = 64u;
         OxilCommandStream sn(/*prefer_metal4=*/true, /*attach_weights=*/false);
         sn.begin();
+#if OXIL_HAS_METAL4_SDK
+        __attribute__((objc_precise_lifetime)) id<MTLResidencySet> nax_rset = nil;
+        if (sn.using_metal4()) {
+          if (@available(macOS 26.0, *)) {
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = 16;
+            NSError* rerr = nil;
+            nax_rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (nax_rset) {
+              for (id<MTLBuffer> b : {bx, bids, bwts, bw1, bw2, beptrs, bmid, bslot, bout_nax, btd, bss, bind}) {
+                if (b) [nax_rset addAllocation:b];
+              }
+              sn.add_internal_residency(nax_rset);
+              [nax_rset commit];
+              sn.use_residency_set(nax_rset);
+            }
+          }
+        }
+#endif
         sn.use_resources({bw1, bw2}, MTLResourceUsageRead);
         sn.set_pipeline(psos.moe_bucket_slots);
         sn.set_buffer(mk_vbuf(bids), 0u); sn.set_buffer(mk_vbuf(btd), 1u);

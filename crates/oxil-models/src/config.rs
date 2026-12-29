@@ -68,18 +68,27 @@ impl QuantizationMap {
         self.default.as_ref()
     }
 
-    /// Estimates the effective quantization bit-width of the model's bulk memory tables
-    /// (`ngram_embedding` PLE shards and MoE `switch_mlp` experts), ignoring high-precision
-    /// overrides on small attention/GDN projections (like `oQ4e-mtp`'s 8-bit attention weights).
+    /// Returns the maximum quantization bit-width explicitly overridden on bulk memory tables
+    /// (`ngram_embedding` PLE shards and MoE `switch_mlp` experts), without falling back to the
+    /// default quantization spec.
     #[must_use]
-    pub fn effective_bulk_bits(&self) -> Option<u8> {
+    pub fn bulk_override_bits(&self) -> Option<u8> {
         let mut bulk_max: Option<u8> = None;
         for (key, spec) in &self.overrides {
             if key.contains("ngram_embedding") || key.contains("switch_mlp") {
                 bulk_max = Some(bulk_max.map_or(spec.bits, |m| m.max(spec.bits)));
             }
         }
-        bulk_max.or_else(|| self.default.as_ref().map(|q| q.bits))
+        bulk_max
+    }
+
+    /// Estimates the effective quantization bit-width of the model's bulk memory tables
+    /// (`ngram_embedding` PLE shards and MoE `switch_mlp` experts), ignoring high-precision
+    /// overrides on small attention/GDN projections (like `oQ4e-mtp`'s 8-bit attention weights).
+    #[must_use]
+    pub fn effective_bulk_bits(&self) -> Option<u8> {
+        self.bulk_override_bits()
+            .or_else(|| self.default.as_ref().map(|q| q.bits))
     }
 
     fn from_value(root: &Value) -> Self {
@@ -327,11 +336,15 @@ impl Qwen4MoeTextConfig {
     }
 }
 
+pub use crate::inkling2::config::{Inkling2LoopConfig, Inkling2LoopCoreConfig};
+
 /// Supported model architectures parsed from an MLX checkpoint directory.
 #[derive(Debug, Clone)]
 pub enum ModelArchitecture {
     /// Qwen4 hybrid `GatedDeltaNet` + QSA + `MoE` checkpoint (`qwen4_moe`).
     Qwen4Moe(Box<Qwen4MoeTextConfig>),
+    /// Inkling 2 looped text checkpoint (`inkling2_loop`).
+    Inkling2Loop(Box<Inkling2LoopConfig>),
     /// Unrecognized architecture preserved with its raw `model_type`.
     Unsupported {
         /// Value of `model_type` in `config.json`.
@@ -392,10 +405,16 @@ impl ModelConfig {
         let oqh = OqhConfig::parse_from_root(&root)?;
 
         let architecture = match model_type.as_str() {
-            "qwen4_moe" | "qwen4_moe_text" => {
+            "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text" => {
                 let text_node = root.get("text_config").unwrap_or(&root);
                 let text_cfg: Qwen4MoeTextConfig = serde_json::from_value(text_node.clone())?;
                 ModelArchitecture::Qwen4Moe(Box::new(text_cfg))
+            }
+            "inkling2_loop" | "inkling2_loop_text" | "inkling2" => {
+                let text_node = root.get("text_config").unwrap_or(&root);
+                let text_cfg: Inkling2LoopConfig = serde_json::from_value(text_node.clone())?;
+                text_cfg.validate().map_err(ModelError::InvalidShape)?;
+                ModelArchitecture::Inkling2Loop(Box::new(text_cfg))
             }
             _ => ModelArchitecture::Unsupported { model_type },
         };
@@ -424,19 +443,129 @@ impl ModelConfig {
         )
     }
 
+    /// Returns `true` when this is an Inkling 2 checkpoint.
+    #[must_use]
+    pub fn is_inkling2(&self) -> bool {
+        matches!(&self.architecture, ModelArchitecture::Inkling2Loop(_))
+    }
+
     /// Estimates the effective bit-width of the checkpoint's bulk memory tables (`PLE` + `MoE`).
     ///
     /// Returns `Some(16)` for unquantized BF16/F16 checkpoints (`quantization` absent and neither
-    /// `oQh` nor `.fitq`), `None` for compact trellis/FITQ packs, and `Some(bits)` for MLX affine.
+    /// `oQh` nor `.fitq`), `None` for compact trellis/FITQ packs (`omlx_oqh` / `.fitq` even when
+    /// attention/GDN projections default to 8-bit affine), and `Some(bits)` for MLX affine.
     #[must_use]
     pub fn effective_bulk_bits(&self, is_fitq: bool) -> Option<u8> {
-        if let Some(bits) = self.quantization.effective_bulk_bits() {
+        if let Some(bits) = self.quantization.bulk_override_bits() {
             return Some(bits);
         }
         if self.oqh.is_some() || is_fitq {
-            None
-        } else {
-            Some(16)
+            return None;
         }
+        self.quantization.effective_bulk_bits().or(Some(16))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen38_flash_next_qwen4_exp_config_parses_cleanly() -> Result<(), ModelError> {
+        let raw = r#"{
+            "architectures": ["Qwen4ExpForConditionalGeneration"],
+            "model_type": "qwen4_exp",
+            "text_config": {
+                "model_type": "qwen4_exp_text",
+                "hidden_size": 2560,
+                "num_hidden_layers": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "num_attention_heads": 24,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "moe_intermediate_size": 640,
+                "shared_expert_intermediate_size": 640,
+                "hc_count": 4,
+                "hc_lowrank": 320,
+                "ple_embed_dim": 2560,
+                "ple_layer_ids": [2],
+                "ngram_vocab_size_base": 20000000,
+                "indexer_n_heads": 4,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "max_position_embeddings": 262144,
+                "vocab_size": 248320
+            }
+        }"#;
+        let cfg = ModelConfig::from_json_str("Qwen3.8-Flash-Next-oQ4e-mtp", raw)?;
+        let ModelArchitecture::Qwen4Moe(tc) = cfg.architecture else {
+            return Err(ModelError::UnsupportedArchitecture(
+                "expected Qwen4Moe".into(),
+            ));
+        };
+        assert_eq!(tc.hidden_size, 2560);
+        assert_eq!(tc.num_attention_heads, 24);
+        assert_eq!(tc.num_key_value_heads, 2);
+        assert_eq!(tc.linear_num_key_heads, 16);
+        assert_eq!(tc.linear_num_value_heads, 48);
+        assert_eq!(tc.num_experts, 512);
+        assert_eq!(tc.num_experts_per_tok, 10);
+        assert_eq!(tc.ple_embed_dim, Some(2560));
+        assert_eq!(tc.ple_layer_ids, vec![2]);
+        assert_eq!(tc.ngram_vocab_size_base, 20_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn effective_bulk_bits_classifies_oqh_and_affine_tiers() -> Result<(), ModelError> {
+        let tc = r#"{
+            "hidden_size": 2048,
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "max_position_embeddings": 32768,
+            "vocab_size": 1000
+        }"#;
+        // oQh v2 checkpoint (e.g. Qwen4-OXIL-Lite) has 8-bit affine default for attention/GDN
+        // while switch_mlp lives in `omlx_oqh`: must classify as compact (`None`), NOT 8-bit.
+        let oqh_raw = format!(
+            r#"{{"model_type":"qwen4_moe","quantization":{{"group_size":64,"bits":8,"mode":"affine"}},"omlx_oqh":{{"version":2,"tensors":{{"layers.0.mlp.switch_mlp.down_proj":{{"code":"t2p5"}}}}}},"text_config":{tc}}}"#
+        );
+        let oqh_cfg = ModelConfig::from_json_str("Qwen4-OXIL-Lite", &oqh_raw)?;
+        assert_eq!(oqh_cfg.effective_bulk_bits(false), None);
+
+        // Pure 6-bit MLX affine checkpoint classifies as Some(6).
+        let affine6_raw = format!(
+            r#"{{"model_type":"qwen4_moe","quantization":{{"group_size":64,"bits":6,"mode":"affine"}},"text_config":{tc}}}"#
+        );
+        let affine6_cfg = ModelConfig::from_json_str("Swift-Qwen4-6bit", &affine6_raw)?;
+        assert_eq!(affine6_cfg.effective_bulk_bits(false), Some(6));
+
+        // Unquantized BF16 classifies as Some(16), while .fitq classifies as None.
+        let bf16_raw = format!(r#"{{"model_type":"qwen4_moe","text_config":{tc}}}"#);
+        let bf16_cfg = ModelConfig::from_json_str("Qwen4-BF16", &bf16_raw)?;
+        assert_eq!(bf16_cfg.effective_bulk_bits(false), Some(16));
+        assert_eq!(bf16_cfg.effective_bulk_bits(true), None);
+        Ok(())
     }
 }

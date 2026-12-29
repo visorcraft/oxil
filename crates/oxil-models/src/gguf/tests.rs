@@ -318,3 +318,82 @@ fn all_13_ggml_dequantizers_match_libggml_oracle_bit_exact() -> Result<(), Box<d
     }
     Ok(())
 }
+
+#[test]
+fn q4_1_and_tq1_g_hand_packed_layout_match_published_spec_bit_exact() -> Result<(), Box<dyn Error>>
+{
+    // Q4_1: d=0.5 (0x3800), m=-1.0 (0xBC00), low nibbles 0..15 -> [0..15], high nibbles 15..0 -> [16..31].
+    let mut q4_blk = [0u8; 20];
+    q4_blk[0..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    q4_blk[2..4].copy_from_slice(&0xBC00u16.to_le_bytes());
+    for j in 0..16 {
+        q4_blk[4 + j] = u8::try_from(j).unwrap_or(0) | (u8::try_from(15 - j).unwrap_or(0) << 4);
+    }
+    let mut q4_out = [0.0f32; 32];
+    dequantize_row(GgmlType::Q4_1, &q4_blk, &mut q4_out)?;
+    for j in 0..16 {
+        let exp_lo = 0.5 * f32::from(u8::try_from(j).unwrap_or(0)) - 1.0;
+        let exp_hi = 0.5 * f32::from(u8::try_from(15 - j).unwrap_or(0)) - 1.0;
+        assert!((q4_out[j] - exp_lo).abs() < 1e-6);
+        assert!((q4_out[16 + j] - exp_hi).abs() < 1e-6);
+    }
+
+    // TQ1_G (Loyal Puli): exact port of upstream `test_tq1_g` across 32 hand-packed blocks.
+    assert_eq!(GgmlType::Tq1G.as_u32(), 144);
+    assert_eq!(GgmlType::Tq1G.block_elements(), 256);
+    assert_eq!(GgmlType::Tq1G.block_bytes(), 58);
+    let gain = [0.62f32, 0.86, 1.12, 1.48];
+    let svals = [104u8, 128, 152]; // exact 0.5, 1.0, 2.0
+    let mut seed = 7u32;
+    for b in 0..32usize {
+        let mut t = [0u32; 256];
+        for e in &mut t {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *e = (seed >> 16) % 3;
+        }
+        let mut blk = [0u8; 58];
+        for j in 0..32 {
+            let mut v = 0u32;
+            for n in 0..5 {
+                v = v * 3 + t[32 * n + j];
+            }
+            blk[j] = u8::try_from((v * 256).div_ceil(243)).unwrap_or(0);
+        }
+        for j in 0..16 {
+            let mut v = 0u32;
+            for n in 0..5 {
+                v = v * 3 + t[160 + 16 * n + j];
+            }
+            blk[32 + j] = u8::try_from((v * 256).div_ceil(243)).unwrap_or(0);
+        }
+        for j in 0..4 {
+            let mut v = 0u32;
+            for n in 0..4 {
+                v = v * 3 + t[240 + 4 * n + j];
+            }
+            blk[48 + j] = u8::try_from((v * 256).div_ceil(81)).unwrap_or(0);
+        }
+        let mut gi = [0usize; 16];
+        for (c, gslot) in gi.iter_mut().enumerate() {
+            *gslot = (b + 3 * c) % 4;
+            blk[52 + c / 4] |= u8::try_from(*gslot << (2 * (c % 4))).unwrap_or(0);
+        }
+        blk[56] = svals[b % 3];
+        blk[57] = svals[(b + 1) % 3];
+        let mut w = [0.0f32; 256];
+        dequantize_row(GgmlType::Tq1G, &blk, &mut w)?;
+        for (e, &got) in w.iter().enumerate() {
+            let sc = match blk[56 + e / 128] {
+                104 => 0.5f32,
+                128 => 1.0f32,
+                _ => 2.0f32,
+            };
+            let exp = (f32::from(u8::try_from(t[e]).unwrap_or(0)) - 1.0) * gain[gi[e / 16]] * sc;
+            assert!(
+                (got - exp).abs() == 0.0,
+                "TQ1_G block={b} elem={e}: got={got} != exp={exp}"
+            );
+        }
+    }
+    Ok(())
+}

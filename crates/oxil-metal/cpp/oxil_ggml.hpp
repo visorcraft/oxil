@@ -85,11 +85,15 @@ void oxil_metal_ggml_eval_moe(
 
 struct M5GgmlTypePsos {
   id<MTLComputePipelineState> gemv = nil;
+  id<MTLComputePipelineState> gemv_scaled = nil;
   id<MTLComputePipelineState> gemv_r1 = nil;
   id<MTLComputePipelineState> gemv_t4 = nil;
+  id<MTLComputePipelineState> gemv_t4_xt = nil;
   id<MTLComputePipelineState> lm_head_argmax_t1 = nil;
   id<MTLComputePipelineState> lm_head_argmax_t4 = nil;
+  id<MTLComputePipelineState> lm_head_argmax_t4_xt = nil;
   id<MTLComputePipelineState> dequant_to_bf16 = nil;
+  id<MTLComputePipelineState> dequant_to_f16 = nil;
   id<MTLComputePipelineState> gemm_mma = nil;
   id<MTLComputePipelineState> moe_w1 = nil;
   id<MTLComputePipelineState> moe_w2_par = nil;
@@ -97,12 +101,16 @@ struct M5GgmlTypePsos {
   id<MTLComputePipelineState> moe_w2_dedup = nil;
   id<MTLComputePipelineState> moe_w1_grp = nil;
   id<MTLComputePipelineState> moe_w2_grp = nil;
+  id<MTLComputePipelineState> moe_w1_grp_m16 = nil;
+  id<MTLComputePipelineState> moe_w2_grp_m16 = nil;
   id<MTLComputePipelineState> moe_w1_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_grp_nax = nil;
 };
 
 struct M5GgmlPsos {
   id<MTLComputePipelineState> scatter_cols = nil;
+  id<MTLComputePipelineState> transpose_x4 = nil;
+  id<MTLComputePipelineState> f16_gemm_mma = nil;
 };
 
 /// Returns compile-time specialized Metal PSOs for `ggml_type` (lazy-compiled ONCE per type,
@@ -125,6 +133,30 @@ id<MTLBuffer> m5_build_ggml_expert_ptrs_buf(
     std::vector<id<MTLBuffer>>& used_bufs,
     int& out_w1_type,
     int& out_w2_type);
+
+void m5_encode_ggml_transpose_x4(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    id<MTLBuffer> x_buf,
+    std::size_t x_off,
+    id<MTLBuffer> xt_buf,
+    std::size_t xt_off,
+    std::uint32_t K);
+
+void m5_encode_linear_xt(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    id<MTLBuffer> x_buf,
+    std::size_t x_off,
+    id<MTLBuffer> xt_buf,
+    std::size_t xt_off,
+    const M5GpuLinear& lin,
+    id<MTLBuffer> y_buf,
+    std::size_t y_off,
+    std::uint32_t T,
+    bool apply_relu2,
+    bool out_f32,
+    float clamp_scale);
 
 void m5_encode_ggml_linear(
     OxilCommandStream& s,
@@ -150,6 +182,15 @@ void m5_encode_ggml_lm_head_argmax(
     std::uint32_t T,
     std::uint32_t eff_v,
     std::uint32_t n_blocks);
+
+/// Quantizes a large GGML `lm_head` (`> 2048 B/row`, e.g. `Q6_K`/`Q8_0`/`F16`/`BF16`) into the
+/// 3-bit full-vocab MTP draft shadow using reusable `ggml_tile_w_buf` tiles (`0 B` extra temp RAM).
+bool m5_build_ggml_draft_lm_q3(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    id<MTLBuffer> wq,
+    id<MTLBuffer> ws,
+    id<MTLBuffer> wb);
 
 #endif
 

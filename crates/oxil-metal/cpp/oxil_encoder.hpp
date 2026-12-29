@@ -1,6 +1,7 @@
 #pragma once
 
 #include "oxil_context.hpp"
+#include "oxil_external_encoder.hpp"
 #include "oxil_types.hpp"
 
 #include <cstddef>
@@ -21,18 +22,28 @@ namespace oxil::metal {
 // and Metal 4 (MTL4CommandBuffer + MTL4ArgumentTable + 256 KiB double-buffered UniformRing).
 class OxilCommandStream {
  public:
-  explicit OxilCommandStream(bool prefer_metal4 = false, bool attach_weights = true);
+  // `allow_nax_mode`: -1 follows `prefer_metal4` (preserves M3-vs-NAX parity tests),
+  // 0 disables NAX, 1 keeps Apple10+ NAX active even on Metal 3 queue fallback.
+  explicit OxilCommandStream(
+      bool prefer_metal4 = false, bool attach_weights = true, int allow_nax_mode = -1);
   ~OxilCommandStream();
 
   OxilCommandStream(const OxilCommandStream&) = delete;
   OxilCommandStream& operator=(const OxilCommandStream&) = delete;
 
   bool using_metal4() const noexcept { return use_m4_; }
+  bool nax_enabled() const noexcept { return allow_nax_; }
   bool attaches_weights() const noexcept { return attach_weights_; }
 
   // Begins a new command buffer + concurrent compute encoder (`retained=true` retains bound buffers for async CBs;
   // optional `wait_ev`/`wait_val` inserts a GPU-side Metal 3 MTLEvent wait for untracked MLX buffers).
   void begin(bool retained = false, id<MTLEvent> wait_ev = nil, std::uint64_t wait_val = 0);
+  // Begins a Metal 3 compute encoder inside an externally owned MTLCommandBuffer (e.g. MLX's
+  // current command buffer) so direct dispatches share the MLX encoder timeline with zero events.
+  // Redirects all subsequent set_pipeline/set_buffer/set_bytes/dispatch/barrier calls into an
+  // externally owned compute encoder (e.g. MLX's active encoder) without creating a Metal encoder.
+  void begin_external(const OxilExternalEncoder& ext);
+  void end_external();
 #if OXIL_HAS_METAL32_SDK
   // Attaches a transient residency set to the active command buffer (required for dynamic buffers on Metal 4).
   void use_residency_set(id<MTLResidencySet> set) API_AVAILABLE(macos(15.0));
@@ -71,6 +82,9 @@ class OxilCommandStream {
   // Commits the active command buffer asynchronously (for 2-CB Early-Kick pipelining).
   void commit();
 
+  // Commits the active command buffer and signals an externally owned Metal event (e.g. an MLX
+  // `MTLSharedEvent`) so a different GPU queue can order against this stream with zero CPU wait.
+
   // Commits the active Metal 3 CB asynchronously and signals a GPU-side MTLEvent for cross-CB ordering
   // over untracked MLX buffers (zero CPU-GPU wait bubble).
   void commit_signal_m3();
@@ -106,9 +120,15 @@ class OxilCommandStream {
 
  private:
   void ensure_m4_resources();
+  // Moves every Metal 4 handle owned by this stream into `OxilContext`'s process-lifetime
+  // quarantine vector (never released, never reset) and clears the stream's members.
+  void retire_m4_resources();
 
   bool use_m4_ = false;
+  bool allow_nax_ = false;
   bool attach_weights_ = true;
+  bool external_ = false;
+  OxilExternalEncoder ext_{};
   bool cb_open_ = false;
   bool committed_pending_ = false;
   id<MTLCommandBuffer> cb_m3_ = nil;
@@ -155,6 +175,8 @@ class OxilTransientResidency {
   void clear_step() {
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
+      // Quarantine law: leave transient allocations quarantined while Metal 4 is poisoned.
+      if (OxilContext::instance().m4_poisoned()) return;
       if (step_res_ && !step_sig_.empty()) { [step_res_ removeAllAllocations]; [step_res_ commit]; }
       step_sig_.clear();
     }
@@ -191,6 +213,8 @@ class OxilBatchResidency {
   void clear_step() {
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
+      // Quarantine law: leave transient allocations quarantined while Metal 4 is poisoned.
+      if (OxilContext::instance().m4_poisoned()) return;
       if (step_res_ && !step_sig_.empty()) { [step_res_ removeAllAllocations]; [step_res_ commit]; }
       step_sig_.clear();
     }

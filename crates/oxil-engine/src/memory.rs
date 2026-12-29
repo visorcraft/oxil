@@ -330,7 +330,24 @@ pub fn current_disk_read_bytes() -> u64 {
     0
 }
 
-/// Reads total unified physical memory (`hw.memsize`) on macOS (`0` if unavailable).
+#[cfg(any(target_os = "macos", test))]
+fn simulated_profile_ram_bytes(name: &str) -> Option<u64> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match name {
+        "m1-16g" => Some(16 * GIB),
+        "m4-pro-24g" => Some(24 * GIB),
+        "m1-max-32g" => Some(32 * GIB),
+        "m4-max-36g" => Some(36 * GIB),
+        "m5-pro-48g" => Some(48 * GIB),
+        "m1-max-64g" => Some(64 * GIB),
+        "m3-ultra-96g" => Some(96 * GIB),
+        "m4-max-128g" => Some(128 * GIB),
+        _ => None,
+    }
+}
+
+/// Reads total unified physical memory (`hw.memsize`) on macOS (`0` if unavailable), clamped
+/// downward when `OXIL_SIMULATE_MAC_PROFILE` simulates a smaller Mac tier.
 #[cfg(target_os = "macos")]
 #[must_use]
 #[allow(unsafe_code)]
@@ -347,7 +364,13 @@ pub fn physical_memory_bytes() -> u64 {
             0,
         )
     };
-    if rc == 0 { mem } else { 0 }
+    let real = if rc == 0 { mem } else { 0 };
+    if let Ok(prof) = std::env::var("OXIL_SIMULATE_MAC_PROFILE")
+        && let Some(sim) = simulated_profile_ram_bytes(prof.trim())
+    {
+        return if real > 0 { real.min(sim) } else { sim };
+    }
+    real
 }
 
 /// Fallback physical memory query on non-macOS hosts.
@@ -678,5 +701,24 @@ mod tests {
             disabled.evaluate_with_kernel_pressure(obs, obs, 4),
             MemoryPressureLevel::Ok
         );
+    }
+
+    #[test]
+    fn simulated_mac_profile_ram_mapping_matches_known_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (name, gib) in [
+            ("m1-16g", 16),
+            ("m4-pro-24g", 24),
+            ("m1-max-32g", 32),
+            ("m4-max-36g", 36),
+            ("m5-pro-48g", 48),
+            ("m1-max-64g", 64),
+            ("m3-ultra-96g", 96),
+            ("m4-max-128g", 128),
+        ] {
+            assert_eq!(simulated_profile_ram_bytes(name), Some(gib * GIB));
+        }
+        assert_eq!(simulated_profile_ram_bytes(""), None);
+        assert_eq!(simulated_profile_ram_bytes("unknown-tier"), None);
     }
 }

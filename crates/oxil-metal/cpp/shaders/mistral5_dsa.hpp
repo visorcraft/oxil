@@ -268,45 +268,63 @@ kernel void oxil_m5_dsa_idx_scores(
 
   threadgroup float qs[4][4][128];
   threadgroup float ws[4][4];
-  const uint q_elems = nt * 512u;
-  const device ushort* q_base = q_idx + size_t(t_off + t0) * 512u;
-  for (uint i = tid; i < q_elems; i += 128u) {
-    const uint ti = i >> 9u;
-    const uint rem = i & 511u;
-    qs[ti][rem >> 7u][rem & 127u] = m5_bf16_ld(q_base[i]);
-  }
-  if (tid < nt * 4u) {
-    ws[tid >> 2u][tid & 3u] = w_idx[size_t(t_off + t0) * 4u + size_t(tid)];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
+  const uint n_ih = p.idx_heads;
   const uint c0 = lane * 4u;
-  for (uint j = j_base + sg; j < j_end; j += 4u) {
-    const device uint8_t* krow = idx_k_cache + size_t(j) * 132u;
-    const float k_sc = reinterpret_cast<const device float*>(krow + 128u)[0];
-    const uchar4 kb = reinterpret_cast<const device uchar4*>(krow)[lane];
-    const float4 kf = float4(m5_fp8_e4m3_h4(kb)) * k_sc;
-    for (uint ti = 0u; ti < nt; ++ti) {
-      const uint t_loc = t0 + ti;
-      const uint t_glob = t_off + t_loc;
-      if (j > p.pos_start + t_glob) {
-        if (lane == 0u) scores_out[size_t(t_loc) * size_t(p.total_kv) + size_t(j)] = -1e30f;
-        continue;
-      }
-      const float4 q0 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][0][c0]);
-      const float4 q1 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][1][c0]);
-      const float4 q2 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][2][c0]);
-      const float4 q3 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][3][c0]);
-      const float d0 = simd_sum(metal::dot(kf, q0));
-      const float d1 = simd_sum(metal::dot(kf, q1));
-      const float d2 = simd_sum(metal::dot(kf, q2));
-      const float d3 = simd_sum(metal::dot(kf, q3));
-      if (lane == 0u) {
-        scores_out[size_t(t_loc) * size_t(p.total_kv) + size_t(j)] =
-            ws[ti][0] * metal::max(0.0f, d0) + ws[ti][1] * metal::max(0.0f, d1) +
-            ws[ti][2] * metal::max(0.0f, d2) + ws[ti][3] * metal::max(0.0f, d3);
+
+  for (uint h0 = 0u; h0 < n_ih; h0 += 4u) {
+    const uint hn = metal::min(4u, n_ih - h0);
+    const uint q_elems = nt * 512u;
+    for (uint i = tid; i < q_elems; i += 128u) {
+      const uint ti = i >> 9u;
+      const uint rem = i & 511u;
+      const uint hl = rem >> 7u;
+      const uint dim_i = rem & 127u;
+      qs[ti][hl][dim_i] = (hl < hn)
+          ? m5_bf16_ld(q_idx[(size_t(t_off + t0 + ti) * size_t(n_ih) + size_t(h0 + hl)) * 128u + size_t(dim_i)])
+          : 0.0f;
+    }
+    if (tid < nt * 4u) {
+      const uint ti = tid >> 2u;
+      const uint hl = tid & 3u;
+      ws[ti][hl] = (hl < hn)
+          ? w_idx[size_t(t_off + t0 + ti) * size_t(n_ih) + size_t(h0 + hl)]
+          : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = j_base + sg; j < j_end; j += 4u) {
+      const device uint8_t* krow = idx_k_cache + size_t(j) * 132u;
+      const float k_sc = reinterpret_cast<const device float*>(krow + 128u)[0];
+      const uchar4 kb = reinterpret_cast<const device uchar4*>(krow)[lane];
+      const float4 kf = float4(m5_fp8_e4m3_h4(kb)) * k_sc;
+      for (uint ti = 0u; ti < nt; ++ti) {
+        const uint t_loc = t0 + ti;
+        const uint t_glob = t_off + t_loc;
+        if (j > p.pos_start + t_glob) {
+          if (h0 == 0u && lane == 0u) {
+            scores_out[size_t(t_loc) * size_t(p.total_kv) + size_t(j)] = -1e30f;
+          }
+          continue;
+        }
+        const float4 q0 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][0][c0]);
+        const float4 q1 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][1][c0]);
+        const float4 q2 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][2][c0]);
+        const float4 q3 = *reinterpret_cast<const threadgroup float4*>(&qs[ti][3][c0]);
+        const float d0 = simd_sum(metal::dot(kf, q0));
+        const float d1 = simd_sum(metal::dot(kf, q1));
+        const float d2 = simd_sum(metal::dot(kf, q2));
+        const float d3 = simd_sum(metal::dot(kf, q3));
+        if (lane == 0u) {
+          const float chunk_sc =
+              ws[ti][0] * metal::max(0.0f, d0) + ws[ti][1] * metal::max(0.0f, d1) +
+              ws[ti][2] * metal::max(0.0f, d2) + ws[ti][3] * metal::max(0.0f, d3);
+          const size_t s_idx = size_t(t_loc) * size_t(p.total_kv) + size_t(j);
+          if (h0 == 0u) scores_out[s_idx] = chunk_sc;
+          else scores_out[s_idx] += chunk_sc;
+        }
       }
     }
+    if (h0 + 4u < n_ih) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

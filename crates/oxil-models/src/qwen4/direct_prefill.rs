@@ -177,13 +177,14 @@ impl Qwen4MoeModel {
     /// Macs stay on `libmlx` (`1024..=2048`-token steps) to avoid 4x MoE DRAM re-reads on `M <= 512`.
     pub(super) fn direct_prefill_active(&self, backend: &MlxBackend) -> bool {
         let mode = prefill_backend_mode();
-        let allowed = match mode {
-            PrefillBackendMode::Mlx => false,
-            PrefillBackendMode::Direct => true,
-            PrefillBackendMode::Auto => direct_prefill_auto_eligible_for_ws(
-                backend.recommended_working_set_bytes().as_bytes(),
-            ),
-        };
+        let allowed = self.hyprex_active()
+            || match mode {
+                PrefillBackendMode::Mlx => false,
+                PrefillBackendMode::Direct => true,
+                PrefillBackendMode::Auto => direct_prefill_auto_eligible_for_ws(
+                    backend.recommended_working_set_bytes().as_bytes(),
+                ),
+            };
         allowed
             && self
                 .resolve_direct_prefill_plan(backend)
@@ -196,7 +197,7 @@ impl Qwen4MoeModel {
         &self,
         backend: &MlxBackend,
     ) -> Result<Option<Qwen4PlanDesc>, ModelError> {
-        if prefill_backend_mode() == PrefillBackendMode::Mlx {
+        if !self.hyprex_active() && prefill_backend_mode() == PrefillBackendMode::Mlx {
             return Ok(None);
         }
         let Some(plan) = self.resolve_direct_plan(backend)? else {
@@ -279,7 +280,7 @@ impl Qwen4MoeModel {
             hidden_raw,
             &eff_opts,
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
         self.commit_direct_prefill_metadata(cache, tokens, &prep.quest_written);
         Ok(Some((hidden_t, logits_t, taps_t, prep.gdn_s_starts)))

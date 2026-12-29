@@ -209,3 +209,18 @@ pub(crate) fn unpack_pair(
     let second = raw::pair_take_second(pair.pin_mut())?;
     Ok((Tensor::from_raw(first), Tensor::from_raw(second)))
 }
+
+pub(crate) fn unpack_quad(
+    mut quad: UniquePtr<raw::MlxArrayQuad>,
+) -> Result<(Tensor, Tensor, Tensor, Tensor), BackendError> {
+    let first = raw::quad_take_first(quad.pin_mut())?;
+    let second = raw::quad_take_second(quad.pin_mut())?;
+    let third = raw::quad_take_third(quad.pin_mut())?;
+    let fourth = raw::quad_take_fourth(quad.pin_mut())?;
+    Ok((
+        Tensor::from_raw(first),
+        Tensor::from_raw(second),
+        Tensor::from_raw(third),
+        Tensor::from_raw(fourth),
+    ))
+}

@@ -127,6 +127,11 @@ void m5_encode_dsa_and_moe_concurrent(
       e.dsa_ln_eps, split_k, 0u, 0u};
 
   const bool is_fitq = (d.expert_format == 2u);
+  const bool is_ggml_moe = (d.expert_format == kM5ExpertGgml);
+  const bool use_dedup = (T >= 2u && !is_ggml_moe);
+  const std::uint32_t w1_rtg = is_ggml_moe ? 128u : 32u;
+  const std::uint32_t w2_rtg = is_ggml_moe ? 32u : 8u;
+  const std::uint32_t moe_tg = is_ggml_moe ? 256u : 128u;
   const M5MoePsos mps = m5_moe_psos(psos, d.expert_format, d.fitq_w1_code, d.fitq_w2_code);
   const std::uint32_t M = T * e.moe_top_k;
   const std::uint32_t w1_rot_m = d.fitq_shared_w1_isign ? T : M;
@@ -170,7 +175,7 @@ void m5_encode_dsa_and_moe_concurrent(
       s.set_buffer(mk_buf(d.expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.fitq_rot), 3u);
       s.set_bytes(&rp1, sizeof(rp1), 4u);
       s.dispatch(MTLSizeMake(1u, w1_rot_m, 1u), MTLSizeMake(256u, 1u, 1u));
-    } else if (T >= 2u) {
+    } else if (use_dedup) {
       s.set_pipeline(psos.moe_bucket_compact);
       s.set_buffer(mk_buf(sc, L.mws_ids), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
       s.set_buffer(mk_buf(sc, L.dedup_offs), 2u); s.set_buffer(mk_buf(sc, L.dedup_slots), 3u);
@@ -181,7 +186,7 @@ void m5_encode_dsa_and_moe_concurrent(
       s.set_buffer(mk_buf(sc, L.mws_lat), 0u); s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
       s.set_buffer(mk_buf(d.expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.mws_mid), 3u);
       s.set_bytes(&mp, sizeof(mp), 4u);
-      s.dispatch(MTLSizeMake((e.moe_inter_dim + 31u) / 32u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake((e.moe_inter_dim + w1_rtg - 1u) / w1_rtg, e.moe_top_k, T), MTLSizeMake(moe_tg, 1u, 1u));
     }
   };
   auto enc_moe_b = [&]() {
@@ -202,7 +207,7 @@ void m5_encode_dsa_and_moe_concurrent(
       } else {
         run_w1(fw1->w1, 0u, 0u, 32u);
       }
-    } else if (T >= 2u) {
+    } else if (use_dedup) {
       s.set_pipeline(mps.w1_dedup);
       s.set_buffer(mk_buf(sc, L.mws_lat), 0u); s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
       s.set_buffer(mk_buf(sc, L.dedup_offs), 2u); s.set_buffer(mk_buf(sc, L.dedup_slots), 3u);
@@ -214,7 +219,7 @@ void m5_encode_dsa_and_moe_concurrent(
       s.set_buffer(mk_buf(sc, L.mws_mid), 0u); s.set_buffer(mk_buf(sc, L.mws_ids), 1u);
       s.set_buffer(mk_buf(sc, L.mws_w), 2u); s.set_buffer(mk_buf(d.expert_ptrs_buf), 3u);
       s.set_buffer(mk_buf(sc, L.mws_slot_out), 4u); s.set_bytes(&mp, sizeof(mp), 5u);
-      s.dispatch(MTLSizeMake((e.moe_latent_dim + 7u) / 8u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
+      s.dispatch(MTLSizeMake((e.moe_latent_dim + w2_rtg - 1u) / w2_rtg, e.moe_top_k, T), MTLSizeMake(moe_tg, 1u, 1u));
     }
   };
   auto enc_moe_c = [&]() {
@@ -225,7 +230,7 @@ void m5_encode_dsa_and_moe_concurrent(
       s.set_buffer(mk_buf(d.expert_ptrs_buf), 2u); s.set_buffer(mk_buf(sc, L.fitq_rot), 3u);
       s.set_bytes(&rp2, sizeof(rp2), 4u);
       s.dispatch(MTLSizeMake(1u, M, 1u), MTLSizeMake(256u, 1u, 1u));
-    } else if (T >= 2u) {
+    } else if (use_dedup) {
       s.set_pipeline(mps.w2_dedup);
       s.set_buffer(mk_buf(sc, L.mws_mid), 0u); s.set_buffer(mk_buf(sc, L.mws_w), 1u);
       s.set_buffer(mk_buf(sc, L.dedup_eids), 2u); s.set_buffer(mk_buf(sc, L.dedup_offs), 3u);
@@ -254,7 +259,7 @@ void m5_encode_dsa_and_moe_concurrent(
       } else {
         run_w2(fw2->w2, 0u, 0u, 48u);
       }
-    } else if (T >= 2u) {
+    } else if (use_dedup) {
       encode_moe_reduce_rmsnorm(s, psos, e, d.moe_latent_norm, sc, L, T);
     }
   };
@@ -292,12 +297,21 @@ void m5_encode_dsa_and_moe_concurrent(
   };
 
   // Wave 1: DSA Q/K/V (+ indexer wk/wproj/layernorm) || MoE gate + down.
-  m5_encode_linear(s, psos, sc, L.norm1, d.dsa_wq, sc, L.ws0, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm1, d.dsa_wk, sc, L.ws1, T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm1, d.dsa_wv, sc, L.ws2, T, false, false, e.relu2_clamp);
+  const bool use_xt =
+      (T == 4u && e.ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil &&
+       d.dsa_wq.format == kM5GpuLinearGgml);
+  id<MTLBuffer> xt_buf = use_xt ? e.ggml_tile_w_buf : nil;
+  if (use_xt) {
+    m5_encode_ggml_transpose_x4(s, psos, sc, L.norm1, xt_buf, 0u, e.dim);
+    m5_encode_ggml_transpose_x4(s, psos, sc, L.norm2, xt_buf, 65536u, e.dim);
+    s.barrier();
+  }
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, d.dsa_wq, sc, L.ws0, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, d.dsa_wk, sc, L.ws1, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, d.dsa_wv, sc, L.ws2, T, false, false, e.relu2_clamp);
   if (d.has_indexer) {
-    m5_encode_linear(s, psos, sc, L.norm1, d.idx_wk, sc, L.ws6, T, false, false, e.relu2_clamp);
-    m5_encode_linear(s, psos, sc, L.norm1, d.idx_w_proj, sc, L.ws7, T, false, false, e.relu2_clamp);
+    m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, d.idx_wk, sc, L.ws6, T, false, false, e.relu2_clamp);
+    m5_encode_linear_xt(s, psos, sc, L.norm1, xt_buf, 0u, d.idx_w_proj, sc, L.ws7, T, false, false, e.relu2_clamp);
     if (run_sparse) {
       const std::uint32_t D = e.dim;
       const float eps = e.dsa_ln_eps;
@@ -309,8 +323,8 @@ void m5_encode_dsa_and_moe_concurrent(
       s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     }
   }
-  m5_encode_linear(s, psos, sc, L.norm2, d.moe_gate, sc, L.mws_gate, T, false, true, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L.norm2, d.moe_down, sc, L.mws_lat, T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm2, xt_buf, 65536u, d.moe_gate, sc, L.mws_gate, T, false, true, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L.norm2, xt_buf, 65536u, d.moe_down, sc, L.mws_lat, T, false, false, e.relu2_clamp);
   s.barrier();
 
   // Wave 2: DSA kv_write (+ idx_k_write + idx_wq_b) || MoE router.

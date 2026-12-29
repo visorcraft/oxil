@@ -34,6 +34,11 @@ pub(super) fn direct_dflash_enabled() -> bool {
 #[must_use]
 pub(super) fn prefer_metal4_queue() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
+    // Fail-fast demotion: once the process is poisoned by a confirmed GPU-wait timeout, every
+    // new stream takes the independent Metal 3 queue regardless of the cached capability probe.
+    if oxil_metal::m4_poisoned() {
+        return false;
+    }
     *ENABLED.get_or_init(|| {
         if matches!(
             std::env::var("OXIL_NO_METAL4").as_deref(),
@@ -55,19 +60,18 @@ pub(super) fn prefer_metal4_queue() -> bool {
 }
 
 /// Returns the active Direct Metal queue/tier tag matching [`prefer_metal4_queue`].
+///
+/// MSL 4.0 NAX runs natively on both `MTL4CommandQueue` and `MTLCommandQueue`, so Apple10+
+/// hosts demoted to Metal 3 (`OXIL_NO_METAL4=1` or `m4_poisoned`) report `"direct-metal3-nax"`.
 #[must_use]
 pub fn active_direct_metal_tag() -> &'static str {
     let caps = oxil_metal::probe_caps();
-    if prefer_metal4_queue() {
-        if caps.has_metal4_nax {
-            "direct-metal4-nax"
-        } else if caps.has_metal4_queue {
-            "direct-metal4"
-        } else {
-            "direct-metal3"
-        }
-    } else {
-        "direct-metal3"
+    let m4 = !oxil_metal::m4_poisoned() && prefer_metal4_queue() && caps.has_metal4_queue;
+    match (m4, caps.has_metal4_nax) {
+        (true, true) => "direct-metal4-nax",
+        (true, false) => "direct-metal4",
+        (false, true) => "direct-metal3-nax",
+        (false, false) => "direct-metal3",
     }
 }
 
@@ -672,7 +676,7 @@ impl DFlash2DraftModel {
             ctx_stable,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
 
         if n_ctx > 0 {
             ring.seq_pos += n_ctx;

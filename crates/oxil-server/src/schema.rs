@@ -192,6 +192,15 @@ pub struct ChatCompletionRequest {
     /// Optional ordered MongrelKV binary page list (requires `--enable-mongrel-kv-dir`).
     #[serde(default)]
     pub mongrel_kv_pages: Option<Vec<oxil_mongrelkv::MongrelKvPageSpec>>,
+    /// Optional speculative-decoding request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub speculative: Option<Value>,
+    /// Optional bundled-MTP request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub mtp: Option<Value>,
+    /// Optional DFlash request marker (unsupported on Inkling 2).
+    #[serde(default)]
+    pub dflash: Option<Value>,
 }
 
 impl ChatCompletionRequest {
@@ -403,6 +412,15 @@ pub struct ChatExtraBody {
     /// Nested ordered MongrelKV binary page list.
     #[serde(default)]
     pub mongrel_kv_pages: Option<Vec<oxil_mongrelkv::MongrelKvPageSpec>>,
+    /// Nested speculative-decoding request marker.
+    #[serde(default)]
+    pub speculative: Option<Value>,
+    /// Nested bundled-MTP request marker.
+    #[serde(default)]
+    pub mtp: Option<Value>,
+    /// Nested DFlash request marker.
+    #[serde(default)]
+    pub dflash: Option<Value>,
 }
 
 impl ChatExtraBody {

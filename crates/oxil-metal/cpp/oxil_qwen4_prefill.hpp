@@ -96,6 +96,18 @@ id<MTLComputePipelineState> get_q4_moe_prefill_pso(
 id<MTLComputePipelineState> get_q4_moe_prefill_nax_pso(
     const char* fn, bool act_is_f16, std::uint32_t bits_r, std::uint32_t gs_r);
 
+void attach_q4_prefill_residency(
+    Qwen4Runtime& rt,
+    OxilCommandStream& s0,
+    OxilCommandStream* s1,
+    rust::Slice<const Qwen4LayerCacheDesc> caches,
+    rust::Slice<const Qwen4PrefillCapDesc> caps,
+    std::uint64_t hyprex_handle,
+    std::uint64_t extra0,
+    std::uint64_t extra1,
+    std::uint64_t extra2,
+    std::uint64_t extra3);
+
 // Prefill linear helpers with M5/M6 A8 NAX (`M >= 48`) + Apple7/8 prescale + Apple9 table16 reuse.
 void encode_q4_linear_prefill(
     OxilCommandStream& stream,

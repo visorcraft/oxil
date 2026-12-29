@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -104,6 +105,37 @@ class OxilContext {
   // Debounced to >= 60 s unless `force == true` (atexit hook flushes once on process exit).
   void flush_binary_archive(bool force = false);
 
+  // --- Narrow fail-fast: process-level Metal 4 poison + process-lifetime quarantine ----------
+  // Set on the first confirmed GPU-wait timeout. While set: every NEW `OxilCommandStream`
+  // constructs with `prefer_metal4 = false` (`queue_m3_`), and existing Metal 4 streams demote
+  // themselves on their next `begin()`; poisoned streams never wait on `queue_m4_` again.
+  bool m4_poisoned() const noexcept { return m4_poisoned_.load(std::memory_order_acquire); }
+  void note_m4_poisoned() noexcept;
+  // Test-only reset (see `oxil_metal_test_set_m4_poisoned`).
+  void reset_m4_poison_for_test() noexcept;
+  // Records the stalled submission's `MTLSharedEvent` + target so tap-buffer quarantine can wait
+  // for `signaledValue >= target`, then poisons the context.
+  void note_m4_stall(id<MTLSharedEvent> ev, std::uint64_t target) noexcept;
+  bool m4_stall_event_signaled() const noexcept;
+
+  // Handles of a dead Metal 4 submission that must never be released for the process lifetime
+  // (maintainer lifetime rule: the GPU may still write through the command buffer / allocators).
+  struct RetiredM4Submission {
+    id cb = nil;
+    id alloc0 = nil;
+    id alloc1 = nil;
+    id ring0 = nil;
+    id ring1 = nil;
+    id event = nil;
+    id arg_table = nil;
+    id fb_handler = nil;
+    std::shared_ptr<void> feedback_state;
+  };
+  // Moves `retired` into the process-lifetime quarantine vector (no allocator reset, no release).
+  void retire_m4_resources(RetiredM4Submission&& retired);
+  // Generic process-lifetime quarantine for owned engine objects (e.g. a replaced `OxilArena`).
+  void retire_owned(std::shared_ptr<void> obj);
+
  private:
   OxilContext();
   void init_binary_archive();
@@ -151,6 +183,15 @@ class OxilContext {
   bool weight_residency_capped_ = false;
   std::atomic<bool> weight_detached_ready_{false};
   OxilResidencyHeartbeat heartbeat_;
+
+  // Fail-fast quarantine state (process-lifetime; `OxilContext` is never destroyed).
+  std::atomic<bool> m4_poisoned_{false};
+  mutable std::mutex quarantine_mu_;
+  std::vector<RetiredM4Submission> retired_m4_;
+  std::vector<std::shared_ptr<void>> retired_owned_;
+  mutable std::mutex stall_mu_;
+  id<MTLSharedEvent> stall_event_ = nil;
+  std::uint64_t stall_target_ = 0;
 };
 
 #endif

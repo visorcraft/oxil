@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use crate::qwen4::ple_config::PLE_AUTO_MMAP_THRESHOLD_BYTES;
+use crate::qwen4::ple_config::{
+    PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES,
+};
 
 /// Conservative unified-memory footprint estimate for `Qwen4VisionTower` (`893 MB` BF16 + staging)
 /// used to guard against OOM before lazy on-demand loading.
@@ -10,6 +12,8 @@ pub const VISION_TOWER_EST_BYTES: u64 = 940 * 1024 * 1024;
 
 /// Default consecutive text-only turns before idle-evicting a lazily loaded `VisionTower` on `<= 52 GiB` Macs.
 pub const COMPACT_VISION_IDLE_TURNS: usize = 4;
+/// Consecutive text-only turns before idle-evicting a lazily loaded `VisionTower` on `64 GiB` (`<= 80 GiB`) Macs.
+pub const MID_RAM_VISION_IDLE_TURNS: usize = 16;
 
 /// Policy controlling when `Qwen4VisionTower` weights (`~893 MB` BF16) reside in GPU memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,14 +54,18 @@ impl VisionMode {
 
     /// Number of consecutive text-only turns after which a resident lazy `VisionTower` is evicted.
     ///
-    /// Returns `Some(4)` on `<= 52 GiB` Macs (reclaims `893 MB` quickly after an image turn) and
-    /// `None` (pressure-only eviction) on `> 52 GiB` Macs or when `Eager`/`Off`.
+    /// Returns `Some(4)` on `<= 52 GiB` Macs, `Some(16)` on `<= 80 GiB` Macs (reclaims `893 MB`
+    /// during long text-only coding sessions), and `None` on `> 80 GiB` Macs or `Eager`/`Off`.
     #[must_use]
     pub const fn idle_evict_text_turns(self, total_ram_bytes: u64) -> Option<usize> {
         match self {
             Self::Auto | Self::Lazy => {
                 if total_ram_bytes > 0 && total_ram_bytes <= PLE_AUTO_MMAP_THRESHOLD_BYTES {
                     Some(COMPACT_VISION_IDLE_TURNS)
+                } else if total_ram_bytes > 0
+                    && total_ram_bytes <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES
+                {
+                    Some(MID_RAM_VISION_IDLE_TURNS)
                 } else {
                     None
                 }
@@ -132,7 +140,11 @@ mod tests {
             VisionMode::Auto.idle_evict_text_turns(48 * GIB),
             Some(COMPACT_VISION_IDLE_TURNS)
         );
-        assert_eq!(VisionMode::Auto.idle_evict_text_turns(64 * GIB), None);
+        assert_eq!(
+            VisionMode::Auto.idle_evict_text_turns(64 * GIB),
+            Some(MID_RAM_VISION_IDLE_TURNS)
+        );
+        assert_eq!(VisionMode::Auto.idle_evict_text_turns(128 * GIB), None);
         assert_eq!(VisionMode::Eager.idle_evict_text_turns(24 * GIB), None);
         assert_eq!(VisionMode::Off.idle_evict_text_turns(24 * GIB), None);
 

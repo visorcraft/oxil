@@ -49,6 +49,7 @@ pub fn hash_sign_bytes_blake3(raw: &[u8]) -> [u8; 32] {
 }
 
 /// Dense FITQ trellis-coded linear projection (`oQh` v2 or native `.fitq` `packed`).
+#[derive(Clone)]
 pub struct TrellisLinear {
     /// FITQ trellis code (`t2`..`t6`).
     pub code: TrellisCode,
@@ -103,6 +104,7 @@ impl TrellisLinear {
 }
 
 /// Dense FITQ `plain8` rotated unsigned-8-bit linear projection (`s_row * (u8 - 128)`, §5.2).
+#[derive(Clone)]
 pub struct Plain8Linear {
     /// Output feature dimension `N`.
     pub out_features: usize,
@@ -152,6 +154,7 @@ impl Plain8Linear {
 }
 
 /// Homogeneous stacked `MoE` trellis projection (all `E` experts share one [`TrellisCode`], e.g. `oQh` v2).
+#[derive(Clone)]
 pub struct TrellisSwitchLinear {
     /// Shared FITQ trellis code across all `num_experts`.
     pub code: TrellisCode,
@@ -213,6 +216,7 @@ impl TrellisSwitchLinear {
 
 /// Heterogeneous stacked `MoE` trellis projection where individual experts may use different FITQ
 /// codes (`t2`..`t6`, FITQ §8.2 `--quality max`).
+#[derive(Clone)]
 pub struct TrellisMixedSwitchLinear {
     /// Number of routed experts `E`.
     pub num_experts: usize,

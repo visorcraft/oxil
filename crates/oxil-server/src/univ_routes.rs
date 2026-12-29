@@ -195,11 +195,7 @@ fn log_univ_telemetry(
 ) {
     let kv_mib = out.kv_cache_bytes as f64 / 1_048_576.0;
     let phys_gb = current_phys_footprint().as_bytes() as f64 / 1_073_741_824.0;
-    crate::health_diag::record_request_diag(
-        (out.block_size > 1).then_some(out.mean_accept_len),
-        out.prompt_tokens,
-        out.cached_tokens,
-    );
+    crate::health_diag::record_univ_outcome(out);
     info!(
         endpoint,
         arch,
@@ -234,7 +230,6 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         pressure, &state, phys, pool, batch,
     ))
 }
-
 fn univ_model_summary(state: &UniversalAppState) -> ModelSummary {
     ModelSummary {
         id: state.model_id.clone(),
@@ -459,6 +454,7 @@ pub(crate) async fn univ_chat_completions(
             while let Some(item) = batch_rx.recv().await {
                 match item {
                     UnivBatchEvent::Delta(ev) => {
+                        crate::health_diag::record_live_token(1);
                         let delta = match ev {
                             UnivStreamEvent::Content(s) => ChatDelta {
                                 role: None,
@@ -547,12 +543,13 @@ pub(crate) async fn univ_chat_completions(
                         break;
                     }
                     UnivBatchEvent::Error(e) => {
-                        eprintln!("[oxil-server] universal openai_sse error: {e}");
+                        let eng = EngineError::for_co_tenant(e);
+                        eprintln!("[oxil-server] universal openai_sse error: {eng}");
                         let err_json = serde_json::json!({
                             "error": {
-                                "message": e.to_string(),
+                                "message": eng.to_string(),
                                 "type": "server_error",
-                                "code": "internal_error"
+                                "code": if matches!(&eng, EngineError::GpuStall { .. }) { "gpu_stall" } else { "internal_error" }
                             }
                         });
                         let _ = sse_tx.send(Ok(Event::default().data(err_json.to_string())));
@@ -577,7 +574,7 @@ pub(crate) async fn univ_chat_completions(
                 break;
             }
             UnivBatchEvent::Error(e) => {
-                return Err(ApiError(EngineError::InvalidRequest(e.to_string())));
+                return Err(ApiError(EngineError::for_co_tenant(e)));
             }
         }
     }
@@ -781,9 +778,7 @@ async fn univ_anthropic_messages(
                     break;
                 }
                 UnivBatchEvent::Error(e) => {
-                    let _ = ev_tx.send(GenerationEvent::Error(EngineError::InvalidRequest(
-                        e.to_string(),
-                    )));
+                    let _ = ev_tx.send(GenerationEvent::Error(EngineError::for_co_tenant(e)));
                     break;
                 }
             }

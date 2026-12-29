@@ -1,4 +1,5 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_mistral5_hyprex.hpp"
 #include "oxil_mistral5_state.hpp"
 
 #include <algorithm>
@@ -19,10 +20,6 @@ inline BufRef mk_buf(id<MTLBuffer> b, std::size_t off = 0u) {
 
 inline BufRef mk_ref(const M5BufRef& r) {
   return mk_buf(r.buf, r.off);
-}
-
-inline std::size_t align64_bm(std::size_t n) {
-  return (n + 63u) & ~std::size_t(63u);
 }
 
 struct M5WideReadParamsHost {
@@ -50,7 +47,7 @@ struct M5DsaParamsHost {
 void ensure_batch_mtp_buffers(Mistral5EngineImpl& eng, std::uint32_t total_T, bool need_logits_buf) {
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t argmax_blocks =
-      std::max<std::size_t>(256u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
+      std::max<std::size_t>(4096u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
   const std::size_t need_av = std::size_t(total_T) * argmax_blocks * sizeof(float);
   const std::size_t need_ai = std::size_t(total_T) * argmax_blocks * sizeof(std::uint32_t);
   if (!eng.argmax_v_buf || eng.argmax_v_buf.length < need_av ||
@@ -211,12 +208,20 @@ void encode_dsa_batch_mtp_block(
         e.dsa_topk, e.kv_mode, sp ? 1u : 0u, attn_sc, idx_w_sc, e.dsa_ln_eps, sk, 0u, L};
   }
 
-  m5_encode_linear(s, psos, sc, L_sc.norm1, blk.dsa_wq, sc, L_sc.ws0, total_T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L_sc.norm1, blk.dsa_wk, sc, L_sc.ws1, total_T, false, false, e.relu2_clamp);
-  m5_encode_linear(s, psos, sc, L_sc.norm1, blk.dsa_wv, sc, L_sc.ws2, total_T, false, false, e.relu2_clamp);
+  const bool dsa_xt =
+      (total_T == 4u && e.ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil &&
+       blk.dsa_wq.format == kM5GpuLinearGgml);
+  id<MTLBuffer> xt_buf = dsa_xt ? e.ggml_tile_w_buf : nil;
+  if (dsa_xt) {
+    m5_encode_ggml_transpose_x4(s, psos, sc, L_sc.norm1, xt_buf, 0u, e.dim);
+    s.barrier();
+  }
+  m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.dsa_wq, sc, L_sc.ws0, total_T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.dsa_wk, sc, L_sc.ws1, total_T, false, false, e.relu2_clamp);
+  m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.dsa_wv, sc, L_sc.ws2, total_T, false, false, e.relu2_clamp);
   if (blk.has_indexer) {
-    m5_encode_linear(s, psos, sc, L_sc.norm1, blk.idx_wk, sc, L_sc.ws6, total_T, false, false, e.relu2_clamp);
-    m5_encode_linear(s, psos, sc, L_sc.norm1, blk.idx_w_proj, sc, L_sc.ws7, total_T, false, false, e.relu2_clamp);
+    m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.idx_wk, sc, L_sc.ws6, total_T, false, false, e.relu2_clamp);
+    m5_encode_linear_xt(s, psos, sc, L_sc.norm1, xt_buf, 0u, blk.idx_w_proj, sc, L_sc.ws7, total_T, false, false, e.relu2_clamp);
     if (any_sparse) {
       const std::uint32_t D = e.dim;
       const float eps = e.dsa_ln_eps;
@@ -421,6 +426,20 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
 
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
         const auto& b = eng->blocks[bi];
+        if (b.ffn_kind == 2u && b.stream_experts_ondemand && total_T <= 16u &&
+            m5_hyprex_async_mode_a_enabled()) {
+          m5_hyprex_run_block_async_mode_a(
+              *eng, s, psos, b, si, slot_ids.data(), B, L_sc, total_T, [&](OxilCommandStream& ms) {
+                if (!b.is_dsa) {
+                  encode_gdp_batch_mtp_block(ms, psos, *eng, b, bslots, L_sc, B, L, total_T);
+                } else {
+                  encode_dsa_batch_mtp_block(ms, psos, *eng, b, bslots, L_sc, B, L, total_T, max_total_kv);
+                }
+              });
+          m5_encode_wide_write_read_next(
+              s, psos, *eng, sc, L_sc, b.ffn_write_logit, b.ffn_ret_logit, true, total_T, bi, st);
+          continue;
+        }
         if (!b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand && total_T <= 4u) {
           m5_encode_gdp_and_moe_batch_concurrent(s, psos, *eng, b, bslots, L_sc, B, L, true);
           m5_encode_wide_write_read_next(
@@ -474,58 +493,8 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
               b.fitq_shared_w1_isign,
               sc, L_sc.norm1, sc, L_sc.norm2, sc, L_sc.upd1, sc, L_sc.upd2, L_sc, total_T);
         } else {
-          m5_encode_moe_router_and_shared(
-              s, psos, *eng,
-              b.moe_gate, b.moe_router_bias_f32, b.moe_down, b.shared_w1, b.shared_w2,
-              sc, L_sc.norm1, sc, L_sc.norm2, sc, L_sc.upd2, L_sc, total_T);
-          s.commit_and_wait();
-
-          const auto* topk_ids = reinterpret_cast<const std::uint32_t*>(
-              static_cast<const std::uint8_t*>(sc.contents) + L_sc.ws9);
-          const std::size_t total_slots = std::size_t(total_T) * eng->moe_top_k;
-          std::uint8_t seen[512] = {};
-          std::uint32_t uniq[512];
-          std::size_t u_cnt = 0u;
-          for (std::size_t i = 0u; i < total_slots; ++i) {
-            const std::uint32_t eid = topk_ids[i];
-            if (eid < eng->moe_num_experts && !seen[eid]) {
-              seen[eid] = 1u;
-              uniq[u_cnt++] = eid;
-            }
-          }
-          m5_ensure_staged_experts(*eng, u_cnt);
-
-          struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
-          const std::size_t w1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 2u);
-          const std::size_t s1_b = std::size_t(eng->moe_inter_dim) * (eng->moe_latent_dim / 32u);
-          const std::size_t w2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 2u);
-          const std::size_t s2_b = std::size_t(eng->moe_latent_dim) * (eng->moe_inter_dim / 32u);
-          const std::size_t o_s1 = align64_bm(w1_b);
-          const std::size_t o_w2 = o_s1 + align64_bm(s1_b);
-          const std::size_t o_s2 = o_w2 + align64_bm(w2_b);
-          const std::size_t stride = o_s2 + align64_bm(s2_b);
-          auto* dst_base = static_cast<std::uint8_t*>(eng->staged_experts_buf.contents);
-          const std::uint64_t gpu_base = eng->staged_experts_buf.gpuAddress;
-          auto* eptrs = static_cast<GpuMxfp4*>(eng->staged_eptrs_buf.contents);
-          for (std::size_t ui = 0u; ui < u_cnt; ++ui) {
-            const std::uint32_t eid = uniq[ui];
-            const auto& hloc = b.host_mxfp4_experts[eid];
-            const std::size_t off = ui * stride;
-            auto* dp = dst_base + off;
-            std::memcpy(dp, hloc.w1, w1_b);
-            std::memcpy(dp + o_s1, hloc.s1, s1_b);
-            std::memcpy(dp + o_w2, hloc.w2, w2_b);
-            std::memcpy(dp + o_s2, hloc.s2, s2_b);
-            eptrs[eid] = GpuMxfp4{
-                gpu_base + off, gpu_base + off + o_s1,
-                gpu_base + off + o_w2, gpu_base + off + o_s2};
-          }
-
-          s.begin();
-          eng->sync_residency_and_attach_stage_slots(s, si, slot_ids.data(), B);
-          m5_encode_moe_routed_tail(
-              s, psos, *eng, b.moe_up, b.moe_latent_norm,
-              eng->staged_eptrs_buf, 0u, -1, -1, false, sc, L_sc.upd1, L_sc, total_T);
+          m5_hyprex_run_moe_block(
+              *eng, s, psos, b, si, slot_ids.data(), B, L_sc, total_T, false, false);
         }
 
         m5_encode_wide_write_read_next(
@@ -555,9 +524,16 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
               eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
               total_T, eng->vocab_size);
         } else {
-          m5_encode_linear(
-              s, psos, sc, L_sc.final_h, eng->lm_head, eng->logits_buf, 0u,
-              total_T, false, true, eng->relu2_clamp);
+          const bool lm_xt =
+              (total_T == 4u && eng->lm_head.format == kM5GpuLinearGgml &&
+               eng->ggml_tile_w_buf != nil && psos.ggml.transpose_x4 != nil);
+          if (lm_xt) {
+            m5_encode_ggml_transpose_x4(s, psos, sc, L_sc.final_h, eng->ggml_tile_w_buf, 0u, eng->dim);
+            s.barrier();
+          }
+          m5_encode_linear_xt(
+              s, psos, sc, L_sc.final_h, lm_xt ? eng->ggml_tile_w_buf : nil, 0u,
+              eng->lm_head, eng->logits_buf, 0u, total_T, false, true, eng->relu2_clamp);
           s.barrier();
           m5_encode_argmax(
               s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
@@ -566,6 +542,7 @@ rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch_mtp(
       }
 
       s.commit_and_wait();
+      if (eng->hyprex_aux_stream) eng->hyprex_aux_stream->wait_and_check_committed();
     }
 
     const auto* fh_ptr = static_cast<const std::uint8_t*>(sc.contents) + L_sc.final_h;

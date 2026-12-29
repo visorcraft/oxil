@@ -25,6 +25,24 @@ pub(crate) mod raw_m5 {
         dim: u32,
     }
 
+    /// Live HYPREX v1 tiered expert cache telemetry for Mistral 5.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct M5HyprexStats {
+        active: bool,
+        pinned_layers: u32,
+        tiered_layers: u32,
+        arena_slots: u32,
+        total_tiered_experts: u32,
+        arena_bytes: u64,
+        bypass_bytes: u64,
+        resident_weight_bytes: u64,
+        hits: u64,
+        misses: u64,
+        prefill_bypass_loads: u64,
+        ssd_read_bytes: u64,
+        ssd_read_ms: f64,
+    }
+
     #[derive(Debug, Clone, Copy, Default)]
     struct M5VisionLayerDesc {
         attn_norm_off: u64,
@@ -69,6 +87,7 @@ pub(crate) mod raw_m5 {
 
     unsafe extern "C++" {
         include!("oxil_mistral5_state.hpp");
+        include!("oxil_mistral5_hyprex.hpp");
         include!("oxil_mistral5_vision.hpp");
         include!("oxil_mistral5_affine.hpp");
         include!("oxil_ggml.hpp");
@@ -169,6 +188,8 @@ pub(crate) mod raw_m5 {
         ) -> Result<Vec<u32>>;
         fn oxil_metal_m5_verify_batch_kernels() -> f32;
         fn oxil_metal_m5_verify_affine() -> f32;
+        fn oxil_metal_m5_hyprex_stats(handle: u64) -> Result<M5HyprexStats>;
+        fn oxil_metal_hyprex_selftest() -> Result<()>;
 
         fn oxil_metal_m5_vision_create(desc: &M5VisionInitDesc) -> Result<u64>;
         fn oxil_metal_m5_vision_destroy(handle: u64);

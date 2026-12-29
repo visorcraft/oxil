@@ -154,6 +154,13 @@ pub struct HealthResponse {
     /// Active decode execution backend (`"direct-metal4-nax"`, `"direct-metal3"`, or `"libmlx"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_backend: Option<String>,
+    /// Whether Apple10+ Metal 4 Neural Accelerators (NAX) are active on this engine.
+    pub nax_active: bool,
+    /// Whether HYPREX SSD-tiered MoE expert caching is active on this engine.
+    pub hyprex_active: bool,
+    /// Live HYPREX tiered expert cache telemetry when active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyprex: Option<serde_json::Value>,
     /// Maximum continuous-batching stream concurrency (`1..=DIRECT_BATCH_MAX_STREAMS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_batch_size: Option<usize>,
@@ -275,6 +282,12 @@ impl IntoResponse for ApiError {
                 "internal_error",
                 None,
             ),
+            EngineError::GpuStall { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "gpu_stall",
+                None,
+            ),
         };
 
         let body = serde_json::json!({
@@ -372,12 +385,59 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         ),
     };
 
-    let diag = Some(health_diag::snapshot(
+    // Fail-fast demotion: while the process is poisoned by a confirmed GPU-wait timeout every
+    // new stream constructs on `queue_m3_`, while Apple10+ NAX stays active on Metal 3.
+    let decode_backend = if oxil_metal::m4_poisoned() {
+        let tag = if oxil_metal::probe_caps().has_metal4_nax {
+            "direct-metal3-nax"
+        } else {
+            "direct-metal3"
+        };
+        decode_backend.map(|_| tag.to_owned())
+    } else {
+        decode_backend
+    };
+
+    let hyprex_stats = state
+        .engine
+        .as_ref()
+        .map(InferenceEngine::hyprex_stats)
+        .unwrap_or_default();
+    let mut diag_snap = health_diag::snapshot(
         qwen4_prefill_backend_label(decode_backend.as_deref()),
         qwen4_m4_fallback_reason(decode_backend.as_deref()),
         None,
-    ));
+    );
+    if hyprex_stats.active && hyprex_stats.resident_weight_bytes > 0 {
+        diag_snap.weight_residency_bytes = hyprex_stats.resident_weight_bytes;
+    }
+    let diag = Some(diag_snap);
+    let hyprex = hyprex_stats.active.then(|| {
+        let total = hyprex_stats.hits.saturating_add(hyprex_stats.misses);
+        #[allow(clippy::cast_precision_loss)]
+        let hit_rate = if total > 0 {
+            ((hyprex_stats.hits as f64) / (total as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        serde_json::json!({
+            "pinned_layers": hyprex_stats.pinned_layers,
+            "tiered_layers": hyprex_stats.tiered_layers,
+            "arena_slots": hyprex_stats.arena_slots,
+            "total_tiered_experts": hyprex_stats.total_tiered_experts,
+            "arena_bytes": hyprex_stats.arena_bytes,
+            "bypass_bytes": hyprex_stats.bypass_bytes,
+            "resident_weight_bytes": hyprex_stats.resident_weight_bytes,
+            "hits": hyprex_stats.hits,
+            "misses": hyprex_stats.misses,
+            "hit_rate": hit_rate,
+            "prefill_bypass_loads": hyprex_stats.prefill_bypass_loads,
+            "ssd_read_bytes": hyprex_stats.ssd_read_bytes,
+            "ssd_read_ms": (hyprex_stats.ssd_read_ms * 100.0).round() / 100.0,
+        })
+    });
 
+    let nax_active = decode_backend.as_deref().is_some_and(|b| b.contains("nax"));
     Json(HealthResponse {
         status: if pressure == MemoryPressureLevel::Hard {
             "degraded"
@@ -396,6 +456,9 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         kv_mode,
         ple_offload,
         decode_backend,
+        nax_active,
+        hyprex_active: hyprex_stats.active,
+        hyprex,
         max_batch_size,
         active_requests,
         queued_requests,
@@ -442,6 +505,8 @@ fn qwen4_prefill_backend_label(decode_backend: Option<&str>) -> &'static str {
 fn qwen4_m4_fallback_reason(decode_backend: Option<&str>) -> &'static str {
     if decode_backend.is_some_and(|b| b.contains("metal4")) {
         "none"
+    } else if oxil_metal::m4_poisoned() {
+        "metal4_poisoned"
     } else if oxil_backend::oxil_metal::perf_diag_snapshot().residency_capped {
         "working_set_cap"
     } else if !oxil_backend::oxil_metal::probe_caps().has_metal4_queue {
@@ -472,12 +537,16 @@ fn collect_model_summaries(state: &AppState) -> Vec<ModelSummary> {
     dirs.into_iter()
         .filter_map(|dir| ModelConfig::from_dir(&dir).ok())
         .map(|cfg| {
-            let hybrid_gdn = cfg.is_hybrid_gdn();
-            let (architecture, context_length) = match cfg.architecture {
+            let (architecture, context_length, hybrid_gdn) = match cfg.architecture {
                 ModelArchitecture::Qwen4Moe(q) => {
-                    ("qwen4_moe".to_owned(), q.max_position_embeddings)
+                    ("qwen4_moe".to_owned(), q.max_position_embeddings, true)
                 }
-                ModelArchitecture::Unsupported { model_type } => (model_type, 0),
+                ModelArchitecture::Inkling2Loop(q) => (
+                    q.architecture_name().to_owned(),
+                    q.max_position_embeddings,
+                    false,
+                ),
+                ModelArchitecture::Unsupported { model_type } => (model_type, 0, false),
             };
             ModelSummary {
                 id: cfg.model_id,
@@ -545,6 +614,9 @@ mod tests {
                 kv_mode: expected.map(|_| "tq4"),
                 ple_offload: expected,
                 decode_backend: expected.map(|_| "direct-metal3".to_owned()),
+                nax_active: false,
+                hyprex_active: false,
+                hyprex: None,
                 max_batch_size: expected.map(|_| 16),
                 active_requests: 0,
                 queued_requests: 0,

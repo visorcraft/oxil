@@ -7,10 +7,9 @@
 namespace oxil::metal {
 
 // High-occupancy fused on-the-fly GGML dense prefill MMA kernel (`BM=32, BN=64, BK=64`):
-// Uses `constant`-cache grids (`0 B` SRAM LUT -> `13.0 KB` total < `16 KB` -> 2 TGs/CU!) +
-// compile-time dead-stripped `fixed_type` decode directly into SRAM `Bs[64][68]` and FP32
-// `simdgroup_float8x8` accumulators, writing directly to `y_out` with ZERO 24 MiB BF16 DRAM
-// round-trip and ZERO `scatter_cols` pass.
+// Uses `constant`-cache grids (`0 B` SRAM LUT -> `13.1 KB` total < `16 KB` -> 2 TGs/CU!),
+// L2 `SW=4` band swizzle, `128 B` `tg_sxor[16]` + 1-cycle `popcount` signs, and single-scale
+// fused 16-element unpack into SRAM `Bs[64][68]` with FP32 `simdgroup_float8x8` accumulators.
 inline std::string build_ggml_gemm_source(int fixed_type = -1) {
   std::string src = build_ggml_dequant_source(fixed_type, /*use_const_lut=*/true);
   src += R"(
@@ -32,6 +31,14 @@ union GgmlDenseSmem {
   } ab;
   float Cs[32][64];
 };
+
+inline uint ggml_dense_iq2_sign_byte(uint idx7) {
+  return idx7 | ((popcount(idx7) & 1u) << 7u);
+}
+
+inline half4 ggml_dense_sxor_h4(half4 v, uint snib, const threadgroup ushort4* sxor) {
+  return as_type<half4>(as_type<ushort4>(v) ^ sxor[snib]);
+}
 
 inline void ggml_dense_load_as32(
     const device ushort* x_in,
@@ -58,8 +65,9 @@ inline void ggml_dense_load_as32(
 
 inline void ggml_dense_unpack16_rowmajor64(
     uint ggml_type, const device uint8_t* base, ulong row_b, uint gn, uint N,
-    uint g, uint q, uint r, const threadgroup uint* tg_lut, const threadgroup uchar* tg_signs,
+    uint g, uint q, uint r, const threadgroup ushort4* tg_sxor,
     threadgroup half (&Bs)[64][68]) {
+  (void)tg_sxor;
   threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&Bs[r][q << 4u]);
   if (gn >= N) {
     dst[0] = half4(0.0h); dst[1] = half4(0.0h); dst[2] = half4(0.0h); dst[3] = half4(0.0h);
@@ -68,8 +76,62 @@ inline void ggml_dense_unpack16_rowmajor64(
   const device uint8_t* w_row = base + ulong(gn) * row_b;
   const uint b32 = (g << 1u) + (q >> 1u);
   const uint l0 = (q & 1u) << 1u;
+  const uint sb = b32 >> 3u;
+  const uint ib32 = b32 & 7u;
+
+#if defined(OXIL_GGML_FIXED_TYPE) && OXIL_GGML_FIXED_TYPE == 17
+  const device uint8_t* blk = w_row + ulong(sb) * 74ULL;
+  const float d = ggml_ld_f16(blk);
+  const uint sc_b = uint(blk[66u + ib32]);
+  const float dl = d * (0.5f + float((l0 == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u))) * 0.25f;
+  const uint qpair = ggml_ld_u32(blk + 2u + (ib32 * 4u + l0) * 2u);
+  const uint q0 = qpair & 0xFFFFu, q1 = qpair >> 16u;
+  const uint idx0 = q0 & 511u, idx1 = q1 & 511u;
+  const uint s0 = ggml_dense_iq2_sign_byte(q0 >> 9u);
+  const uint s1 = ggml_dense_iq2_sign_byte(q1 >> 9u);
+  dst[0] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2xsGrid[2u * idx0]))      * dl), s0 & 0xFu, tg_sxor);
+  dst[1] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2xsGrid[2u * idx0 + 1u])) * dl), s0 >> 4u,  tg_sxor);
+  dst[2] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2xsGrid[2u * idx1]))      * dl), s1 & 0xFu, tg_sxor);
+  dst[3] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2xsGrid[2u * idx1 + 1u])) * dl), s1 >> 4u,  tg_sxor);
+  return;
+#elif defined(OXIL_GGML_FIXED_TYPE) && OXIL_GGML_FIXED_TYPE == 22
+  const device uint8_t* blk = w_row + ulong(sb) * 82ULL;
+  const float d = ggml_ld_f16(blk);
+  const uint sc_b = uint(blk[74u + ib32]);
+  const float dl = d * (0.5f + float((l0 == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u))) * 0.25f;
+  const uint qh_b = uint(blk[66u + ib32]);
+  const uint q2 = uint(ggml_ld_u16(blk + 2u + ib32 * 4u + l0));
+  const uint s2 = uint(ggml_ld_u16(blk + 34u + ib32 * 4u + l0));
+  const uint idx0 = (q2 & 0xFFu) | ((qh_b << (8u - 2u * l0)) & 0x300u);
+  const uint idx1 = (q2 >> 8u)   | ((qh_b << (6u - 2u * l0)) & 0x300u);
+  const uint s0 = s2 & 0xFFu, s1 = s2 >> 8u;
+  dst[0] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2sGrid[2u * idx0]))      * dl), s0 & 0xFu, tg_sxor);
+  dst[1] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2sGrid[2u * idx0 + 1u])) * dl), s0 >> 4u,  tg_sxor);
+  dst[2] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2sGrid[2u * idx1]))      * dl), s1 & 0xFu, tg_sxor);
+  dst[3] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq2sGrid[2u * idx1 + 1u])) * dl), s1 >> 4u,  tg_sxor);
+  return;
+#elif defined(OXIL_GGML_FIXED_TYPE) && OXIL_GGML_FIXED_TYPE == 21
+  const device uint8_t* blk = w_row + ulong(sb) * 110ULL;
+  const float d = ggml_ld_f16(blk);
+  const uint sc_b = uint(blk[106u + (ib32 >> 1u)]);
+  const uint sc_n = ((ib32 & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u);
+  const float db = d * float(1u + 2u * sc_n);
+  const uint qh_b = uint(blk[66u + ib32]);
+  const uint q4 = ggml_ld_u32(blk + 2u + ib32 * 8u + 2u * l0);
+  const uint s2 = uint(ggml_ld_u16(blk + 74u + ib32 * 4u + l0));
+  const uint i0a = (q4 & 0xFFu)          | ((qh_b << (8u - 2u * l0)) & 256u);
+  const uint i0b = ((q4 >> 8u)  & 0xFFu) | ((qh_b << (7u - 2u * l0)) & 256u);
+  const uint i1a = ((q4 >> 16u) & 0xFFu) | ((qh_b << (6u - 2u * l0)) & 256u);
+  const uint i1b = (q4 >> 24u)           | ((qh_b << (5u - 2u * l0)) & 256u);
+  dst[0] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq3sGrid[i0a])) * db), s2 & 0xFu,         tg_sxor);
+  dst[1] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq3sGrid[i0b])) * db), (s2 >> 4u) & 0xFu, tg_sxor);
+  dst[2] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq3sGrid[i1a])) * db), (s2 >> 8u) & 0xFu, tg_sxor);
+  dst[3] = ggml_dense_sxor_h4(half4(float4(as_type<uchar4>(kGgmlIq3sGrid[i1b])) * db), s2 >> 12u,         tg_sxor);
+  return;
+#else
+  (void)sb; (void)ib32;
   float4 lo, hi;
-  ggml_decode_8(ggml_type, w_row, b32, l0, tg_lut, tg_signs, lo, hi);
+  ggml_decode_8(ggml_type, w_row, b32, l0, nullptr, nullptr, lo, hi);
 #if !defined(OXIL_GGML_FIXED_TYPE) || OXIL_GGML_FIXED_TYPE == 0 || OXIL_GGML_FIXED_TYPE == 30
   dst[0] = half4(metal::clamp(lo, -65504.0f, 65504.0f));
   dst[1] = half4(metal::clamp(hi, -65504.0f, 65504.0f));
@@ -77,13 +139,14 @@ inline void ggml_dense_unpack16_rowmajor64(
   dst[0] = half4(lo);
   dst[1] = half4(hi);
 #endif
-  ggml_decode_8(ggml_type, w_row, b32, l0 + 1u, tg_lut, tg_signs, lo, hi);
+  ggml_decode_8(ggml_type, w_row, b32, l0 + 1u, nullptr, nullptr, lo, hi);
 #if !defined(OXIL_GGML_FIXED_TYPE) || OXIL_GGML_FIXED_TYPE == 0 || OXIL_GGML_FIXED_TYPE == 30
   dst[2] = half4(metal::clamp(lo, -65504.0f, 65504.0f));
   dst[3] = half4(metal::clamp(hi, -65504.0f, 65504.0f));
 #else
   dst[2] = half4(lo);
   dst[3] = half4(hi);
+#endif
 #endif
 }
 
@@ -96,13 +159,24 @@ kernel void oxil_ggml_gemm_mma(
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint n0 = tgp.x * 64u;
-  const uint t0 = tgp.y * 32u;
+  constexpr uint SW = 4u;
+  const uint grid_n = (p.N + 63u) >> 6u;
+  const uint grid_m = (p.T + 31u) >> 5u;
+  const uint lin = tgp.y * grid_n + tgp.x;
+  const uint grp = lin / (SW * grid_n);
+  const uint rem = lin - grp * (SW * grid_n);
+  const uint sw_m = metal::min(SW, grid_m - grp * SW);
+  const uint t0 = (grp * SW + (rem % sw_m)) * 32u;
+  const uint n0 = (rem / sw_m) * 64u;
   if (n0 >= p.N || t0 >= p.T) return;
   const uint nt = min(32u, p.T - t0);
 
   threadgroup GgmlDenseSmem smem;
-  OXIL_GGML_SETUP_LUT(p.ggml_type, tid, 128u);
+  threadgroup ushort4 tg_sxor[16];
+  if (tid < 16u) {
+    tg_sxor[tid] = (ushort4(tid) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const ulong row_b = ggml_row_bytes(p.ggml_type, p.K);
   const uint sg_m = (sg >> 1u) * 16u;
@@ -119,8 +193,8 @@ kernel void oxil_ggml_gemm_mma(
 
   for (uint g = 0u; g < (p.K >> 6u); ++g) {
     ggml_dense_load_as32(x_in, t0, nt, p.K, g << 6u, tid, smem.ab.As);
-    ggml_dense_unpack16_rowmajor64(p.ggml_type, w_in, row_b, n0 + b_r, p.N, g, b_q, b_r, tg_lut, tg_signs, smem.ab.Bs);
-    ggml_dense_unpack16_rowmajor64(p.ggml_type, w_in, row_b, n0 + b_r + 32u, p.N, g, b_q, b_r + 32u, tg_lut, tg_signs, smem.ab.Bs);
+    ggml_dense_unpack16_rowmajor64(p.ggml_type, w_in, row_b, n0 + b_r, p.N, g, b_q, b_r, tg_sxor, smem.ab.Bs);
+    ggml_dense_unpack16_rowmajor64(p.ggml_type, w_in, row_b, n0 + b_r + 32u, p.N, g, b_q, b_r + 32u, tg_sxor, smem.ab.Bs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ok_m0) {
 #pragma unroll

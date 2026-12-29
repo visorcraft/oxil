@@ -72,6 +72,8 @@ pub enum GgmlType {
     Mxfp4 = 39,
     /// FP8 E4M3 (1 byte per weight).
     F8E4M3 = 43,
+    /// Loyal Puli rotated ternary with per-16 gain + per-128 log scale (256 weights, 58 bytes).
+    Tq1G = 144,
 }
 
 impl GgmlType {
@@ -111,6 +113,7 @@ impl GgmlType {
             35 => Ok(Self::Tq2_0),
             39 => Ok(Self::Mxfp4),
             43 => Ok(Self::F8E4M3),
+            144 => Ok(Self::Tq1G),
             other => Err(ModelError::UnsupportedFormat(format!(
                 "unknown GGUF ggml_type id {other}"
             ))),
@@ -160,6 +163,7 @@ impl GgmlType {
             Self::Tq2_0 => "TQ2_0",
             Self::Mxfp4 => "MXFP4",
             Self::F8E4M3 => "F8_E4M3",
+            Self::Tq1G => "TQ1_G",
         }
     }
 
@@ -199,7 +203,8 @@ impl GgmlType {
             | Self::Iq4Xs
             | Self::Iq1M
             | Self::Tq1_0
-            | Self::Tq2_0 => 256,
+            | Self::Tq2_0
+            | Self::Tq1G => 256,
         }
     }
 
@@ -221,6 +226,7 @@ impl GgmlType {
             Self::Iq1S => 50,
             Self::Tq1_0 => 54,
             Self::Iq1M => 56,
+            Self::Tq1G => 58,
             Self::Iq2Xxs | Self::Tq2_0 => 66,
             Self::Iq2Xs => 74,
             Self::Iq2S => 82,
@@ -243,8 +249,10 @@ impl GgmlType {
             Self::F32
                 | Self::F16
                 | Self::Bf16
+                | Self::Q4_1
                 | Self::Q8_0
                 | Self::Q4K
+                | Self::Q5K
                 | Self::Q6K
                 | Self::Iq4Nl
                 | Self::Iq4Xs
@@ -256,6 +264,7 @@ impl GgmlType {
                 | Self::Iq1S
                 | Self::Iq1M
                 | Self::Mxfp4
+                | Self::Tq1G
         )
     }
 

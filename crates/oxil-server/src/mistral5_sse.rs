@@ -338,6 +338,7 @@ pub(crate) fn build_m5_openai_sse(
                     if cancel_bg.is_cancelled() || tok == eos {
                         continue;
                     }
+                    crate::health_diag::record_live_token(1);
                     non_eos_tokens += 1;
                     let piece =
                         utf8_dec.push_bytes(state.model.tokenizer.token_bytes(TokenId(tok)));
@@ -379,8 +380,14 @@ pub(crate) fn build_m5_openai_sse(
         let (dec_metrics, prefill_rep) = match done_res {
             Some(Ok(v)) => v,
             Some(Err(err)) => {
+                let eng = oxil_engine::EngineError::from(err);
+                let code = if matches!(&eng, oxil_engine::EngineError::GpuStall { .. }) {
+                    "gpu_stall"
+                } else {
+                    "internal_error"
+                };
                 let err_payload = json!({
-                    "error": {"message": err.to_string(), "type": "server_error"}
+                    "error": {"message": eng.to_string(), "type": "server_error", "code": code}
                 });
                 if let Ok(line) = serde_json::to_string(&err_payload) {
                     let _ = tx.send(Ok(Event::default().data(line)));

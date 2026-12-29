@@ -196,12 +196,16 @@ Qwen4BatchSpecOut oxil_metal_qwen4_forward_batch_spec(
     scan_lin(plan.lm_head); scan_parts(plan.final_hc.down_proj); scan_lin(plan.final_hc.up_proj);
 
     const bool has_ple_input = (ple_emb_buf != 0ULL) || !ple_emb_inline.empty();
+    if (plan.hyprex_handle != 0ULL) {
+      throw std::invalid_argument("oxil_metal_qwen4_forward_batch_spec unsupported with HYPREX tiered experts");
+    }
     for (std::uint32_t li = 0u; li < n_layers; ++li) {
       const auto& ly = plan.layers[li];
       scan_parts(ly.attn_hc.down_proj); scan_lin(ly.attn_hc.up_proj);
       scan_parts(ly.mlp_hc.down_proj); scan_lin(ly.mlp_hc.up_proj);
-      if (ly.moe.top_k == 0u || ly.moe.top_k > 8u || ly.moe.num_experts < ly.moe.top_k ||
-          ly.moe.num_experts > 512u || ly.attn_hc.hc_lowrank + HC > 1024u || ly.mlp_hc.hc_lowrank + HC > 1024u) {
+      if (ly.moe.top_k == 0u || ly.moe.top_k > 16u || M_tot * ly.moe.top_k > 256u ||
+          ly.moe.num_experts < ly.moe.top_k || ly.moe.num_experts > 512u ||
+          ly.attn_hc.hc_lowrank + HC > 1024u || ly.mlp_hc.hc_lowrank + HC > 1024u) {
         throw std::invalid_argument("oxil_metal_qwen4_forward_batch_spec layer bounds exceeded");
       }
       if (ly.ple.present) {

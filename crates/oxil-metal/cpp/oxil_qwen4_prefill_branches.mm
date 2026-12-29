@@ -170,7 +170,7 @@ void encode_q4_gdn_prefill(
   stream.set_buffer(conv_in, 0); stream.set_buffer(psc.gdn_fused, 1); stream.set_bytes(&ccp, sizeof(ccp), 2);
   stream.dispatch(MTLSizeMake((conv_dim + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 
-  const bool use_nax_gdn = stream.using_metal4() && oxil_q4_prefill_nax_gdn_ok();
+  const bool use_nax_gdn = stream.nax_enabled() && oxil_q4_prefill_nax_gdn_ok();
   const bool want_seam = (cap && cap->s_seam_buf != 0ULL && seam_tokens > 0u && seam_tokens < M);
   const BufRef seam_ref = want_seam ? BufRef{cap->s_seam_buf, cap->s_seam_off, 0} : state_in;
 
@@ -343,7 +343,7 @@ void encode_q4_qsa_prefill(
       lc.kv_is_tq4 ? 1u : 0u, fused_w, 0u, 0u, {}};
   Q4QsaNaxParams nax_ap{};
   std::memcpy(&nax_ap, &ap, sizeof(nax_ap));
-  const bool used_nax = stream.using_metal4() && oxil_attn_nax_prefill_ok() &&
+  const bool used_nax = stream.nax_enabled() && oxil_attn_nax_prefill_ok() &&
       qa.head_dim == 256u && qa.compress_ratio == 4u && (M >= 2u || !has_sparse) &&
       encode_qwen4_qsa_attn_nax(stream, psc.qsa_q, k_main, k_sc, v_main, v_sc, psc.qsa_top_blks,
           psc.qsa_gated, psc.qsa_q, psc.qsa_q, psc.qsa_q, psc.qsa_fused, nax_ap, f16);
@@ -397,7 +397,7 @@ void encode_q4_moe_prefill(
   const std::uint32_t H = plan.hidden_size, NI = m.intermediate_size, sh_ni = m.sh_gate_up.out_features / 2u;
   const bool f16 = plan.act_is_f16;
   const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
-  const bool nax_hw = stream.using_metal4() && oxil_q4_prefill_nax_moe_ok();
+  const bool nax_hw = stream.nax_enabled() && oxil_q4_prefill_nax_moe_ok();
 
   const bool pre_x = !bf16_hw;
   const auto lin_wants_t16 = [&](const DFlashLinearDesc& lin) noexcept {

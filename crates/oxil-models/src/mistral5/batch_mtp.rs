@@ -1,10 +1,45 @@
 //! Shared-weight concurrent MTP (`B = 1..=4`, `L = 2..=4`) execution wrappers on [`Mistral5Model`].
 
 use crate::ModelError;
+use crate::mistral5::batch::M5_MAX_BATCH_STREAMS;
 use crate::mistral5::hot_pool::metal_err;
-use crate::mistral5::{Mistral5Model, Mistral5SampleParams, SplitMix64, verify_sampled_draft};
+use crate::mistral5::{
+    Mistral5Model, Mistral5SampleParams, SplitMix64, m5_gpu_row_desc, verify_sampled_draft,
+};
 
 impl Mistral5Model {
+    /// Executes one zero-readback GPU-sampled lockstep continuous-batching step across `slot_ids`,
+    /// returning `[B]` sampled tokens directly (`0 B` logits readback across greedy & sampled rows).
+    pub fn forward_batch_step_sampled(
+        &self,
+        slot_ids: &[u32],
+        tokens: &[u32],
+        samples: &[Mistral5SampleParams],
+        rngs: &mut [&mut SplitMix64],
+    ) -> Result<Vec<u32>, ModelError> {
+        let batch_n = slot_ids.len();
+        if batch_n == 0
+            || batch_n > M5_MAX_BATCH_STREAMS
+            || tokens.len() != batch_n
+            || samples.len() != batch_n
+            || rngs.len() != batch_n
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "invalid Mistral 5 sampled batch size {batch_n}"
+            )));
+        }
+        let rows: Vec<_> = samples
+            .iter()
+            .zip(rngs.iter_mut())
+            .map(|(&s, r)| m5_gpu_row_desc(s, r, None))
+            .collect();
+        Ok(self
+            .engine
+            .forward_batch_sampled(slot_ids, tokens, &rows)
+            .map_err(metal_err)?
+            .tokens)
+    }
+
     /// Verifies one speculative draft token against a sampled target distribution row.
     pub fn verify_batch_sampled_draft(
         logits_row: &[f32],

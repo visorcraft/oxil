@@ -134,11 +134,16 @@ inline void oxil_a9_unpack8(
   a3 = as_type<bfloat2>(((u >> 12u) & 0x000F000Fu) | 0x43004300u);
 #elif OXIL_BITS == 8
   const device uint32_t* up = reinterpret_cast<const device uint32_t*>(p);
-  const uchar4 lo = as_type<uchar4>(up[0]), hi = as_type<uchar4>(up[1]);
-  a0 = bfloat2(float2(float(lo.x), float(hi.x)));
-  a1 = bfloat2(float2(float(lo.y), float(hi.y)));
-  a2 = bfloat2(float2(float(lo.z), float(hi.z)));
-  a3 = bfloat2(float2(float(lo.w), float(hi.w)));
+  const uint32_t u0 = up[0], u1 = up[1];
+  // 2x-rate FP16-pipe zero-centered exact unpack (`0..255 -> -128..+127`, 0-ULP in half & bfloat!).
+  const uint32_t p04 = (u0 & 0xFFu) | ((u1 & 0xFFu) << 16u);
+  const uint32_t p15 = ((u0 >> 8u)  & 0xFFu) | (((u1 >> 8u)  & 0xFFu) << 16u);
+  const uint32_t p26 = ((u0 >> 16u) & 0xFFu) | (((u1 >> 16u) & 0xFFu) << 16u);
+  const uint32_t p37 = (u0 >> 24u) | ((u1 >> 24u) << 16u);
+  a0 = bfloat2(as_type<half2>(p04 | 0x64006400u) - half2(1152.0h));
+  a1 = bfloat2(as_type<half2>(p15 | 0x64006400u) - half2(1152.0h));
+  a2 = bfloat2(as_type<half2>(p26 | 0x64006400u) - half2(1152.0h));
+  a3 = bfloat2(as_type<half2>(p37 | 0x64006400u) - half2(1152.0h));
 #elif OXIL_BITS == 2
   const uint32_t u = uint32_t(reinterpret_cast<const device uint16_t*>(p)[0]);
   const uint32_t v = (u & 0xFFu) | ((u & 0xFF00u) << 8u);
@@ -175,7 +180,7 @@ inline void oxil_a9_unpack8(
 __attribute__((always_inline))
 inline float oxil_a9_eff_bias(float sf, float bf) {
 #if OXIL_BITS == 8
-  (void)sf; return bf;
+  return fma(128.0f, sf, bf);
 #else
   return fma(-128.0f, sf, bf);
 #endif

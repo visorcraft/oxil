@@ -3,6 +3,7 @@
 
 #include "shaders/univ_attn.hpp"
 #include "shaders/univ_dflash.hpp"
+#include "shaders/univ_hadamard.hpp"
 #include "shaders/univ_ops.hpp"
 
 #include <algorithm>
@@ -242,6 +243,86 @@ bool test_indirect_batch_splits(
   return true;
 }
 
+bool test_hadamard_fwht512_and_scales(id<MTLDevice> dev, std::uint64_t& rng) {
+  auto& ctx = OxilContext::instance();
+  const bool bf16_hw = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16_hw ? 32u : 31u;
+  const std::string tag = bf16_hw ? "_bf16" : "_swbf16";
+  const std::string src = build_univ_hadamard_source(bf16_hw);
+  auto pso_fwht = ctx.get_pipeline("univ_st_fwht512_v1" + tag, src.c_str(), "univ_in_scale_fwht512", lv);
+  auto pso_out = ctx.get_pipeline("univ_st_out_sc_v1" + tag, src.c_str(), "univ_mul_out_scale", lv);
+  auto pso_wn = ctx.get_pipeline("univ_st_wnorm_v1" + tag, src.c_str(), "univ_weightless_rmsnorm_inplace", lv);
+  if (!pso_fwht || !pso_out || !pso_wn) return false;
+
+  constexpr std::uint32_t M = 3u, K = 1024u;
+  std::vector<std::uint16_t> x_bf(M * K);
+  std::vector<float> in_sc(K), out_sc(K);
+  for (auto& v : x_bf) v = f2bf(next_rf(rng));
+  for (std::uint32_t i = 0u; i < K; ++i) {
+    in_sc[i] = 0.5f + 0.5f * next_rf(rng);
+    out_sc[i] = 0.7f + 0.4f * next_rf(rng);
+  }
+
+  id<MTLBuffer> bx = mk_sh(dev, x_bf.data(), x_bf.size() * 2u);
+  id<MTLBuffer> bi = mk_sh(dev, in_sc.data(), in_sc.size() * 4u);
+  id<MTLBuffer> bo_s = mk_sh(dev, out_sc.data(), out_sc.size() * 4u);
+  id<MTLBuffer> by0 = mk_sh(dev, nullptr, x_bf.size() * 2u);
+  id<MTLBuffer> by1 = mk_sh(dev, x_bf.data(), x_bf.size() * 2u);
+
+  struct { std::uint32_t M, K, has_in, after; } hp0{M, K, 1u, 0u}, hp1{M, K, 1u, 1u};
+  struct { std::uint32_t M, N, p0, p1; } op{M, K, 0u, 0u};
+  struct { std::uint32_t M, H; float eps; std::uint32_t p0; } np{M, K, 1e-5f, 0u};
+  OxilCommandStream st(false, false);
+  st.begin();
+  // Case 0: out-of-place `fwht(x * in_scale)` followed by in-place `* out_scale`.
+  st.set_pipeline(pso_fwht);
+  st.set_buffer(wrap_all(bx), 0); st.set_buffer(wrap_all(bi), 1); st.set_buffer(wrap_all(by0), 2);
+  st.set_bytes(&hp0, sizeof(hp0), 3);
+  st.dispatch(MTLSizeMake(K / 512u, M, 1), MTLSizeMake(256, 1, 1));
+  st.barrier();
+  st.set_pipeline(pso_out);
+  st.set_buffer(wrap_all(by0), 0); st.set_buffer(wrap_all(bo_s), 1); st.set_bytes(&op, sizeof(op), 2);
+  st.dispatch(MTLSizeMake((K + 255u) / 256u, M, 1), MTLSizeMake(256, 1, 1));
+  // Case 1: in-place `fwht(x) * in_scale` followed by in-place weightless RMSNorm (token_embd path).
+  st.set_pipeline(pso_fwht);
+  st.set_buffer(wrap_all(by1), 0); st.set_buffer(wrap_all(bi), 1); st.set_buffer(wrap_all(by1), 2);
+  st.set_bytes(&hp1, sizeof(hp1), 3);
+  st.dispatch(MTLSizeMake(K / 512u, M, 1), MTLSizeMake(256, 1, 1));
+  st.barrier();
+  st.set_pipeline(pso_wn);
+  st.set_buffer(wrap_all(by1), 0); st.set_bytes(&np, sizeof(np), 1);
+  st.dispatch(MTLSizeMake(1, M, 1), MTLSizeMake(256, 1, 1));
+  st.commit_and_wait();
+
+  const double inv_s = 1.0 / std::sqrt(512.0);
+  const auto* g0 = static_cast<const std::uint16_t*>(by0.contents);
+  const auto* g1 = static_cast<const std::uint16_t*>(by1.contents);
+  for (std::uint32_t m = 0u; m < M; ++m) {
+    std::vector<double> r0(K, 0.0), r1(K, 0.0);
+    for (std::uint32_t blk = 0u; blk < K; blk += 512u) {
+      for (std::uint32_t i = 0u; i < 512u; ++i) {
+        double acc0 = 0.0, acc1 = 0.0;
+        for (std::uint32_t j = 0u; j < 512u; ++j) {
+          const double sgn = (__builtin_popcount(i & j) & 1) ? -1.0 : 1.0;
+          const double xv = double(bf2f(x_bf[m * K + blk + j]));
+          acc0 += sgn * (xv * double(in_sc[blk + j]));
+          acc1 += sgn * xv;
+        }
+        r0[blk + i] = double(bf2f(f2bf(float(acc0 * inv_s)))) * double(out_sc[blk + i]);
+        r1[blk + i] = double(bf2f(f2bf(float(acc1 * inv_s * double(in_sc[blk + i])))));
+      }
+    }
+    double ss = 0.0;
+    for (std::uint32_t k = 0u; k < K; ++k) ss += r1[k] * r1[k];
+    const double inv_rms = 1.0 / std::sqrt(ss / double(K) + 1e-5);
+    for (std::uint32_t k = 0u; k < K; ++k) {
+      if (std::fabs(double(bf2f(g0[m * K + k])) - r0[k]) > 0.02) return false;
+      if (std::fabs(double(bf2f(g1[m * K + k])) - r1[k] * inv_rms) > 0.02) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 bool oxil_metal_univ_selftest() {
@@ -330,7 +411,8 @@ bool oxil_metal_univ_selftest() {
     }
     return test_narrow_vocab_and_multi4(dev, rng) &&
            test_tree_kv_commit_and_accept(dev, pso_qk, pso_kvc, pso_as, pso_am, pso_acc, rng) &&
-           test_indirect_batch_splits(dev, pso_plan, pso_ind, pso_ired, pso_as, rng);
+           test_indirect_batch_splits(dev, pso_plan, pso_ind, pso_ired, pso_as, rng) &&
+           test_hadamard_fwht512_and_scales(dev, rng);
   }
 }
 

@@ -1,5 +1,6 @@
 #include "oxil_mistral5_state.hpp"
 
+#include "oxil-metal/src/ffi.rs.h"
 #include "oxil-metal/src/ffi_m5.rs.h"
 #include "oxil_mistral5_runtime.hpp"
 
@@ -474,7 +475,8 @@ bool oxil_metal_m5_selftest() {
         !psos.argmax_s1 || !psos.argmax_s2 ||
         !psos.gdp_prep || !psos.gdp_recur_h3 || !psos.gdp_commit_replay || !psos.gdp_gated_rmsnorm ||
         !psos.layernorm || !psos.dsa_idx_k_write || !psos.dsa_kv_write || !psos.dsa_idx_scores ||
-        !psos.dsa_topk_select || !psos.dsa_attn_splitk || !psos.dsa_attn_reduce ||
+        !psos.dsa_idx_scores_mma || !psos.dsa_topk_select || !psos.dsa_topk_select_pruned ||
+        !psos.dsa_attn_splitk || !psos.dsa_attn_reduce ||
         !psos.dsa_attn_mqa_prefill ||
         !psos.moe_router || !psos.moe_w1_mxfp4 || !psos.moe_w2_mxfp4 ||
         !psos.moe_w1_q3 || !psos.moe_w2_q3 || !psos.moe_bucket_compact ||
@@ -593,6 +595,55 @@ bool oxil_metal_m5_selftest() {
     }
     return ok;
   }
+}
+
+void oxil_metal_m5_reset_cache(std::uint64_t handle) {
+  auto* eng = lookup_m5_engine(handle);
+  std::lock_guard<std::mutex> lk(eng->mu);
+  auto& sl = eng->active_slot();
+  sl.kv_pos = 0u;
+  sl.mtp_kv_pos = 0u;
+  sl.last_spec_len = 0u;
+  sl.mtp_step0_synced = false;
+  eng->mtp_recent_high_tok = 0u;
+  for (auto& gs : sl.gdp_states) {
+    std::memset(gs.conv_state.contents, 0, gs.conv_state.length);
+    std::memset(gs.ssm_state.contents, 0, gs.ssm_state.length);
+  }
+  std::memset(sl.saved_hidden_buf.contents, 0, sl.saved_hidden_buf.length);
+}
+
+M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle) {
+  auto* eng = lookup_m5_engine(handle);
+  std::lock_guard<std::mutex> lk(eng->mu);
+  std::uint64_t kv_bytes = 0u;
+  std::uint64_t gdp_bytes = 0u;
+  for (const auto& kv : eng->slots) {
+    const auto& sl = *kv.second;
+    for (const auto& c : sl.dsa_caches) {
+      if (c.kv_buf) kv_bytes += static_cast<std::uint64_t>(c.kv_buf.length);
+      if (c.idx_k_buf) kv_bytes += static_cast<std::uint64_t>(c.idx_k_buf.length);
+    }
+    if (eng->mtp.enabled && sl.mtp_dsa_cache.kv_buf) {
+      kv_bytes += static_cast<std::uint64_t>(
+          sl.mtp_dsa_cache.kv_buf.length + sl.mtp_dsa_cache.idx_k_buf.length);
+    }
+    for (const auto& g : sl.gdp_states) {
+      gdp_bytes += static_cast<std::uint64_t>(
+          g.conv_state.length + g.ssm_state.length + g.step_conv_snap.length +
+          g.spec_k_buf.length + g.spec_v_buf.length + g.spec_g_buf.length + g.spec_beta_buf.length);
+    }
+  }
+  const auto& active = eng->active_slot();
+  return M5MemStats{
+      .mapped_shard_bytes = eng->mapped_shard_bytes,
+      .owned_weight_bytes = eng->owned_weight_bytes,
+      .kv_cache_bytes = kv_bytes,
+      .gdp_state_bytes = gdp_bytes,
+      .kv_pos = active.kv_pos,
+      .mtp_kv_pos = active.mtp_kv_pos,
+      .used_metal4 = eng->use_metal4,
+  };
 }
 
 }  // namespace oxil::metal

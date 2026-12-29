@@ -53,6 +53,12 @@ pub struct UserConfig {
     /// `NVMe` SSD cache cap in GiB (`0` disables cap).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssd_max_gb: Option<u64>,
+    /// HYPREX SSD-tiered MoE expert caching policy (`auto` or `off`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyprex: Option<String>,
+    /// Optional explicit HYPREX RAM budget cap in GiB (`None` = automatic working-set sizing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyprex_budget_gb: Option<f64>,
     /// Maximum tokens per semantic chunk (`>= 512`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_tokens: Option<usize>,
@@ -169,6 +175,23 @@ fn build_server_rows(
     let mem_val = active
         .memory_ceiling_gib
         .map_or_else(|| "auto (~85% RAM)".to_owned(), |g| format!("{g} GiB"));
+    let hyprex_val = if active.hyprex == "off" {
+        "off (RAM only)".to_owned()
+    } else {
+        "auto (SSD tiering > 92% working set)".to_owned()
+    };
+    let hyprex_src = if std::env::var("OXIL_HYPREX").is_ok_and(|v| !v.is_empty())
+        || parse_env_bool("OXIL_NO_HYPREX").is_some()
+    {
+        "env"
+    } else if file_cfg.hyprex.is_some() {
+        "config"
+    } else {
+        "default"
+    };
+    let hyprex_budget_val = active
+        .hyprex_budget_gb
+        .map_or_else(|| "auto".to_owned(), |g| format!("{g} GiB"));
     vec![
         (
             "model_dir",
@@ -233,6 +256,12 @@ fn build_server_rows(
             "ssd_max_gb",
             format!("{} GiB", active.ssd_max_gb),
             src("OXIL_SSD_MAX_GB", file_cfg.ssd_max_gb.is_some()),
+        ),
+        ("hyprex", hyprex_val, hyprex_src),
+        (
+            "hyprex_budget_gb",
+            hyprex_budget_val,
+            src("OXIL_HYPREX_BUDGET_GB", file_cfg.hyprex_budget_gb.is_some()),
         ),
         (
             "chunk_tokens",
@@ -342,6 +371,14 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
         }
         "ssd_cache_dir" => cfg.ssd_cache_dir = Some(expand_tilde(value).display().to_string()),
         "ssd_max_gb" => cfg.ssd_max_gb = Some(parse_num(value, "ssd_max_gb")?),
+        "hyprex" => cfg.hyprex = Some(parse_enum(value, "hyprex", &["auto", "off"])?),
+        "hyprex_budget_gb" => {
+            let v: f64 = parse_num(value, "hyprex_budget_gb")?;
+            if !v.is_finite() || v <= 0.0 || v > 1024.0 {
+                return Err("hyprex_budget_gb must be in (0, 1024]".to_owned());
+            }
+            cfg.hyprex_budget_gb = Some(v);
+        }
         "chunk_tokens" => {
             let n: usize = parse_num(value, "chunk_tokens")?;
             if n < 512 {
@@ -418,6 +455,8 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "vision" => cfg.vision = None,
         "ssd_cache_dir" => cfg.ssd_cache_dir = None,
         "ssd_max_gb" => cfg.ssd_max_gb = None,
+        "hyprex" => cfg.hyprex = None,
+        "hyprex_budget_gb" => cfg.hyprex_budget_gb = None,
         "chunk_tokens" => cfg.chunk_tokens = None,
         "memory_ceiling_gib" => cfg.memory_ceiling_gib = None,
         "allow_local_media" => cfg.allow_local_media = None,
@@ -506,5 +545,94 @@ fn parse_bool(raw: &str) -> Result<bool, String> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(format!("invalid boolean '{raw}' (expected: true | false)")),
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests {
+    use super::*;
+    use crate::server::build_server_args;
+
+    struct HyprexEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl HyprexEnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var_os(k))).collect())
+        }
+    }
+    impl Drop for HyprexEnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..).rev() {
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hyprex_config_and_server_args_roundtrip_and_respect_overrides() {
+        let _env_lock = crate::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("oxil_cli_hyprex_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("Swift-Qwen4-35B-A3B-MLX-6bit");
+        let cfg_file = root.join("config.json");
+        assert!(fs::create_dir_all(&model_dir).is_ok());
+        assert!(fs::write(model_dir.join("config.json"), "{}").is_ok());
+
+        let _guard = HyprexEnvGuard::new(&[
+            "OXIL_CONFIG_PATH",
+            "OXIL_HYPREX",
+            "OXIL_NO_HYPREX",
+            "OXIL_HYPREX_BUDGET_GB",
+        ]);
+        unsafe {
+            std::env::set_var("OXIL_CONFIG_PATH", &cfg_file);
+            std::env::remove_var("OXIL_HYPREX");
+            std::env::remove_var("OXIL_NO_HYPREX");
+            std::env::remove_var("OXIL_HYPREX_BUDGET_GB");
+        }
+
+        assert!(cmd_set("hyprex", "invalid").is_err());
+        assert!(cmd_set("hyprex_budget_gb", "0").is_err());
+        assert!(cmd_set("hyprex_budget_gb", "-4").is_err());
+        assert!(cmd_set("hyprex", "auto").is_ok());
+        assert!(cmd_set("hyprex_budget_gb", "18.5").is_ok());
+
+        let cfg = ServerConfig::from_env(None, None, Some(model_dir.clone()), None, false, false);
+        assert_eq!(cfg.hyprex, "auto");
+        assert_eq!(cfg.hyprex_budget_gb, Some(18.5));
+        let args = build_server_args(&cfg, &[]).unwrap_or_default();
+        assert!(args.windows(2).any(|w| w == ["--hyprex", "auto"]));
+        assert!(args.windows(2).any(|w| w == ["--hyprex-budget-gb", "18.5"]));
+
+        let extra = vec!["--hyprex-budget-gb".to_owned(), "24".to_owned()];
+        let args_ov = build_server_args(&cfg, &extra).unwrap_or_default();
+        assert_eq!(
+            args_ov
+                .iter()
+                .filter(|a| a.as_str() == "--hyprex-budget-gb")
+                .count(),
+            1
+        );
+
+        assert!(cmd_set("hyprex", "off").is_ok());
+        let cfg_off = ServerConfig::from_env(None, None, Some(model_dir), None, false, false);
+        let args_off = build_server_args(&cfg_off, &[]).unwrap_or_default();
+        assert!(args_off.windows(2).any(|w| w == ["--hyprex", "off"]));
+        assert!(!args_off.iter().any(|a| a == "--hyprex-budget-gb"));
+
+        assert!(cmd_unset("hyprex").is_ok());
+        assert!(cmd_unset("hyprex_budget_gb").is_ok());
+        let cleared = load();
+        assert_eq!(cleared.hyprex, None);
+        assert_eq!(cleared.hyprex_budget_gb, None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

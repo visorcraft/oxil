@@ -322,7 +322,7 @@ pub(crate) async fn enrich_messages_async(
             oxil_models::ModelError::InvalidShape(msg) => {
                 ApiError(EngineError::InvalidRequest(msg))
             }
-            other => ApiError(EngineError::Model(other)),
+            other => ApiError(EngineError::from(other)),
         })
 }
 
@@ -345,7 +345,7 @@ const fn build_usage(u: UsageStats) -> OpenAiUsage {
     }
 }
 
-async fn collect_json_response(
+pub(crate) async fn collect_json_response(
     mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
     id: String,
     created: u64,
@@ -364,6 +364,7 @@ async fn collect_json_response(
                 content: c,
                 reasoning: r,
             } => {
+                crate::health_diag::record_live_token(1);
                 content.push_str(&c);
                 reasoning.push_str(&r);
             }
@@ -418,7 +419,7 @@ async fn collect_json_response(
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_sse_response(
+pub(crate) fn build_sse_response(
     mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
     cancel: CancellationToken,
     id: String,
@@ -433,6 +434,7 @@ fn build_sse_response(
         while let Some(ev) = rx.recv().await {
             match ev {
                 GenerationEvent::Delta { content, reasoning } => {
+                    crate::health_diag::record_live_token(1);
                     let role = if sent_role {
                         None
                     } else {

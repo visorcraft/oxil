@@ -9,10 +9,12 @@ mod ffi_direct;
 mod ffi_extra;
 mod ffi_fitq;
 mod mlx_abi;
+mod ops_compile;
 mod ops_decode_fused;
 mod ops_direct;
 mod ops_fitq;
 mod ops_gdn_int8;
+mod ops_generic;
 mod ops_hypic;
 mod ops_kernels;
 mod ops_nn;
@@ -26,6 +28,7 @@ mod types;
 
 pub use error::BackendError;
 pub use mlx_abi::{MlxAbiStatus, MlxVersion, check_mlx_abi};
+pub use ops_compile::{CompiledFn, DecodeRunner, compile_fn};
 pub use ops_decode_fused::{
     HcDecodeOutput, HcDecodeWeights, HcPendingWrite, MoeDecodeWeights, QuantizedAffine,
 };

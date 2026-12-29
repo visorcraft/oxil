@@ -264,5 +264,18 @@ pub(crate) fn filter_shards<T>(paths: &mut Vec<T>, keep: impl Fn(usize) -> bool)
     remap
 }
 
+/// Detects `mlx-lm` pre-sanitized Qwen4 checkpoints (`model.layers.*`) with pre-folded RMSNorms.
+pub(crate) fn detect_pre_folded_norms(weight_map: &HashMap<String, String>) -> bool {
+    weight_map
+        .keys()
+        .any(|k| k.ends_with(".attn_hyper_connection.hc_norm.weight"))
+        && !weight_map.keys().any(|k| {
+            k.starts_with("language_model.")
+                || k.starts_with("model.language_model.")
+                || k.contains(".ngram_embedding.shards.")
+                || k.ends_with(".block_inject_weight.weight")
+        })
+}
+
 #[cfg(test)]
 mod tests;

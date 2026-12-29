@@ -192,6 +192,9 @@ impl Qwen4MoeModel {
         let mut running_tokens = reused_tokens;
         let mut last_hidden: Option<Tensor> = None;
         let mut mid_checkpoints: Vec<ServingMidCheckpoint> = Vec::new();
+        let prefill_t0 = Instant::now();
+        let mut last_progress_log = prefill_t0;
+        let log_progress = planned_tokens.saturating_sub(reused_tokens) >= 8_192;
 
         for idx in prefix_end..chunks.len() {
             let chunk_tokens = chunks[idx];
@@ -240,6 +243,26 @@ impl Qwen4MoeModel {
             )?;
             running_tokens += chunk_tokens.len();
             report.recomputed_tokens += chunk_tokens.len();
+            if log_progress
+                && running_tokens < planned_tokens
+                && last_progress_log.elapsed().as_secs_f64() >= 5.0
+            {
+                let dt = prefill_t0.elapsed().as_secs_f64().max(1e-3);
+                #[allow(clippy::cast_precision_loss)]
+                let tok_s = report.recomputed_tokens as f64 / dt;
+                #[allow(clippy::cast_precision_loss)]
+                let pct = (running_tokens as f64 * 100.0) / (planned_tokens.max(1) as f64);
+                #[allow(clippy::cast_precision_loss)]
+                let eta_s = if tok_s > 0.1 {
+                    planned_tokens.saturating_sub(running_tokens) as f64 / tok_s
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[oxil-q4] prefill progress done={running_tokens} total={planned_tokens} pct={pct:.1}% tok_s={tok_s:.1} eta_s={eta_s:.1}"
+                );
+                last_progress_log = Instant::now();
+            }
 
             if should_cache {
                 let (ple_conv_state_end, ple_token_history_end) =

@@ -519,17 +519,25 @@ pub fn build_engine_init_desc(
             &format!("{p}.shared_experts.w2"),
             mtp_sh_w1.out_dim as usize,
         )?;
+        let mtp_shortcut_key = format!("{p}.shortcut_moe_pre_norm.weight");
+        let mtp_has_shortcut = cfg.mtp_shortcut_moe && shards.get(&mtp_shortcut_key).is_some();
+        let mtp_ffn_norm = tref(shards, &format!("{p}.ffn_norm.weight"))?;
+        let mtp_shortcut_norm = if mtp_has_shortcut {
+            tref(shards, &mtp_shortcut_key)?
+        } else {
+            mtp_ffn_norm.clone()
+        };
         M5MtpDesc {
             enabled: true,
             depth: to_u32(cfg.mtp_depth, "mtp_depth")?,
             is_moe: cfg.mtp_is_moe,
-            shortcut_moe: cfg.mtp_shortcut_moe,
+            shortcut_moe: mtp_has_shortcut,
             norm_e: tref(shards, "mtp_norm_e.weight")?,
             norm_h: tref(shards, "mtp_norm_h.weight")?,
             final_norm: tref(shards, "mtp_norm.weight")?,
             input_proj: linear_desc(shards, "mtp_linear", cfg.dim * 2)?,
             attn_norm: tref(shards, &format!("{p}.attention_norm.weight"))?,
-            ffn_norm: tref(shards, &format!("{p}.ffn_norm.weight"))?,
+            ffn_norm: mtp_ffn_norm,
             dsa_wq: linear_desc(shards, &format!("{p}.attention.wq"), cfg.dim)?,
             dsa_wk: linear_desc(shards, &format!("{p}.attention.wk"), cfg.dim)?,
             dsa_wv: linear_desc(shards, &format!("{p}.attention.wv"), cfg.dim)?,
@@ -552,7 +560,7 @@ pub fn build_engine_init_desc(
                 &format!("{p}.attention.indexer.weights_proj"),
                 cfg.dim,
             )?,
-            shortcut_norm: tref(shards, &format!("{p}.shortcut_moe_pre_norm.weight"))?,
+            shortcut_norm: mtp_shortcut_norm,
             moe_gate: linear_desc(shards, &format!("{p}.gate"), cfg.dim)?,
             moe_router_bias: tref(shards, &format!("{p}.router_biases"))?,
             moe_down: linear_desc(shards, &format!("{p}.routed_expert_down_proj"), cfg.dim)?,

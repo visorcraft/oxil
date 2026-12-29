@@ -79,6 +79,8 @@ enum DriverState {
         seam_tokens: usize,
         decay_threshold: f32,
         prof: RecordProfiler,
+        skip_cache_chunk: Option<usize>,
+        hot_mode: Option<&'static str>,
     },
     /// Sentinel state after completion.
     Finished,
@@ -91,6 +93,7 @@ struct PackedExtracted {
     ssd_hydrated_chunks: usize,
     ssd_recorded_chunks: usize,
     ssd_hydrate_ms: f64,
+    hot_mode: Option<&'static str>,
 }
 
 /// Resumable, sub-chunk-interleaved prefill driver for continuous batching.
@@ -190,8 +193,92 @@ impl ChunkedPrefillDriver {
                 seam_tokens: cfg.seam_tokens,
                 decay_threshold: cfg.decay_threshold,
                 prof: RecordProfiler::from_env(),
+                skip_cache_chunk: None,
+                hot_mode: None,
             },
         })
+    }
+
+    /// Starts an incremental delta prefill from a checked-out live/rewound [`Qwen4Cache`] so
+    /// multi-agent continuous batching reuses in-RAM `HotSessionPool` state instead of recomputing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_from_hot_cache(
+        model: &Qwen4MoeModel,
+        backend: &MlxBackend,
+        model_id: &str,
+        chunks: Vec<Vec<TokenId>>,
+        matched_tokens: usize,
+        mut cache: Qwen4Cache,
+        store: &mut HypicStore,
+        kv_mode: KvQuantMode,
+        max_tokens: usize,
+        hot_mode: &'static str,
+    ) -> Result<Self, ModelError> {
+        let planned_tokens: usize = chunks.iter().map(Vec::len).sum();
+        if chunks.is_empty()
+            || matched_tokens == 0
+            || matched_tokens >= planned_tokens
+            || cache.offset() != matched_tokens
+        {
+            return Err(ModelError::InvalidShape(
+                "invalid hot cache resume boundary for ChunkedPrefillDriver".into(),
+            ));
+        }
+        store.begin_request(planned_tokens);
+        let reserve_tokens = planned_tokens + max_tokens.min(BATCH_PRE_RESERVE_OUTPUT_CAP);
+        cache.reserve_tokens(backend, model.config(), reserve_tokens)?;
+
+        let (mut chunk_idx, mut sub_offset, mut acc) = (0usize, 0usize, 0usize);
+        for (i, ch) in chunks.iter().enumerate() {
+            if acc + ch.len() > matched_tokens {
+                chunk_idx = i;
+                sub_offset = matched_tokens - acc;
+                break;
+            }
+            acc += ch.len();
+        }
+        let chunk_refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
+        let hashes = ChunkMatcher::compute_hashes(model_id, &chunk_refs);
+        let cfg = store.planner_config();
+        let n_qsa = model.config().full_attention_layer_count();
+        let mut report = empty_report(planned_tokens);
+        report.prefix_reused_tokens = matched_tokens;
+        Ok(Self {
+            model_id: model_id.to_owned(),
+            kv_mode,
+            chunks,
+            state: DriverState::Streaming {
+                cache,
+                hashes,
+                chunk_idx,
+                sub_offset,
+                sub_idx: 0,
+                qsa_parts: (0..n_qsa).map(|_| Vec::new()).collect(),
+                gdn_acc: None,
+                running_tokens: matched_tokens,
+                report,
+                ssd_hydrated_chunks: 0,
+                ssd_recorded_chunks: 0,
+                ssd_hydrate_ms: 0.0,
+                seam_tokens: cfg.seam_tokens,
+                decay_threshold: cfg.decay_threshold,
+                prof: RecordProfiler::from_env(),
+                skip_cache_chunk: (sub_offset > 0).then_some(chunk_idx),
+                hot_mode: Some(hot_mode),
+            },
+        })
+    }
+
+    /// Returns the total prompt context tokens currently materialized (or planned) in this driver,
+    /// used by `BatchScheduler` to scale Decode-First prefill micro-chunk budgets cleanly.
+    #[must_use]
+    pub fn current_context_tokens(&self) -> usize {
+        match &self.state {
+            DriverState::Streaming { running_tokens, .. } => *running_tokens,
+            DriverState::SuffixStitch { .. } | DriverState::Finished => {
+                self.chunks.iter().map(Vec::len).sum()
+            }
+        }
     }
 
     /// Returns `Some(remaining_tokens)` when this driver's remaining tail (`chunks[chunk_idx..]`)
@@ -264,6 +351,7 @@ impl ChunkedPrefillDriver {
                 ssd_hydrated_chunks,
                 ssd_recorded_chunks,
                 ssd_hydrate_ms,
+                hot_mode,
                 ..
             } = state
             else {
@@ -278,6 +366,7 @@ impl ChunkedPrefillDriver {
                 ssd_hydrated_chunks,
                 ssd_recorded_chunks,
                 ssd_hydrate_ms,
+                hot_mode,
             });
         }
 
@@ -325,11 +414,13 @@ impl ChunkedPrefillDriver {
         for (b, (mut ex, logits)) in extracted.into_iter().zip(per_stream_logits).enumerate() {
             let added = slices[b].len();
             ex.report.recomputed_tokens += added;
-            let cache_mode = if ex.report.prefix_reused_tokens > 0 {
-                "prefix_restore"
-            } else {
-                "cold"
-            };
+            let cache_mode = ex
+                .hot_mode
+                .unwrap_or(if ex.report.prefix_reused_tokens > 0 {
+                    "prefix_restore"
+                } else {
+                    "cold"
+                });
             out.push(ChunkedPrefillDone {
                 logits,
                 cache: ex.cache,
@@ -364,6 +455,7 @@ impl ChunkedPrefillDriver {
                 let t_hyd = Instant::now();
                 let ssd_hydrated_chunks = store.hydrate_for_plan(backend, &plan)?;
                 let ssd_hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
+                let writes_before = store.ssd_chunk_writes();
                 let chunk_refs: Vec<&[TokenId]> = self.chunks.iter().map(Vec::as_slice).collect();
                 let (final_hidden, cache, report) = model.prefill_with_hypic_hidden(
                     backend,
@@ -380,6 +472,9 @@ impl ChunkedPrefillDriver {
                 if store.has_ssd_tier() {
                     let _ = store.evict_ram_to_budget(hypic_ram_budget);
                 }
+                let ssd_recorded_chunks =
+                    usize::try_from(store.ssd_chunk_writes().saturating_sub(writes_before))
+                        .unwrap_or(0);
                 backend.clear_cache();
                 let logits = finish_last_logits(model, backend, &final_hidden)?;
                 let cache_mode = if report.stitched_tokens > 0 {
@@ -394,7 +489,7 @@ impl ChunkedPrefillDriver {
                     cache,
                     report,
                     ssd_hydrated_chunks,
-                    ssd_recorded_chunks: 0,
+                    ssd_recorded_chunks,
                     ssd_hydrate_ms,
                     cache_mode,
                 }))
@@ -415,7 +510,10 @@ impl ChunkedPrefillDriver {
                 seam_tokens,
                 decay_threshold,
                 mut prof,
+                skip_cache_chunk,
+                hot_mode,
             } => {
+                let writes_before = store.ssd_chunk_writes();
                 let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
                 let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
                 let hypic_ram_budget = hypic_ram_budget_for_ws(store, tight_ws, ws_bytes);
@@ -429,7 +527,8 @@ impl ChunkedPrefillDriver {
                 );
                 let worth_hypic_ram =
                     store.records_to_ssd() || chunk_idx == 0 || chunk_tokens.len() >= 128;
-                let should_cache = allow_ram_only
+                let should_cache = skip_cache_chunk != Some(chunk_idx)
+                    && allow_ram_only
                     && worth_hypic_ram
                     && (!is_last
                         || (self.chunks.len() > 1
@@ -580,13 +679,15 @@ impl ChunkedPrefillDriver {
                                 ple_token_history_end,
                             },
                         };
-                        let boundary = PrefixBoundarySnapshot::referencing_chunk(
-                            chain_hash,
-                            running_tokens,
-                            content_hash,
-                        );
-                        store.insert_chunk_checked(entry, Some(boundary))?;
-                        ssd_recorded_chunks += 1;
+                        let can_chain = chunk_idx == 0 || store.has_chain(hashes[chunk_idx - 1].1);
+                        let boundary = can_chain.then(|| {
+                            PrefixBoundarySnapshot::referencing_chunk(
+                                chain_hash,
+                                running_tokens,
+                                content_hash,
+                            )
+                        });
+                        store.insert_chunk_checked(entry, boundary)?;
                         if store.has_ssd_tier() {
                             let _ = store.evict_ram_to_budget(hypic_ram_budget);
                         } else {
@@ -609,15 +710,18 @@ impl ChunkedPrefillDriver {
                     } else {
                         let _ = store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
                     }
+                    ssd_recorded_chunks +=
+                        usize::try_from(store.ssd_chunk_writes().saturating_sub(writes_before))
+                            .unwrap_or(0);
                     if report.recomputed_tokens >= 1_024 || step_cap <= 1_024 {
                         backend.clear_cache();
                     }
                     let logits = finish_last_logits(model, backend, &hidden)?;
-                    let cache_mode = if report.prefix_reused_tokens > 0 {
+                    let cache_mode = hot_mode.unwrap_or(if report.prefix_reused_tokens > 0 {
                         "prefix_restore"
                     } else {
                         "cold"
-                    };
+                    });
                     return Ok(Some(ChunkedPrefillDone {
                         logits,
                         cache,
@@ -628,6 +732,10 @@ impl ChunkedPrefillDriver {
                         cache_mode,
                     }));
                 }
+
+                ssd_recorded_chunks +=
+                    usize::try_from(store.ssd_chunk_writes().saturating_sub(writes_before))
+                        .unwrap_or(0);
 
                 if tight_ws || step_cap <= 1_024 || (sub_idx > 0 && sub_idx.is_multiple_of(4)) {
                     backend.clear_cache();
@@ -648,6 +756,8 @@ impl ChunkedPrefillDriver {
                     seam_tokens,
                     decay_threshold,
                     prof,
+                    skip_cache_chunk,
+                    hot_mode,
                 };
                 Ok(None)
             }

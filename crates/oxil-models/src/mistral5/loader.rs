@@ -55,7 +55,7 @@ pub struct M5TensorLoc {
 pub struct Mistral5ShardSet {
     /// Paths to each shard in deterministic sorted order.
     pub shard_paths: Vec<PathBuf>,
-    /// Memory-mapped shard files (zero-copy `MAP_PRIVATE`).
+    /// Memory-mapped shard files (zero-copy `PROT_READ | MAP_SHARED`).
     pub shards: Vec<SafetensorsMmap>,
     /// Full map of tensor name -> exact location inside [`Self::shards`].
     pub tensors: HashMap<String, M5TensorLoc>,

@@ -545,7 +545,7 @@ void encode_q4_moe_block(
   const auto nax_bits_ok = [](std::uint32_t b) noexcept {
     return b == 0u || b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
   };
-  const bool use_chained_nax = stream.using_metal4() && oxil_nax_reg_available() &&
+  const bool use_chained_nax = stream.nax_enabled() && oxil_nax_reg_available() &&
       !separate_shared && L >= 3u && L <= 32u && H <= 4096u && m.num_experts <= 256u &&
       (H % 64u) == 0u && (m.intermediate_size % 64u) == 0u &&
       nax_bits_ok(m.rt_gate_up.bits) && nax_bits_ok(m.sh_gate_up.bits) &&
@@ -654,7 +654,7 @@ void encode_q4_moe_block(
   }
   oxil_stage_prof_mark(stream, kProfMoeGuS, 2);
 
-  const bool nax_hw = stream.using_metal4() && OxilContext::instance().caps().has_metal4_nax;
+  const bool nax_hw = stream.nax_enabled();
   const auto nax_bits = [](std::uint32_t b) noexcept {
     return b == 0u || b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
   };
@@ -714,7 +714,7 @@ void encode_q4_moe_block(
   const BufRef sh_dn_w = separate_shared ? rt_dn_w : BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0};
   const BufRef sh_dn_s = separate_shared ? rt_dn_w : BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0};
   const BufRef sh_dn_b = separate_shared ? rt_dn_w : BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0};
-  if (!separate_shared && L == 1u && m.top_k >= 1u && m.top_k <= 8u) {
+  if (!separate_shared && L == 1u && m.top_k >= 1u && m.top_k <= 16u) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
     stream.set_buffer(rt_dn_w, 1); stream.set_buffer(rt_dn_s, 2); stream.set_buffer(rt_dn_b, 3);

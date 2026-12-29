@@ -394,7 +394,10 @@ pub(crate) fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
 
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn metal_err(e: oxil_metal::MetalError) -> ModelError {
-    ModelError::InvalidShape(e.to_string())
+    match e {
+        oxil_metal::MetalError::GpuWaitTimeout { secs } => ModelError::GpuStall { secs },
+        other @ oxil_metal::MetalError::Runtime(_) => ModelError::InvalidShape(other.to_string()),
+    }
 }
 
 #[cfg(test)]

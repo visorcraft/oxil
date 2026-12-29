@@ -654,10 +654,9 @@ pub fn build_mlx_engine_init_desc(
             enabled: true,
             depth: to_u32(depth, "mtp_depth")?,
             is_moe: true,
-            shortcut_moe: cfg.mtp_shortcut_moe
-                || shards
-                    .get(&format!("{mp}.mlp.shortcut_norm.weight"))
-                    .is_some(),
+            shortcut_moe: shards
+                .get(&format!("{mp}.mlp.shortcut_norm.weight"))
+                .is_some(),
             norm_e: tref(shards, &join_lm("mtp.norm_e.weight"))?,
             norm_h: tref(shards, &join_lm("mtp.norm_h.weight"))?,
             final_norm: tref(shards, &join_lm("mtp.norm.weight"))?,
@@ -696,7 +695,14 @@ pub fn build_mlx_engine_init_desc(
                 0,
                 None,
             )?,
-            shortcut_norm: tref(shards, &format!("{mp}.mlp.shortcut_norm.weight"))?,
+            shortcut_norm: if shards
+                .get(&format!("{mp}.mlp.shortcut_norm.weight"))
+                .is_some()
+            {
+                tref(shards, &format!("{mp}.mlp.shortcut_norm.weight"))?
+            } else {
+                tref(shards, &format!("{mp}.post_attention_layernorm.weight"))?
+            },
             moe_gate: mlx_linear_slice(shards, &format!("{mp}.mlp.gate"), cfg.dim, 0, None)?,
             moe_router_bias: tref(shards, &format!("{mp}.mlp.router_biases"))?,
             moe_down: mlx_linear_slice(

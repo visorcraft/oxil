@@ -26,6 +26,14 @@ pub enum BackendError {
     #[error("invalid tensor shape: {0}")]
     InvalidShape(String),
 
+    /// A CoW detach / in-place write was refused because the process's Metal 4 queue is poisoned
+    /// after a GPU-wait timeout: the dead submission may still reference the source buffers.
+    #[error("Metal 4 GPU wait timed out after {secs}s")]
+    GpuStall {
+        /// Effective wait/abandon threshold in seconds.
+        secs: u64,
+    },
+
     /// Underlying libmlx C++ call raised an exception.
     #[error("libmlx operation failed: {0}")]
     MlxFault(String),
