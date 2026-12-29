@@ -63,7 +63,7 @@ pub(crate) async fn chat_completions_handler(
 
     let (enable_thinking, req_effort) = req.resolve_reasoning_controls();
     if mongrel_kv.is_some() {
-        crate::mongrelkv::reject_openai_thinking_for_mongrel_kv(enable_thinking, req_effort)?;
+        crate::mongrelkv::reject_openai_thinking_for_mongrel_kv(&req, enable_thinking, req_effort)?;
     }
     let effort = if mongrel_kv.is_some() {
         oxil_models::ReasoningEffort::Off

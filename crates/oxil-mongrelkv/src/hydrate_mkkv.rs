@@ -39,7 +39,10 @@ pub(crate) fn hydrate_mkkv_pages(
         }
         check_request_sys_expectation(spec, request_system_prompt_sha256)?;
         let page = decode_mkkv_with_options(&bundle.blob, config.strict_bolt_geometry)?;
-        let policy = config.build_page_policy(spec)?;
+        let mut policy = config.build_page_policy(spec)?;
+        if bundle.manifest.is_none() {
+            policy.current_unix_ts = None;
+        }
         verify_page_security(
             &bundle.blob,
             &policy,

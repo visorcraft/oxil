@@ -35,7 +35,10 @@ pub(crate) fn hydrate_mhsp_page(
         )));
     }
     let page = Qwen4StatePage::decode(&bundle.blob)?;
-    let policy = config.build_page_policy(spec)?;
+    let mut policy = config.build_page_policy(spec)?;
+    if bundle.manifest.is_none() {
+        policy.current_unix_ts = None;
+    }
     verify_page_security(
         &bundle.blob,
         &policy,
@@ -231,7 +234,10 @@ pub(crate) fn hydrate_chsp_page(
         )));
     }
     let page = CascadeStatePage::decode(&bundle.blob)?;
-    let policy = config.build_page_policy(spec)?;
+    let mut policy = config.build_page_policy(spec)?;
+    if bundle.manifest.is_none() {
+        policy.current_unix_ts = None;
+    }
     verify_page_security(
         &bundle.blob,
         &policy,

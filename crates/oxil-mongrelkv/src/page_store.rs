@@ -453,14 +453,7 @@ fn put_page_inner(
         .unwrap_or("")
         .to_ascii_lowercase();
     let header_tenant = header_str(headers, &["x-tenant-id"]);
-    let header_handle = header_str(
-        headers,
-        &[
-            "x-mongrelkv-handle",
-            "x-tripi-mkkv-handle",
-            "x-mongrelkv-page-id",
-        ],
-    );
+    let header_handle = header_str(headers, &["x-mongrelkv-handle", "x-mongrelkv-page-id"]);
 
     if content_type.starts_with("application/octet-stream") {
         let tenant = header_tenant.unwrap_or("default");

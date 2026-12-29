@@ -317,6 +317,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     let mut model_root = expand_tilde(&cli.model_dir);
     let home = home_dir();
+    cli.mongrel_kv.reject_adapter(cli.adapter.is_some())?;
     if !cli.no_load
         && let Some(ref adapter_raw) = cli.adapter
     {

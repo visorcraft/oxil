@@ -13,7 +13,6 @@ use axum::response::Response;
 use axum::routing::{delete, get, post};
 use clap::Args;
 use oxil_engine::EngineError;
-use oxil_models::ReasoningEffort;
 use oxil_mongrelkv::{
     HydratedPrefixPlan, MongrelKvProps, MongrelKvRequestInput, MongrelKvServerConfig,
     OxilMongrelKvError, OxilTargetArchitecture, compute_system_prompt_sha256_from_texts,
@@ -76,6 +75,17 @@ impl MongrelKvCliArgs {
             || self.mongrel_kv_require_system_prompt_sha256
             || self.mongrel_kv_require_base_fingerprint
             || self.mongrel_kv_strict_bolt_geometry
+    }
+
+    /// Fails closed when `--adapter` LoRA weight merging is combined with MongrelKV flags.
+    pub fn reject_adapter(&self, has_adapter: bool) -> Result<(), String> {
+        if has_adapter && self.has_any_flag() {
+            return Err(
+                "LoRA --adapter cannot be combined with MongrelKV flags; remove --enable-mongrel-kv-dir / --mongrel-kv-*"
+                    .to_owned(),
+            );
+        }
+        Ok(())
     }
 
     /// Builds an opt-in [`MongrelKvServerConfig`], returning `Ok(None)` when disabled.
@@ -461,43 +471,9 @@ pub(crate) fn resolve_mistral5_openai(
     Ok(())
 }
 
-/// Rejects explicit thinking/reasoning parameters when MongrelKV is attached.
-pub(crate) fn reject_openai_thinking_for_mongrel_kv(
-    enable_thinking: Option<bool>,
-    req_effort: Option<ReasoningEffort>,
-) -> Result<(), ApiError> {
-    if enable_thinking == Some(true) || req_effort.is_some_and(|e| e != ReasoningEffort::Off) {
-        return Err(map_mk_err(&OxilMongrelKvError::InvalidRequest(
-            "thinking/reasoning mode cannot be enabled on MongrelKV prefix turns".into(),
-        )));
-    }
-    Ok(())
-}
-
-/// Rejects explicit Anthropic thinking/effort parameters when MongrelKV is attached.
-pub(crate) fn reject_anthropic_thinking_for_mongrel_kv(
-    req: &AnthropicMessagesRequest,
-) -> Result<(), ApiError> {
-    if let Some(ref th) = req.thinking {
-        let kind = th.kind.trim().to_ascii_lowercase();
-        let enabled = kind != "disabled" || th.budget_tokens.is_some_and(|b| b > 0);
-        if enabled {
-            return Err(map_mk_err(&OxilMongrelKvError::InvalidRequest(
-                "Anthropic `thinking` cannot be enabled on MongrelKV prefix turns".into(),
-            )));
-        }
-    }
-    if let Some(eff) = req.output_config.as_ref().and_then(|c| c.effort.as_deref()) {
-        let norm = eff.trim().to_ascii_lowercase();
-        if !norm.is_empty() && norm != "none" && norm != "off" {
-            return Err(map_mk_err(&OxilMongrelKvError::InvalidRequest(
-                "Anthropic `output_config.effort` cannot enable reasoning on MongrelKV prefix turns"
-                    .into(),
-            )));
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::mongrelkv_think::{
+    reject_anthropic_thinking_for_mongrel_kv, reject_openai_thinking_for_mongrel_kv,
+};
 
 /// Mounts `/props` and `/v1/mongrelkv/pages` routes onto the Qwen4 router.
 pub(crate) fn mount_qwen4_mongrelkv_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {

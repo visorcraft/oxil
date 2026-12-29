@@ -16,6 +16,7 @@ mod mistral5_constrained;
 mod mistral5_routes;
 mod mistral5_sse;
 pub mod mongrelkv;
+mod mongrelkv_think;
 mod openai;
 pub mod quantize;
 mod responses;

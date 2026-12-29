@@ -2110,3 +2110,33 @@ fn mhsp_pool_stride_mismatch_against_target_idx_kpool_fails_closed()
     ));
     Ok(())
 }
+
+#[test]
+fn manifest_validity_window_enforced_by_default() -> Result<(), Box<dyn std::error::Error>> {
+    let guard = TempDirGuard::new("valid_ts")?;
+    let dir = &guard.0;
+    let raw = fs::read(conformance_dir().join("positive/mkkv_v1_bf16.mkkv"))?;
+    let page_path = dir.join("ts.mkkv");
+    fs::write(&page_path, &raw)?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![dir.clone()])?;
+    assert!(cfg.enforce_validity_window);
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+    let spec = MongrelKvPageSpec::from_path(page_path.to_string_lossy().into_owned());
+
+    let make_mf = |vfrom: i64, vto: i64| {
+        format!(
+            r#"{{"memory_id":1,"revision_id":1,"parent_id":null,"lineage_id":1,"principal_scope":[1,1],"policy_generation":1,"transaction_generation":1,"valid_from_ts":{vfrom},"valid_to_ts":{vto},"content_hash":"","source_byte_ranges":[[0,1]],"tokenizer_fingerprint":"tok","token_ids":[1],"byte_token_map":[[0,0]],"embedder_fingerprint":"none","representation_kind":"mongrel_kv","model_fingerprint":"mod","adapter_fingerprint":null,"layer_set":[5,11,17,23],"shape":[1,1,1],"dtype":"bf16","quantization":"bf16","position_contract":"rope_delta","payload_reference":"ts.mkkv","checksum":""}}"#
+        )
+    };
+    let mf_path = dir.join("ts.manifest.json");
+    // Expired manifest (valid_to_ts in the past) must fail closed.
+    fs::write(&mf_path, make_mf(1, 1_000))?;
+    assert!(load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None).is_err());
+    // Not-yet-valid manifest (valid_from_ts in the future) must fail closed.
+    fs::write(&mf_path, make_mf(4_102_444_800, 0))?;
+    assert!(load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None).is_err());
+    // Unbounded window (valid_to_ts == 0) must succeed.
+    fs::write(&mf_path, make_mf(1, 0))?;
+    let _ = load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None)?;
+    Ok(())
+}

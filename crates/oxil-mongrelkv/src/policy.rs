@@ -177,7 +177,7 @@ impl MongrelKvServerConfig {
             expected_principal_scope: None,
             min_policy_generation: None,
             min_transaction_generation: None,
-            enforce_validity_window: false,
+            enforce_validity_window: true,
             max_pages_per_request: DEFAULT_MAX_PAGES_PER_REQUEST,
             max_total_tokens: DEFAULT_MAX_TOTAL_TOKENS,
             page_store: Arc::new(MongrelKvPageStore::new()),
