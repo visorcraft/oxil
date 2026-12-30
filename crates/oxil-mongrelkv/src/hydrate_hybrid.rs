@@ -2,7 +2,7 @@
 
 use mongrelkv::{
     CascadeStatePage, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA,
-    Qwen4StatePage, compute_prefix_cache_isolation_salt, dequantize_hybrid_kv_to_f32,
+    Qwen4StatePage, dequantize_hybrid_kv_to_f32, try_compute_prefix_cache_isolation_salt,
     verify_page_security,
 };
 
@@ -174,13 +174,13 @@ pub(crate) fn hydrate_mhsp_page(
                 .and_then(|bf| bf.vo_basis_sha256.as_deref())
                 .filter(|s| !s.is_empty())
         });
-    let salt = compute_prefix_cache_isolation_salt(
+    let salt = try_compute_prefix_cache_isolation_salt(
         spec.tenant_id(),
         &[bundle.blob_sha256.as_str()],
         effective_sys_sha,
         effective_base_fp,
         0,
-    );
+    )?;
     Ok(HydratedPrefixPlan::Qwen4Mhsp(Box::new(
         Qwen4MhspHydration {
             version: page.envelope.version,
@@ -319,13 +319,13 @@ pub(crate) fn hydrate_chsp_page(
                 .and_then(|bf| bf.vo_basis_sha256.as_deref())
                 .filter(|s| !s.is_empty())
         });
-    let salt = compute_prefix_cache_isolation_salt(
+    let salt = try_compute_prefix_cache_isolation_salt(
         spec.tenant_id(),
         &[bundle.blob_sha256.as_str()],
         effective_sys_sha,
         effective_base_fp,
         0,
-    );
+    )?;
     Ok(HydratedPrefixPlan::CascadeChsp(Box::new(
         CascadeChspHydration {
             version: page.envelope.version,

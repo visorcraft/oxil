@@ -16,7 +16,7 @@ use oxil_engine::EngineError;
 use oxil_mongrelkv::{
     HydratedPrefixPlan, MongrelKvProps, MongrelKvRequestInput, MongrelKvServerConfig,
     OxilMongrelKvError, OxilTargetArchitecture, compute_system_prompt_sha256_from_texts,
-    handle_delete_page, handle_put_page, load_and_hydrate_pages,
+    handle_delete_page, handle_put_page, load_and_hydrate_pages, mongrel_kv_error_response,
 };
 
 use crate::discovery::expand_tilde;
@@ -538,18 +538,40 @@ async fn qwen4_props_handler(State(state): State<Arc<AppState>>) -> Json<Mongrel
     ))
 }
 
+fn qwen4_page_cache_target(
+    state: &AppState,
+) -> Result<(&MongrelKvServerConfig, OxilTargetArchitecture), OxilMongrelKvError> {
+    let Some(cfg) = state.mongrel_kv.as_deref() else {
+        return Err(OxilMongrelKvError::Disabled);
+    };
+    let Some(eng) = state.engine.as_ref() else {
+        return Err(OxilMongrelKvError::UnsupportedArchitecture(
+            "no Qwen4 model geometry loaded".into(),
+        ));
+    };
+    let info = eng.model_info();
+    if info.kv_mode != oxil_models::KvQuantMode::Bf16 {
+        return Err(OxilMongrelKvError::UnsupportedRuntime(
+            "MongrelKV MHSP hydration requires BF16/F16 KV mode (--kv-quant bf16); \
+             TurboQuant4 direct injection is not supported"
+                .into(),
+        ));
+    }
+    let geom = info.qwen4_geometry.clone().ok_or_else(|| {
+        OxilMongrelKvError::UnsupportedArchitecture("no Qwen4 model geometry loaded".into())
+    })?;
+    Ok((cfg, OxilTargetArchitecture::Qwen4Moe(geom)))
+}
+
 async fn qwen4_put_page_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (_, target) = qwen4_target_from_state(&state);
-    handle_put_page(
-        state.mongrel_kv.as_deref(),
-        target.as_ref(),
-        &headers,
-        &body,
-    )
+    match qwen4_page_cache_target(&state) {
+        Ok((cfg, target)) => handle_put_page(Some(cfg), Some(&target), &headers, &body),
+        Err(err) => mongrel_kv_error_response(&err),
+    }
 }
 
 async fn qwen4_delete_page_handler(
@@ -557,7 +579,10 @@ async fn qwen4_delete_page_handler(
     headers: HeaderMap,
     AxumPath(handle): AxumPath<String>,
 ) -> Response {
-    handle_delete_page(state.mongrel_kv.as_deref(), &headers, &handle)
+    match qwen4_page_cache_target(&state) {
+        Ok((cfg, _)) => handle_delete_page(Some(cfg), &headers, &handle),
+        Err(err) => mongrel_kv_error_response(&err),
+    }
 }
 
 fn univ_target_from_state(state: &UniversalAppState) -> OxilTargetArchitecture {
@@ -585,21 +610,24 @@ async fn univ_props_handler(State(state): State<Arc<UniversalAppState>>) -> Json
     Json(props)
 }
 
-async fn univ_put_page_handler(
-    State(state): State<Arc<UniversalAppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let target = univ_target_from_state(&state);
-    handle_put_page(state.mongrel_kv.as_deref(), Some(&target), &headers, &body)
+fn univ_page_cache_rejection(config: Option<&MongrelKvServerConfig>) -> Response {
+    let err = if config.is_some() {
+        OxilMongrelKvError::UnsupportedRuntime(
+            "Universal Direct Metal 4 backend does not yet support MongrelKV KV upload or page caching"
+                .into(),
+        )
+    } else {
+        OxilMongrelKvError::Disabled
+    };
+    mongrel_kv_error_response(&err)
 }
 
-async fn univ_delete_page_handler(
-    State(state): State<Arc<UniversalAppState>>,
-    headers: HeaderMap,
-    AxumPath(handle): AxumPath<String>,
-) -> Response {
-    handle_delete_page(state.mongrel_kv.as_deref(), &headers, &handle)
+async fn univ_put_page_handler(State(state): State<Arc<UniversalAppState>>) -> Response {
+    univ_page_cache_rejection(state.mongrel_kv.as_deref())
+}
+
+async fn univ_delete_page_handler(State(state): State<Arc<UniversalAppState>>) -> Response {
+    univ_page_cache_rejection(state.mongrel_kv.as_deref())
 }
 
 async fn m5_props_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<MongrelKvProps> {
@@ -624,12 +652,15 @@ async fn m5_put_page_handler(
     handle_put_page(state.mongrel_kv.as_deref(), Some(&target), &headers, &body)
 }
 
-async fn m5_delete_page_handler(
-    State(state): State<Arc<Mistral5AppState>>,
-    headers: HeaderMap,
-    AxumPath(handle): AxumPath<String>,
-) -> Response {
-    handle_delete_page(state.mongrel_kv.as_deref(), &headers, &handle)
+async fn m5_delete_page_handler(State(state): State<Arc<Mistral5AppState>>) -> Response {
+    let err = if state.mongrel_kv.is_some() {
+        OxilMongrelKvError::UnsupportedArchitecture(
+            "Mistral 5 does not support MongrelKV page caching".into(),
+        )
+    } else {
+        OxilMongrelKvError::Disabled
+    };
+    mongrel_kv_error_response(&err)
 }
 
 /// Validates MongrelKV requests on Mistral 5 `/v1/messages` (always fails closed if present).

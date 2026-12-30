@@ -41,7 +41,7 @@ pub use hydrate::{
     HydratedPrefixPlan, Qwen4GdnHydration, Qwen4MhspHydration, Qwen4QsaHydration,
     SparseMkkvHydration, SparseMkkvLayerHydration, escape_standard_cache_key,
     extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, load_and_hydrate_pages,
-    trailing_ple_token_history,
+    resolve_mongrelkv_max_tokens, trailing_ple_token_history,
 };
 pub use mongrelkv::{
     BaseFingerprint, BoltKvGeometry, CascadeStatePage, HybridRecurrentQuant, KvQuantKind,

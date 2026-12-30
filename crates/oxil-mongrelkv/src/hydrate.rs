@@ -374,6 +374,38 @@ pub fn trailing_ple_token_history(
     out
 }
 
+/// Resolves the effective generation token budget for a MongrelKV-hydrated turn given the
+/// hydrated prefix length (`n_pos`), suffix prompt length (`suffix_tokens`), requested
+/// `max_tokens`, and model context limit (`max_context_tokens`).
+///
+/// Fails closed with `Err(total_input)` when `n_pos + suffix_tokens >= max_context_tokens`
+/// (leaving zero tokens available for generation); otherwise clamps
+/// `requested_max_tokens.max(1)` to `max_context_tokens - total_input` so default or large
+/// client `max_tokens` (such as OpenAI's `32_768` default) never trigger spurious context
+/// overflows while strictly bounding decode within `max_context_tokens`.
+pub const fn resolve_mongrelkv_max_tokens(
+    n_pos: usize,
+    suffix_tokens: usize,
+    requested_max_tokens: usize,
+    max_context_tokens: usize,
+) -> Result<usize, usize> {
+    let total_input = n_pos.saturating_add(suffix_tokens);
+    if total_input >= max_context_tokens {
+        return Err(total_input);
+    }
+    let remaining = max_context_tokens - total_input;
+    let floor = if requested_max_tokens > 1 {
+        requested_max_tokens
+    } else {
+        1
+    };
+    if floor < remaining {
+        Ok(floor)
+    } else {
+        Ok(remaining)
+    }
+}
+
 /// Converts finite FP32 values into little-endian `F16` (`act_is_f16 == true`) or `BF16`
 /// bytes, failing closed on any non-finite input OR narrowing overflow into `±Inf`/`NaN`.
 pub fn f32_to_act_bytes_checked(

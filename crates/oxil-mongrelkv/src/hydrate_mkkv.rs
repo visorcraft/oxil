@@ -1,8 +1,8 @@
 //! Sparse global-only and multi-scope `MKKV` v1/v2 hydration and FP64 RoPE rebasing.
 
 use mongrelkv::{
-    MkkvPage, MongrelKvScope, compute_prefix_cache_isolation_salt, decode_mkkv_with_options,
-    dequantize_mkkv_layer_to_f32, rebase_rope_keys_f32, verify_page_security,
+    MkkvPage, MongrelKvScope, decode_mkkv_with_options, dequantize_mkkv_layer_to_f32,
+    rebase_rope_keys_f32, try_compute_prefix_cache_isolation_salt, verify_page_security,
 };
 
 use crate::OxilMongrelKvError;
@@ -227,13 +227,13 @@ pub(crate) fn hydrate_mkkv_pages(
                     .filter(|s| !s.is_empty())
             })
         });
-    let salt = compute_prefix_cache_isolation_salt(
+    let salt = try_compute_prefix_cache_isolation_salt(
         expected_tenant,
         &page_shas,
         effective_sys_sha,
         effective_base_fp,
         first_start,
-    );
+    )?;
 
     Ok(HydratedPrefixPlan::SparseMkkv(SparseMkkvHydration {
         scope,

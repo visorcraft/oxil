@@ -118,6 +118,7 @@ impl MongrelKvProps {
 struct StoredPage {
     blob: Vec<u8>,
     sha256: String,
+    explicit: bool,
 }
 
 #[derive(Debug, Default)]
@@ -211,17 +212,37 @@ impl MongrelKvPageStore {
         let (fmt_label, n_tokens, n_layers) =
             validate_blob_for_cache(&blob, target, strict_bolt_geometry)?;
         let sha = sha256_hex(&blob);
-        let handle = match requested_handle {
-            Some(h) if !h.trim().is_empty() => normalize_label(h, "page_handle", false)?,
-            _ => format!("mk_{}", &sha[..24]),
+        let explicit_handle = match requested_handle {
+            Some(h) if !h.trim().is_empty() => Some(normalize_label(h, "page_handle", false)?),
+            _ => None,
         };
-        let key = (tenant, handle.clone());
         let byte_len = blob.len();
 
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (handle, explicit) = if let Some(h) = explicit_handle {
+            (h, true)
+        } else {
+            let base = format!("mk_{}", &sha[..24]);
+            let mut cand = base.clone();
+            let mut suffix = 1u64;
+            loop {
+                let probe = (tenant.clone(), cand.clone());
+                match guard.entries.get(&probe) {
+                    None => break (cand, false),
+                    Some(prev) if !prev.explicit && prev.sha256 == sha && prev.blob == blob => {
+                        break (cand, false);
+                    }
+                    Some(_) => {
+                        cand = format!("{base}_{suffix}");
+                        suffix = suffix.saturating_add(1);
+                    }
+                }
+            }
+        };
+        let key = (tenant, handle.clone());
         if let Some(prev) = guard.entries.remove(&key) {
             guard.total_bytes = guard.total_bytes.saturating_sub(prev.blob.len());
             guard.order.retain(|k| k != &key);
@@ -241,6 +262,7 @@ impl MongrelKvPageStore {
             StoredPage {
                 blob,
                 sha256: sha.clone(),
+                explicit,
             },
         );
         guard.order.push_back(key);
@@ -305,12 +327,12 @@ impl MongrelKvPageStore {
 fn normalize_label(
     raw: &str,
     field: &str,
-    allow_empty_default: bool,
+    allow_empty_anonymous: bool,
 ) -> Result<String, OxilMongrelKvError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        if allow_empty_default {
-            return Ok("default".to_owned());
+        if allow_empty_anonymous {
+            return Ok(String::new());
         }
         return Err(OxilMongrelKvError::InvalidRequest(format!(
             "{field} must not be empty"
@@ -412,16 +434,47 @@ struct JsonPutPagePayload {
     page_b64: Option<String>,
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
+fn header_str_checked<'a>(
+    headers: &'a HeaderMap,
+    names: &[&str],
+    label: &str,
+) -> Result<Option<&'a str>, OxilMongrelKvError> {
+    let mut found: Option<&'a str> = None;
+    let mut saw_any = false;
     for name in names {
-        if let Some(val) = headers.get(*name).and_then(|v| v.to_str().ok()) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
+        for val in headers.get_all(*name) {
+            let text = val.to_str().map_err(|_| {
+                OxilMongrelKvError::InvalidRequest(format!(
+                    "header `{name}` must contain valid UTF-8"
+                ))
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                if saw_any && found.is_some() {
+                    return Err(OxilMongrelKvError::InvalidRequest(format!(
+                        "conflicting {label} headers"
+                    )));
+                }
+                saw_any = true;
+                continue;
             }
+            if let Some(prev) = found {
+                if prev != trimmed {
+                    return Err(OxilMongrelKvError::InvalidRequest(format!(
+                        "conflicting {label} headers"
+                    )));
+                }
+            } else if saw_any {
+                return Err(OxilMongrelKvError::InvalidRequest(format!(
+                    "conflicting {label} headers"
+                )));
+            } else {
+                found = Some(trimmed);
+            }
+            saw_any = true;
         }
     }
-    None
+    Ok(found)
 }
 
 /// Handles `POST /v1/mongrelkv/pages` for both binary (`application/octet-stream`) and JSON bodies.
@@ -452,11 +505,15 @@ fn put_page_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let header_tenant = header_str(headers, &["x-tenant-id"]);
-    let header_handle = header_str(headers, &["x-mongrelkv-handle", "x-mongrelkv-page-id"]);
+    let header_tenant = header_str_checked(headers, &["x-tenant-id"], "X-Tenant-Id")?;
+    let header_handle = header_str_checked(
+        headers,
+        &["x-mongrelkv-handle", "x-mongrelkv-page-id"],
+        "X-MongrelKV-Handle",
+    )?;
 
     if content_type.starts_with("application/octet-stream") {
-        let tenant = header_tenant.unwrap_or("default");
+        let tenant = header_tenant.unwrap_or("");
         return cfg.page_store().put_validated(
             tenant,
             header_handle,
@@ -484,12 +541,25 @@ fn put_page_inner(
     }
     let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
     let blob = decode_base64_strict(present[0], max_blob)?;
-    let tenant = payload
-        .tenant_id
-        .as_deref()
-        .or(header_tenant)
-        .unwrap_or("default");
-    let handle = payload.page_handle.as_deref().or(header_handle);
+    let tenant = match (payload.tenant_id.as_deref().map(str::trim), header_tenant) {
+        (Some(jt), Some(ht)) if jt != ht => {
+            return Err(OxilMongrelKvError::InvalidRequest(
+                "conflicting tenant_id between JSON body and X-Tenant-Id header".into(),
+            ));
+        }
+        (Some(jt), _) => jt,
+        (None, Some(ht)) => ht,
+        (None, None) => "",
+    };
+    let handle = match (payload.page_handle.as_deref().map(str::trim), header_handle) {
+        (Some(jh), Some(hh)) if !jh.is_empty() && jh != hh => {
+            return Err(OxilMongrelKvError::InvalidRequest(
+                "conflicting page_handle between JSON body and X-MongrelKV-Handle header".into(),
+            ));
+        }
+        (Some(jh), _) if !jh.is_empty() => Some(jh),
+        (_, hh) => hh,
+    };
     cfg.page_store()
         .put_validated(tenant, handle, blob, target, cfg.strict_bolt_geometry)
 }
@@ -504,7 +574,10 @@ pub fn handle_delete_page(
     let Some(cfg) = config else {
         return mongrel_kv_error_response(&OxilMongrelKvError::Disabled);
     };
-    let tenant = header_str(headers, &["x-tenant-id"]).unwrap_or("default");
+    let tenant = match header_str_checked(headers, &["x-tenant-id"], "X-Tenant-Id") {
+        Ok(t) => t.unwrap_or(""),
+        Err(err) => return mongrel_kv_error_response(&err),
+    };
     match cfg.page_store().delete(tenant, handle) {
         Ok(true) => (
             StatusCode::OK,

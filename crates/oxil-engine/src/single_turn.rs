@@ -146,21 +146,46 @@ pub(crate) fn run_single_turn(
         (chunks, flat)
     };
     let tokenize_ms = t_tok.elapsed().as_secs_f64() * 1_000.0;
-    let (prompt_tokens, max_tokens) = (flat_tokens.len(), job.req.max_tokens.max(1));
-    if prompt_tokens + max_tokens > rt.max_context_tokens {
-        return Err((
-            EngineError::ContextOverflow {
-                requested: prompt_tokens + max_tokens,
-                limit: rt.max_context_tokens,
-            },
-            job,
-            inflight_guard,
-            active_guard,
-            turn_had_media,
-        ));
-    }
-
+    let prompt_tokens = flat_tokens.len();
     let has_mongrel_kv = job.req.mongrel_kv.is_some();
+    let max_tokens = if let Some(plan) = job.req.mongrel_kv.as_ref() {
+        match oxil_mongrelkv::resolve_mongrelkv_max_tokens(
+            plan.prefix_tokens() as usize,
+            prompt_tokens,
+            job.req.max_tokens,
+            rt.max_context_tokens,
+        ) {
+            Ok(clamped) => clamped,
+            Err(requested) => {
+                return Err((
+                    EngineError::ContextOverflow {
+                        requested,
+                        limit: rt.max_context_tokens,
+                    },
+                    job,
+                    inflight_guard,
+                    active_guard,
+                    turn_had_media,
+                ));
+            }
+        }
+    } else {
+        let requested_max = job.req.max_tokens.max(1);
+        if prompt_tokens + requested_max > rt.max_context_tokens {
+            return Err((
+                EngineError::ContextOverflow {
+                    requested: prompt_tokens + requested_max,
+                    limit: rt.max_context_tokens,
+                },
+                job,
+                inflight_guard,
+                active_guard,
+                turn_had_media,
+            ));
+        }
+        requested_max
+    };
+
     let t_pre = Instant::now();
     let prefill_res = if let Some(plan) = job.req.mongrel_kv.as_ref() {
         crate::mongrelkv_prefill::run_mongrelkv_prefill(rt, plan, &flat_tokens, max_tokens)

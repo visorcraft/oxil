@@ -26,7 +26,7 @@ use oxil_mongrelkv::{
     compute_system_prompt_sha256_from_openai_json, escape_standard_cache_key,
     extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, handle_delete_page, handle_put_page,
     load_and_hydrate_pages, mongrel_kv_error_response, resolve_anthropic_mongrel_kv,
-    resolve_openai_mongrel_kv, trailing_ple_token_history,
+    resolve_mongrelkv_max_tokens, resolve_openai_mongrel_kv, trailing_ple_token_history,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,11 +59,51 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn conformance_dir_from_cargo_metadata() -> Option<PathBuf> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let meta: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let packages = meta.get("packages")?.as_array()?;
+    for pkg in packages {
+        if pkg.get("name").and_then(Value::as_str) == Some("mongrelkv") {
+            let mp = pkg.get("manifest_path").and_then(Value::as_str)?;
+            let candidate = Path::new(mp).parent()?.parent()?.join("conformance");
+            if candidate.join("vectors.json").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn conformance_dir() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("MONGRELKV_CONFORMANCE_DIR") {
+    static RESOLVED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Ok(env_dir) = std::env::var("MONGRELKV_CONFORMANCE_DIR")
+        && !env_dir.trim().is_empty()
+    {
         return PathBuf::from(env_dir);
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../mongrelkv/conformance")
+    RESOLVED
+        .get_or_init(|| {
+            if let Some(dir) = conformance_dir_from_cargo_metadata() {
+                return dir;
+            }
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../mongrelkv/conformance")
+        })
+        .clone()
 }
 
 fn load_vectors_json() -> Result<(PathBuf, Value), Box<dyn std::error::Error>> {
@@ -2138,5 +2178,317 @@ fn manifest_validity_window_enforced_by_default() -> Result<(), Box<dyn std::err
     // Unbounded window (valid_to_ts == 0) must succeed.
     fs::write(&mf_path, make_mf(1, 0))?;
     let _ = load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None)?;
+    Ok(())
+}
+
+#[test]
+fn conformance_dir_resolves_from_cargo_metadata_without_sibling_repo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = conformance_dir_from_cargo_metadata()
+        .ok_or("cargo metadata must resolve mongrelkv conformance directory offline")?;
+    assert!(
+        dir.join("vectors.json").is_file(),
+        "resolved conformance dir '{}' missing vectors.json",
+        dir.display()
+    );
+    let sibling = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../mongrelkv/conformance");
+    assert_ne!(
+        dir, sibling,
+        "resolved conformance dir must come from Cargo's pinned mongrelkv checkout, not a sibling repo"
+    );
+    Ok(())
+}
+
+#[test]
+fn mongrelkv_max_tokens_clamps_against_n_pos_and_fails_closed_on_overflow() {
+    // 1. Default/large max_tokens (32_768) clamps cleanly to remaining context budget.
+    assert_eq!(
+        resolve_mongrelkv_max_tokens(240_000, 200, 32_768, 262_144),
+        Ok(21_944)
+    );
+    // 2. Zero or negative generation headroom fails closed with total_input.
+    assert_eq!(
+        resolve_mongrelkv_max_tokens(262_100, 44, 16, 262_144),
+        Err(262_144)
+    );
+    assert_eq!(
+        resolve_mongrelkv_max_tokens(262_144, 1, 16, 262_144),
+        Err(262_145)
+    );
+    // 3. Unclamped when within budget, and floor of 1 token when requested == 0.
+    assert_eq!(resolve_mongrelkv_max_tokens(100, 50, 512, 262_144), Ok(512));
+    assert_eq!(resolve_mongrelkv_max_tokens(100, 50, 0, 262_144), Ok(1));
+    // 4. Overflow-safe saturating addition fails closed instead of wrapping.
+    assert_eq!(
+        resolve_mongrelkv_max_tokens(usize::MAX, 10, 32_768, 262_144),
+        Err(usize::MAX)
+    );
+}
+
+#[test]
+fn auto_generated_page_handle_never_overwrites_or_aliases_explicit_handle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("auto_handle_collision")?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    let blob_a = fs::read(conf_dir.join("positive/mkkv_v1_bf16.mkkv"))?;
+    let blob_b = fs::read(conf_dir.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv"))?;
+    let sha_a = sha256_hex(&blob_a);
+    let sha_b = sha256_hex(&blob_b);
+    assert_ne!(sha_a, sha_b);
+
+    // 1. Explicitly register blob_a under the auto handle that blob_b would generate.
+    let colliding_handle = format!("mk_{}", &sha_b[..24]);
+    let exp_summary = cfg.page_store().put_validated(
+        "tenant-1",
+        Some(&colliding_handle),
+        blob_a.clone(),
+        Some(&target),
+        false,
+    )?;
+    assert_eq!(exp_summary.page_handle, colliding_handle);
+
+    // Auto-register blob_b in the same tenant: must disambiguate to `_1` and preserve blob_a.
+    let auto_b =
+        cfg.page_store()
+            .put_validated("tenant-1", None, blob_b.clone(), Some(&target), false)?;
+    assert_eq!(auto_b.page_handle, format!("{colliding_handle}_1"));
+    assert_eq!(
+        cfg.page_store().get("tenant-1", &colliding_handle)?.0,
+        blob_a
+    );
+    assert_eq!(
+        cfg.page_store().get("tenant-1", &auto_b.page_handle)?.0,
+        blob_b
+    );
+
+    // 2. Explicitly register blob_a under its own auto-handle name, then auto-register blob_a:
+    // must disambiguate so deleting the auto handle cannot delete the explicit handle.
+    let own_handle = format!("mk_{}", &sha_a[..24]);
+    let _ = cfg.page_store().put_validated(
+        "tenant-2",
+        Some(&own_handle),
+        blob_a.clone(),
+        Some(&target),
+        false,
+    )?;
+    let auto_a =
+        cfg.page_store()
+            .put_validated("tenant-2", None, blob_a.clone(), Some(&target), false)?;
+    assert_eq!(auto_a.page_handle, format!("{own_handle}_1"));
+    assert!(cfg.page_store().delete("tenant-2", &auto_a.page_handle)?);
+    assert_eq!(cfg.page_store().get("tenant-2", &own_handle)?.0, blob_a);
+
+    // 3. Pure auto-generated upload of identical blob_b twice idempotently reuses the same handle.
+    let first =
+        cfg.page_store()
+            .put_validated("tenant-3", None, blob_b.clone(), Some(&target), false)?;
+    let count_before = cfg.page_store().len();
+    let second = cfg
+        .page_store()
+        .put_validated("tenant-3", None, blob_b, Some(&target), false)?;
+    assert_eq!(first.page_handle, second.page_handle);
+    assert_eq!(cfg.page_store().len(), count_before);
+    Ok(())
+}
+
+#[test]
+fn page_store_isolates_anonymous_from_default_tenant_and_rejects_conflicting_headers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("anon_default_headers")?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+    let blob = fs::read(conf_dir.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv"))?;
+
+    // 1. Upload under explicit X-Tenant-Id: default.
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    default_headers.insert("x-tenant-id", HeaderValue::from_static("default"));
+    default_headers.insert(
+        "x-mongrelkv-handle",
+        HeaderValue::from_static("shared-name"),
+    );
+    let resp_def = handle_put_page(
+        Some(&cfg),
+        Some(&target),
+        &default_headers,
+        &Bytes::from(blob.clone()),
+    );
+    assert_eq!(resp_def.status(), StatusCode::OK);
+
+    // Anonymous caller (omitting X-Tenant-Id / tenant_id) must NOT read or delete "default"'s page.
+    let anon_spec_shared = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        page_handle: Some("shared-name".to_owned()),
+        tenant_id: None,
+        ..MongrelKvPageObject::default()
+    });
+    assert!(matches!(
+        load_and_hydrate_pages(&cfg, &target, &[anon_spec_shared], None),
+        Err(OxilMongrelKvError::InvalidRequest(_))
+    ));
+    let anon_headers = HeaderMap::new();
+    assert_eq!(
+        handle_delete_page(Some(&cfg), &anon_headers, "shared-name").status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Explicit tenant_id: "default" CAN hydrate its own page.
+    let def_spec_shared = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        page_handle: Some("shared-name".to_owned()),
+        tenant_id: Some("default".to_owned()),
+        ..MongrelKvPageObject::default()
+    });
+    assert_eq!(
+        load_and_hydrate_pages(&cfg, &target, &[def_spec_shared], None)?.prefix_tokens(),
+        4
+    );
+
+    // 2. Upload anonymously (no X-Tenant-Id); explicit "default" cannot read or delete it.
+    let mut anon_put_headers = HeaderMap::new();
+    anon_put_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    anon_put_headers.insert("x-mongrelkv-handle", HeaderValue::from_static("anon-page"));
+    assert_eq!(
+        handle_put_page(
+            Some(&cfg),
+            Some(&target),
+            &anon_put_headers,
+            &Bytes::from(blob.clone()),
+        )
+        .status(),
+        StatusCode::OK
+    );
+    let def_spec_anon = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        page_handle: Some("anon-page".to_owned()),
+        tenant_id: Some("default".to_owned()),
+        ..MongrelKvPageObject::default()
+    });
+    assert!(matches!(
+        load_and_hydrate_pages(&cfg, &target, &[def_spec_anon], None),
+        Err(OxilMongrelKvError::InvalidRequest(_))
+    ));
+    assert_eq!(
+        handle_delete_page(Some(&cfg), &default_headers, "anon-page").status(),
+        StatusCode::NOT_FOUND
+    );
+    let anon_spec_ok = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        page_handle: Some("anon-page".to_owned()),
+        tenant_id: None,
+        ..MongrelKvPageObject::default()
+    });
+    assert_eq!(
+        load_and_hydrate_pages(&cfg, &target, &[anon_spec_ok], None)?.prefix_tokens(),
+        4
+    );
+    assert_eq!(
+        handle_delete_page(Some(&cfg), &anon_headers, "anon-page").status(),
+        StatusCode::OK
+    );
+
+    // 3. Duplicate conflicting X-Tenant-Id headers fail closed with HTTP 400 on PUT and DELETE.
+    let mut dup_tenant = HeaderMap::new();
+    dup_tenant.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    dup_tenant.append("x-tenant-id", HeaderValue::from_static("tenant-a"));
+    dup_tenant.append("x-tenant-id", HeaderValue::from_static("tenant-b"));
+    assert_eq!(
+        handle_put_page(
+            Some(&cfg),
+            Some(&target),
+            &dup_tenant,
+            &Bytes::from(blob.clone()),
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        handle_delete_page(Some(&cfg), &dup_tenant, "shared-name").status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. Conflicting X-MongrelKV-Handle vs X-MongrelKV-Page-Id headers fail closed with HTTP 400.
+    let mut dup_handle = HeaderMap::new();
+    dup_handle.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    dup_handle.insert("x-mongrelkv-handle", HeaderValue::from_static("h1"));
+    dup_handle.insert("x-mongrelkv-page-id", HeaderValue::from_static("h2"));
+    assert_eq!(
+        handle_put_page(
+            Some(&cfg),
+            Some(&target),
+            &dup_handle,
+            &Bytes::from(blob.clone()),
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 5. Conflicting JSON body tenant_id/page_handle vs headers fail closed with HTTP 400.
+    let b64 = encode_base64_for_test(&blob);
+    let mut conflict_json_headers = HeaderMap::new();
+    conflict_json_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    conflict_json_headers.insert("x-tenant-id", HeaderValue::from_static("header-tenant"));
+    let body_bad_tenant = serde_json::to_vec(&json!({
+        "tenant_id": "body-tenant",
+        "mongrel_kv_v2_b64": b64,
+    }))?;
+    assert_eq!(
+        handle_put_page(
+            Some(&cfg),
+            Some(&target),
+            &conflict_json_headers,
+            &Bytes::from(body_bad_tenant),
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let mut conflict_handle_headers = HeaderMap::new();
+    conflict_handle_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    conflict_handle_headers.insert("x-mongrelkv-handle", HeaderValue::from_static("hdr-h"));
+    let body_bad_handle = serde_json::to_vec(&json!({
+        "page_handle": "body-h",
+        "mongrel_kv_v2_b64": b64,
+    }))?;
+    assert_eq!(
+        handle_put_page(
+            Some(&cfg),
+            Some(&target),
+            &conflict_handle_headers,
+            &Bytes::from(body_bad_handle),
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 6. Untrusted tenant_id containing a NUL byte fails closed instead of panicking.
+    fs::write(tmp.path().join("nul_test.mkkv"), &blob)?;
+    let nul_spec = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "nul_test.mkkv".to_owned(),
+        tenant_id: Some("bad\0tenant".to_owned()),
+        ..MongrelKvPageObject::default()
+    });
+    assert!(matches!(
+        load_and_hydrate_pages(&cfg, &target, &[nul_spec], None),
+        Err(OxilMongrelKvError::Security(_))
+    ));
     Ok(())
 }

@@ -145,12 +145,12 @@ impl MongrelKvPageSpec {
         }
     }
 
-    /// Effective tenant label folded into the prefix-cache isolation salt.
+    /// Effective tenant label (`""` when omitted so anonymous scope never aliases `"default"`).
     #[must_use]
     pub fn tenant_id(&self) -> &str {
         match self {
-            Self::Path(_) => "default",
-            Self::Object(o) => o.tenant_id.as_deref().unwrap_or("default"),
+            Self::Path(_) => "",
+            Self::Object(o) => o.tenant_id.as_deref().map_or("", str::trim),
         }
     }
 }
