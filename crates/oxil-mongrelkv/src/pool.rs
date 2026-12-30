@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use crate::OxilMongrelKvError;
 use crate::arch::{LayerAttentionKind, UniversalTargetGeometry};
 use crate::hydrate::{
-    CacheIsolationToken, CascadeChspHydration, Qwen4MhspHydration, SparseMkkvHydration,
-    escape_standard_cache_key, extract_mhsp_raw_index_tail, trailing_ple_token_history,
+    CacheIsolationToken, CascadeChspHydration, HydrationDType, Qwen4MhspHydration,
+    SparseMkkvHydration, escape_standard_cache_key, extract_mhsp_raw_index_tail,
+    trailing_ple_token_history,
 };
 
 /// Per-layer KV storage inside [`SparseKvCpuPool`].
@@ -79,6 +80,12 @@ impl SparseKvCpuPool {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                     "layer {} is_global={} does not match pool slot is_global={}",
                     layer.layer_id, layer.is_global, slot.is_global
+                )));
+            }
+            if layer.kv_dtype != HydrationDType::F32 {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "SparseKvCpuPool requires FP32 hydration plan (layer {} has {:?})",
+                    layer.layer_id, layer.kv_dtype
                 )));
             }
             if layer.k_h_t_d.iter().any(|v| !v.is_finite())
@@ -218,6 +225,12 @@ impl Qwen4CpuCache {
             );
         }
         for q in &plan.qsa_layers {
+            if q.kv_dtype != HydrationDType::F32 {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "Qwen4CpuCache requires FP32 hydration plan (layer {} has {:?})",
+                    q.layer_id, q.kv_dtype
+                )));
+            }
             let stride = (q.pool_stride as usize).max(1);
             let rem = (plan.n_pos as usize) % stride;
             let idx_hd = plan.idx_hd as usize;
@@ -310,6 +323,14 @@ impl CascadeCpuCache {
                 return Err(OxilMongrelKvError::Validation(format!(
                     "non-finite Cascade Mamba-2 state in layer {}",
                     m.mamba_idx
+                )));
+            }
+        }
+        for a in &plan.attn_layers {
+            if a.kv_dtype != HydrationDType::F32 {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "CascadeCpuCache requires FP32 hydration plan (layer {} has {:?})",
+                    a.attn_idx, a.kv_dtype
                 )));
             }
         }

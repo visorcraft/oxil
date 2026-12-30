@@ -326,7 +326,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
             "`messages` must contain at least one message".into(),
         )));
     }
-    crate::mongrelkv::resolve_mistral5_anthropic(&state, &req)?;
+    crate::mongrelkv::resolve_mistral5_anthropic(&state, &req).await?;
     let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),

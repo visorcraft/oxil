@@ -2,16 +2,41 @@
 
 use mongrelkv::{
     HybridRecurrentQuant, MHSP_INDEXER_RING_ENTRIES, MongrelKvScope, PageFormat,
-    escape_standard_cache_salt, f32_to_bf16, f32_to_f16,
+    escape_standard_cache_salt,
 };
 
 use crate::OxilMongrelKvError;
 use crate::arch::OxilTargetArchitecture;
+use crate::fast_codec::f32_to_act_bytes_checked_fast;
 use crate::hydrate_hybrid::{hydrate_chsp_page, hydrate_mhsp_page};
 use crate::hydrate_io::load_file_bundle;
 use crate::hydrate_mkkv::hydrate_mkkv_pages;
 use crate::policy::MongrelKvServerConfig;
 use crate::request::MongrelKvPageSpec;
+
+/// Target element storage dtype for hydrated attention KV tensors (`[n_kv_heads, n_pos, head_dim]`).
+///
+/// Choosing [`Self::F16`] or [`Self::Bf16`] enables single-pass fused dequantization + transpose
+/// directly into compact little-endian activation bytes (with zero intermediate FP32 buffers and
+/// zero-roundtrip `F16 -> F16` / `BF16 -> BF16` validated transpose).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HydrationDType {
+    /// Materialize FP32 `k_h_t_d` / `v_h_t_d` vectors (default for CPU reference pools & tests).
+    #[default]
+    F32,
+    /// Materialize compact little-endian IEEE-754 FP16 bytes in `k_act_bytes` / `v_act_bytes`.
+    F16,
+    /// Materialize compact little-endian IEEE-754 BF16 bytes in `k_act_bytes` / `v_act_bytes`.
+    Bf16,
+}
+
+impl HydrationDType {
+    /// Returns [`Self::F16`] when `act_is_f16` is true, otherwise [`Self::Bf16`].
+    #[must_use]
+    pub const fn from_act_is_f16(act_is_f16: bool) -> Self {
+        if act_is_f16 { Self::F16 } else { Self::Bf16 }
+    }
+}
 
 /// Cryptographic prefix-cache isolation token attached to every hydrated MongrelKV session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +57,7 @@ pub fn escape_standard_cache_key(salt: &str) -> String {
     escape_standard_cache_salt(salt)
 }
 
-/// Hydrated FP32 K/V tensors for one populated attention layer of a sparse `MKKV` prefix.
+/// Hydrated K/V tensors for one populated attention layer of a sparse `MKKV` prefix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseMkkvLayerHydration {
     /// Zero-based decoder layer index.
@@ -41,10 +66,16 @@ pub struct SparseMkkvLayerHydration {
     pub head_dim: u16,
     /// True for global full-attention layers, false for local SWA layers.
     pub is_global: bool,
-    /// Dequantized (and RoPE-rebased when `pos_offset > 0`) keys in `[n_kv_heads, total_tokens, head_dim]` order.
+    /// Target dtype populated for this layer (`F32` -> `k_h_t_d`/`v_h_t_d`; `F16`/`Bf16` -> `k_act_bytes`/`v_act_bytes`).
+    pub kv_dtype: HydrationDType,
+    /// Dequantized (and RoPE-rebased when `pos_offset > 0`) keys in `[n_kv_heads, total_tokens, head_dim]` order (`F32` mode).
     pub k_h_t_d: Vec<f32>,
-    /// Dequantized values in `[n_kv_heads, total_tokens, head_dim]` order.
+    /// Dequantized values in `[n_kv_heads, total_tokens, head_dim]` order (`F32` mode).
     pub v_h_t_d: Vec<f32>,
+    /// Compact little-endian `F16`/`BF16` keys in `[n_kv_heads, total_tokens, head_dim]` order (direct-dtype mode).
+    pub k_act_bytes: Option<Vec<u8>>,
+    /// Compact little-endian `F16`/`BF16` values in `[n_kv_heads, total_tokens, head_dim]` order (direct-dtype mode).
+    pub v_act_bytes: Option<Vec<u8>>,
 }
 
 /// Complete hydrated plan for one or more sparse `MKKV` v1/v2 pages targeting a `Universal` model.
@@ -75,10 +106,16 @@ pub struct Qwen4QsaHydration {
     pub layer_id: u16,
     /// True if this row is the auxiliary MTP attention layer (`layer_type == 3`).
     pub is_mtp: bool,
-    /// Dequantized FP32 keys in OXIL's `[n_kv_heads, n_pos, head_dim]` layout.
+    /// Target dtype populated for this layer (`F32` -> `k_h_t_d`/`v_h_t_d`; `F16`/`Bf16` -> `k_act_bytes`/`v_act_bytes`).
+    pub kv_dtype: HydrationDType,
+    /// Dequantized FP32 keys in OXIL's `[n_kv_heads, n_pos, head_dim]` layout (`F32` mode).
     pub k_h_t_d: Vec<f32>,
-    /// Dequantized FP32 values in OXIL's `[n_kv_heads, n_pos, head_dim]` layout.
+    /// Dequantized FP32 values in OXIL's `[n_kv_heads, n_pos, head_dim]` layout (`F32` mode).
     pub v_h_t_d: Vec<f32>,
+    /// Compact little-endian `F16`/`BF16` keys in OXIL's `[n_kv_heads, n_pos, head_dim]` layout (direct-dtype mode).
+    pub k_act_bytes: Option<Vec<u8>>,
+    /// Compact little-endian `F16`/`BF16` values in OXIL's `[n_kv_heads, n_pos, head_dim]` layout (direct-dtype mode).
+    pub v_act_bytes: Option<Vec<u8>>,
     /// 64-entry raw QSA indexer ring `[64, idx_hd]` (if present in page).
     pub indexer_ring: Option<Vec<f32>>,
     /// Pooled QSA indexer keys `[n_pool, idx_hd]` (if present in page).
@@ -167,10 +204,16 @@ pub struct CascadeMambaHydration {
 pub struct CascadeAttnHydration {
     /// Zero-based attention layer ordinal.
     pub attn_idx: usize,
-    /// Dequantized FP32 keys in `[n_kv_heads, n_pos, head_dim]` order.
+    /// Target dtype populated for this layer (`F32` -> `k_h_t_d`/`v_h_t_d`; `F16`/`Bf16` -> `k_act_bytes`/`v_act_bytes`).
+    pub kv_dtype: HydrationDType,
+    /// Dequantized FP32 keys in `[n_kv_heads, n_pos, head_dim]` order (`F32` mode).
     pub k_h_t_d: Vec<f32>,
-    /// Dequantized FP32 values in `[n_kv_heads, n_pos, head_dim]` order.
+    /// Dequantized FP32 values in `[n_kv_heads, n_pos, head_dim]` order (`F32` mode).
     pub v_h_t_d: Vec<f32>,
+    /// Compact little-endian `F16`/`BF16` keys in `[n_kv_heads, n_pos, head_dim]` order (direct-dtype mode).
+    pub k_act_bytes: Option<Vec<u8>>,
+    /// Compact little-endian `F16`/`BF16` values in `[n_kv_heads, n_pos, head_dim]` order (direct-dtype mode).
+    pub v_act_bytes: Option<Vec<u8>>,
 }
 
 /// Complete hydrated state for a Cascade 3 `CHSP` v1/v2 page.
@@ -234,12 +277,30 @@ impl HydratedPrefixPlan {
 }
 
 /// Loads, confines, verifies, decodes, dequantizes, and (when needed) RoPE-rebases `specs`
-/// against `config` and `target`.
+/// against `config` and `target`, materializing attention KV in FP32.
 pub fn load_and_hydrate_pages(
     config: &MongrelKvServerConfig,
     target: &OxilTargetArchitecture,
     specs: &[MongrelKvPageSpec],
     request_system_prompt_sha256: Option<&str>,
+) -> Result<HydratedPrefixPlan, OxilMongrelKvError> {
+    load_and_hydrate_pages_with_dtype(
+        config,
+        target,
+        specs,
+        request_system_prompt_sha256,
+        HydrationDType::F32,
+    )
+}
+
+/// Loads, confines, verifies, and hydrates `specs` against `config` and `target` directly into
+/// `target_dtype` (`F32`, `F16`, or `Bf16`) via single-pass parallel fused dequant+transpose.
+pub fn load_and_hydrate_pages_with_dtype(
+    config: &MongrelKvServerConfig,
+    target: &OxilTargetArchitecture,
+    specs: &[MongrelKvPageSpec],
+    request_system_prompt_sha256: Option<&str>,
+    target_dtype: HydrationDType,
 ) -> Result<HydratedPrefixPlan, OxilMongrelKvError> {
     if specs.is_empty() {
         return Err(OxilMongrelKvError::InvalidRequest(
@@ -276,7 +337,14 @@ pub fn load_and_hydrate_pages(
                 }
                 bundles.push(b);
             }
-            hydrate_mkkv_pages(config, univ, specs, &bundles, request_system_prompt_sha256)
+            hydrate_mkkv_pages(
+                config,
+                univ,
+                specs,
+                &bundles,
+                request_system_prompt_sha256,
+                target_dtype,
+            )
         }
         PageFormat::Mhsp => {
             let OxilTargetArchitecture::Qwen4Moe(q4) = target else {
@@ -286,7 +354,14 @@ pub fn load_and_hydrate_pages(
                 )));
             };
             validate_single_hybrid_spec(specs, "MHSP")?;
-            hydrate_mhsp_page(config, q4, &specs[0], &first, request_system_prompt_sha256)
+            hydrate_mhsp_page(
+                config,
+                q4,
+                &specs[0],
+                &first,
+                request_system_prompt_sha256,
+                target_dtype,
+            )
         }
         PageFormat::Chsp => {
             let OxilTargetArchitecture::Cascade3(c3) = target else {
@@ -296,7 +371,14 @@ pub fn load_and_hydrate_pages(
                 )));
             };
             validate_single_hybrid_spec(specs, "CHSP")?;
-            hydrate_chsp_page(config, c3, &specs[0], &first, request_system_prompt_sha256)
+            hydrate_chsp_page(
+                config,
+                c3,
+                &specs[0],
+                &first,
+                request_system_prompt_sha256,
+                target_dtype,
+            )
         }
     }
 }
@@ -412,37 +494,5 @@ pub fn f32_to_act_bytes_checked(
     values: &[f32],
     act_is_f16: bool,
 ) -> Result<Vec<u8>, OxilMongrelKvError> {
-    let mut raw = Vec::with_capacity(values.len().saturating_mul(2));
-    if act_is_f16 {
-        for (i, &v) in values.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(OxilMongrelKvError::Validation(format!(
-                    "non-finite FP32 value at index {i} before FP16 narrowing"
-                )));
-            }
-            let bits = f32_to_f16(v);
-            if (bits & 0x7C00) == 0x7C00 {
-                return Err(OxilMongrelKvError::Validation(format!(
-                    "FP32 value {v} at index {i} overflows FP16 finite range"
-                )));
-            }
-            raw.extend_from_slice(&bits.to_le_bytes());
-        }
-    } else {
-        for (i, &v) in values.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(OxilMongrelKvError::Validation(format!(
-                    "non-finite FP32 value at index {i} before BF16 narrowing"
-                )));
-            }
-            let bits = f32_to_bf16(v);
-            if (bits & 0x7F80) == 0x7F80 {
-                return Err(OxilMongrelKvError::Validation(format!(
-                    "FP32 value {v} at index {i} overflows BF16 finite range"
-                )));
-            }
-            raw.extend_from_slice(&bits.to_le_bytes());
-        }
-    }
-    Ok(raw)
+    f32_to_act_bytes_checked_fast(values, act_is_f16)
 }

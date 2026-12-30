@@ -2,8 +2,8 @@
 
 use oxil_backend::{ComputeBackend, MlxBackend, RawDType, Tensor, TensorShape, TokenId};
 use oxil_mongrelkv::{
-    Qwen4LayerKind, Qwen4MhspHydration, Qwen4TargetGeometry, extract_mhsp_raw_index_tail,
-    f32_to_act_bytes_checked, trailing_ple_token_history,
+    HydrationDType, Qwen4LayerKind, Qwen4MhspHydration, Qwen4TargetGeometry,
+    extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, trailing_ple_token_history,
 };
 
 use crate::ModelError;
@@ -165,10 +165,64 @@ pub fn hydrate_qwen4_cache_from_mhsp(
             )));
         };
         if n_pos > 0 {
-            let k_t =
-                f32_slice_to_act_tensor(backend, &q.k_h_t_d, &[1, n_kv, n_pos, hd], act_is_f16)?;
-            let v_t =
-                f32_slice_to_act_tensor(backend, &q.v_h_t_d, &[1, n_kv, n_pos, hd], act_is_f16)?;
+            let expected_dtype = HydrationDType::from_act_is_f16(act_is_f16);
+            let (k_t, v_t) = match q.kv_dtype {
+                HydrationDType::F32 => (
+                    f32_slice_to_act_tensor(
+                        backend,
+                        &q.k_h_t_d,
+                        &[1, n_kv, n_pos, hd],
+                        act_is_f16,
+                    )?,
+                    f32_slice_to_act_tensor(
+                        backend,
+                        &q.v_h_t_d,
+                        &[1, n_kv, n_pos, hd],
+                        act_is_f16,
+                    )?,
+                ),
+                other if other == expected_dtype => {
+                    let expected_bytes = n_kv
+                        .checked_mul(n_pos)
+                        .and_then(|v| v.checked_mul(hd))
+                        .and_then(|v| v.checked_mul(2))
+                        .ok_or_else(|| {
+                            ModelError::InvalidShape("MHSP QSA KV byte size overflow".into())
+                        })?;
+                    let (Some(k_raw), Some(v_raw)) =
+                        (q.k_act_bytes.as_deref(), q.v_act_bytes.as_deref())
+                    else {
+                        return Err(ModelError::InvalidShape(format!(
+                            "MHSP QSA layer {} missing compact {:?} KV buffers",
+                            q.layer_id, other
+                        )));
+                    };
+                    if k_raw.len() != expected_bytes || v_raw.len() != expected_bytes {
+                        return Err(ModelError::InvalidShape(format!(
+                            "MHSP QSA layer {} compact KV byte length ({}/{}) != expected {expected_bytes}",
+                            q.layer_id,
+                            k_raw.len(),
+                            v_raw.len()
+                        )));
+                    }
+                    let shape = TensorShape::new(vec![1, n_kv, n_pos, hd]);
+                    let raw_dtype = if act_is_f16 {
+                        RawDType::F16
+                    } else {
+                        RawDType::Bf16
+                    };
+                    (
+                        backend.tensor_from_raw_bytes(k_raw, &shape, raw_dtype)?,
+                        backend.tensor_from_raw_bytes(v_raw, &shape, raw_dtype)?,
+                    )
+                }
+                other => {
+                    return Err(ModelError::InvalidShape(format!(
+                        "MHSP QSA layer {} hydrated dtype {other:?} does not match model activation dtype {expected_dtype:?}",
+                        q.layer_id
+                    )));
+                }
+            };
             let _ = attn.append_kv(backend, &k_t, &v_t)?;
         }
         if n_pos > 0

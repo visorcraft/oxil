@@ -122,6 +122,8 @@ pub struct LoadedModelInfo {
     pub load_secs: f64,
     /// Canonical `Qwen4` geometry descriptor used for fail-closed `MHSP` page validation.
     pub qwen4_geometry: Option<oxil_mongrelkv::Qwen4TargetGeometry>,
+    /// True when the active model runs in `F16` activation/KV precision, false for `BF16`.
+    pub act_is_f16: bool,
 }
 
 /// High-level chat generation request submitted by `OpenAI` or Anthropic handlers.

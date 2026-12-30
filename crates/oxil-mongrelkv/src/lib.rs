@@ -16,6 +16,7 @@
 
 pub mod arch;
 mod arch_hybrid;
+mod fast_codec;
 pub mod http;
 pub mod hydrate;
 mod hydrate_hybrid;
@@ -38,10 +39,10 @@ pub use http::{
 };
 pub use hydrate::{
     CacheIsolationToken, CascadeAttnHydration, CascadeChspHydration, CascadeMambaHydration,
-    HydratedPrefixPlan, Qwen4GdnHydration, Qwen4MhspHydration, Qwen4QsaHydration,
+    HydratedPrefixPlan, HydrationDType, Qwen4GdnHydration, Qwen4MhspHydration, Qwen4QsaHydration,
     SparseMkkvHydration, SparseMkkvLayerHydration, escape_standard_cache_key,
     extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, load_and_hydrate_pages,
-    resolve_mongrelkv_max_tokens, trailing_ple_token_history,
+    load_and_hydrate_pages_with_dtype, resolve_mongrelkv_max_tokens, trailing_ple_token_history,
 };
 pub use mongrelkv::{
     BaseFingerprint, BoltKvGeometry, CascadeStatePage, HybridRecurrentQuant, KvQuantKind,

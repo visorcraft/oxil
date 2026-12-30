@@ -34,7 +34,7 @@ pub(crate) async fn messages_handler(
             "`messages` must contain at least one message".into(),
         )));
     }
-    let mongrel_kv = crate::mongrelkv::resolve_qwen4_anthropic(&state, &req)?;
+    let mongrel_kv = crate::mongrelkv::resolve_qwen4_anthropic(&state, &req).await?;
     let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),

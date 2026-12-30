@@ -527,7 +527,7 @@ pub(crate) async fn m5_chat_handler(
             "`messages` must contain at least one message".into(),
         )));
     }
-    crate::mongrelkv::resolve_mistral5_openai(&state, &req)?;
+    crate::mongrelkv::resolve_mistral5_openai(&state, &req).await?;
     let messages = convert_messages(&req.messages)?;
     let (tools, constraint) = resolve_openai_constraint(
         req.tools.clone(),

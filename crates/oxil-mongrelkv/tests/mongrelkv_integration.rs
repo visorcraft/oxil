@@ -19,14 +19,15 @@ use mongrelkv::{
     encode_mkkv_v2_with_options, quantize_mkkv_tensor, rebase_rope_keys_f32, sha256_hex,
 };
 use oxil_mongrelkv::{
-    CascadeCpuCache, CascadeTargetGeometry, HydratedPrefixPlan, IsolatedPrefixCache,
-    LayerAttentionKind, MongrelKvPageObject, MongrelKvPageSpec, MongrelKvProps,
-    MongrelKvRequestInput, MongrelKvServerConfig, OxilMongrelKvError, OxilTargetArchitecture,
-    Qwen4CpuCache, Qwen4TargetGeometry, SparseKvCpuPool, UniversalTargetGeometry,
-    compute_system_prompt_sha256_from_openai_json, escape_standard_cache_key,
-    extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, handle_delete_page, handle_put_page,
-    load_and_hydrate_pages, mongrel_kv_error_response, resolve_anthropic_mongrel_kv,
-    resolve_mongrelkv_max_tokens, resolve_openai_mongrel_kv, trailing_ple_token_history,
+    CascadeCpuCache, CascadeTargetGeometry, HydratedPrefixPlan, HydrationDType,
+    IsolatedPrefixCache, LayerAttentionKind, MongrelKvPageObject, MongrelKvPageSpec,
+    MongrelKvProps, MongrelKvRequestInput, MongrelKvServerConfig, OxilMongrelKvError,
+    OxilTargetArchitecture, Qwen4CpuCache, Qwen4TargetGeometry, SparseKvCpuPool,
+    UniversalTargetGeometry, compute_system_prompt_sha256_from_openai_json,
+    escape_standard_cache_key, extract_mhsp_raw_index_tail, f32_to_act_bytes_checked,
+    handle_delete_page, handle_put_page, load_and_hydrate_pages, load_and_hydrate_pages_with_dtype,
+    mongrel_kv_error_response, resolve_anthropic_mongrel_kv, resolve_mongrelkv_max_tokens,
+    resolve_openai_mongrel_kv, trailing_ple_token_history,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2256,12 +2257,18 @@ fn auto_generated_page_handle_never_overwrites_or_aliases_explicit_handle()
             .put_validated("tenant-1", None, blob_b.clone(), Some(&target), false)?;
     assert_eq!(auto_b.page_handle, format!("{colliding_handle}_1"));
     assert_eq!(
-        cfg.page_store().get("tenant-1", &colliding_handle)?.0,
-        blob_a
+        cfg.page_store()
+            .get("tenant-1", &colliding_handle)?
+            .0
+            .as_ref(),
+        blob_a.as_slice()
     );
     assert_eq!(
-        cfg.page_store().get("tenant-1", &auto_b.page_handle)?.0,
-        blob_b
+        cfg.page_store()
+            .get("tenant-1", &auto_b.page_handle)?
+            .0
+            .as_ref(),
+        blob_b.as_slice()
     );
 
     // 2. Explicitly register blob_a under its own auto-handle name, then auto-register blob_a:
@@ -2279,7 +2286,10 @@ fn auto_generated_page_handle_never_overwrites_or_aliases_explicit_handle()
             .put_validated("tenant-2", None, blob_a.clone(), Some(&target), false)?;
     assert_eq!(auto_a.page_handle, format!("{own_handle}_1"));
     assert!(cfg.page_store().delete("tenant-2", &auto_a.page_handle)?);
-    assert_eq!(cfg.page_store().get("tenant-2", &own_handle)?.0, blob_a);
+    assert_eq!(
+        cfg.page_store().get("tenant-2", &own_handle)?.0.as_ref(),
+        blob_a.as_slice()
+    );
 
     // 3. Pure auto-generated upload of identical blob_b twice idempotently reuses the same handle.
     let first =
@@ -2490,5 +2500,802 @@ fn page_store_isolates_anonymous_from_default_tenant_and_rejects_conflicting_hea
         load_and_hydrate_pages(&cfg, &target, &[nul_spec], None),
         Err(OxilMongrelKvError::Security(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn page_store_get_is_zero_copy_arc_and_rejects_corrupt_numerics()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("arc_zero_copy")?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    let blob = fs::read(conf_dir.join("positive/mkkv_v2_mixed_l23q8_restq4.mkkv"))?;
+    let summary = cfg.page_store().put_validated(
+        "tenant-z",
+        Some("p0"),
+        blob.clone(),
+        Some(&target),
+        true,
+    )?;
+    let (a, sha_a) = cfg.page_store().get("tenant-z", &summary.page_handle)?;
+    let (b, sha_b) = cfg.page_store().get("tenant-z", &summary.page_handle)?;
+    assert!(
+        Arc::ptr_eq(&a, &b),
+        "MongrelKvPageStore::get() must return shared zero-copy Arc<[u8]>"
+    );
+    assert_eq!(sha_a, sha_b);
+    assert_eq!(a.as_ref(), blob.as_slice());
+
+    // Corrupt a BF16 element inside a valid BF16 MKKV page to NaN (0x7FC0) and verify PUT rejects it.
+    let mut bad_bf16 = fs::read(conf_dir.join("positive/mkkv_v1_bf16.mkkv"))?;
+    let header_plus_desc = 20 + 22;
+    bad_bf16[header_plus_desc] = 0xC0;
+    bad_bf16[header_plus_desc + 1] = 0x7F;
+    assert!(
+        cfg.page_store()
+            .put_validated("tenant-z", Some("bad"), bad_bf16, Some(&target), true)
+            .is_err(),
+        "corrupt BF16 NaN payload must be rejected by page_store.put_validated"
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_target_dtype_hydration_bit_exact_across_all_11_positive_vectors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (conf_dir, vectors) = load_vectors_json()?;
+    let positive = vectors["positive"]
+        .as_array()
+        .ok_or("missing positive array in vectors.json")?;
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![conf_dir.clone()])?;
+    cfg.strict_bolt_geometry = true;
+
+    for entry in positive {
+        let id = entry["id"].as_str().ok_or("missing id")?;
+        let fmt = entry["format"].as_str().ok_or("missing format")?;
+        let rel_path = entry["path"].as_str().ok_or("missing path")?;
+        let expected_sha = entry["sha256"].as_str().ok_or("missing sha256")?.to_owned();
+        let spec = MongrelKvPageSpec::Object(MongrelKvPageObject {
+            path: rel_path.to_owned(),
+            expected_sha256: Some(expected_sha),
+            ..MongrelKvPageObject::default()
+        });
+
+        let target = match fmt {
+            "MKKV" => {
+                OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default())
+            }
+            "MHSP" => {
+                let raw = fs::read(conf_dir.join(rel_path))?;
+                let decoded = Qwen4StatePage::decode(&raw)?;
+                OxilTargetArchitecture::Qwen4Moe(Qwen4TargetGeometry::from_mhsp_page(&decoded))
+            }
+            "CHSP" => {
+                let raw = fs::read(conf_dir.join(rel_path))?;
+                let decoded = CascadeStatePage::decode(&raw)?;
+                OxilTargetArchitecture::Cascade3(CascadeTargetGeometry::from_chsp_page(&decoded))
+            }
+            other => return Err(format!("unexpected format {other}").into()),
+        };
+
+        let ref_plan = load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None)?;
+        for (dtype, act_is_f16) in [(HydrationDType::F16, true), (HydrationDType::Bf16, false)] {
+            let direct_plan = load_and_hydrate_pages_with_dtype(
+                &cfg,
+                &target,
+                std::slice::from_ref(&spec),
+                None,
+                dtype,
+            )?;
+            assert_eq!(ref_plan.isolation(), direct_plan.isolation());
+            match (&ref_plan, &direct_plan) {
+                (HydratedPrefixPlan::SparseMkkv(r), HydratedPrefixPlan::SparseMkkv(d)) => {
+                    assert_eq!(r.layers.len(), d.layers.len());
+                    for (rl, dl) in r.layers.iter().zip(d.layers.iter()) {
+                        assert_eq!(dl.kv_dtype, dtype);
+                        assert!(dl.k_h_t_d.is_empty() && dl.v_h_t_d.is_empty());
+                        let exp_k = f32_to_act_bytes_checked(&rl.k_h_t_d, act_is_f16)?;
+                        let exp_v = f32_to_act_bytes_checked(&rl.v_h_t_d, act_is_f16)?;
+                        assert_eq!(
+                            dl.k_act_bytes.as_deref(),
+                            Some(exp_k.as_slice()),
+                            "{id}: MKKV layer {} K {dtype:?} parity mismatch",
+                            rl.layer_id
+                        );
+                        assert_eq!(
+                            dl.v_act_bytes.as_deref(),
+                            Some(exp_v.as_slice()),
+                            "{id}: MKKV layer {} V {dtype:?} parity mismatch",
+                            rl.layer_id
+                        );
+                    }
+                    // CPU FP32 reference pool must fail closed on compact non-FP32 plans.
+                    let mut pool =
+                        SparseKvCpuPool::new(&UniversalTargetGeometry::bolt_e4b_default());
+                    assert!(pool.inject_sparse(d).is_err());
+                }
+                (HydratedPrefixPlan::Qwen4Mhsp(r), HydratedPrefixPlan::Qwen4Mhsp(d)) => {
+                    assert_eq!(r.gdn_layers, d.gdn_layers, "{id}: GDN layers must match");
+                    assert_eq!(r.ple_conv, d.ple_conv, "{id}: ple_conv must match");
+                    assert_eq!(r.ple_token_history, d.ple_token_history);
+                    assert_eq!(r.last_h_nextn, d.last_h_nextn);
+                    for (rq, dq) in r.qsa_layers.iter().zip(d.qsa_layers.iter()) {
+                        assert_eq!(dq.kv_dtype, dtype);
+                        assert!(dq.k_h_t_d.is_empty() && dq.v_h_t_d.is_empty());
+                        assert_eq!(rq.indexer_ring, dq.indexer_ring);
+                        assert_eq!(rq.pooled_index_keys, dq.pooled_index_keys);
+                        let exp_k = f32_to_act_bytes_checked(&rq.k_h_t_d, act_is_f16)?;
+                        let exp_v = f32_to_act_bytes_checked(&rq.v_h_t_d, act_is_f16)?;
+                        assert_eq!(
+                            dq.k_act_bytes.as_deref(),
+                            Some(exp_k.as_slice()),
+                            "{id}: MHSP layer {} K {dtype:?} parity mismatch",
+                            rq.layer_id
+                        );
+                        assert_eq!(
+                            dq.v_act_bytes.as_deref(),
+                            Some(exp_v.as_slice()),
+                            "{id}: MHSP layer {} V {dtype:?} parity mismatch",
+                            rq.layer_id
+                        );
+                    }
+                    let mut cache = Qwen4CpuCache::default();
+                    assert!(cache.hydrate_from_mhsp(d).is_err());
+                }
+                (HydratedPrefixPlan::CascadeChsp(r), HydratedPrefixPlan::CascadeChsp(d)) => {
+                    assert_eq!(r.mamba_layers, d.mamba_layers);
+                    assert_eq!(r.last_hidden, d.last_hidden);
+                    for (ra, da) in r.attn_layers.iter().zip(d.attn_layers.iter()) {
+                        assert_eq!(da.kv_dtype, dtype);
+                        assert!(da.k_h_t_d.is_empty() && da.v_h_t_d.is_empty());
+                        let exp_k = f32_to_act_bytes_checked(&ra.k_h_t_d, act_is_f16)?;
+                        let exp_v = f32_to_act_bytes_checked(&ra.v_h_t_d, act_is_f16)?;
+                        assert_eq!(
+                            da.k_act_bytes.as_deref(),
+                            Some(exp_k.as_slice()),
+                            "{id}: CHSP attn {} K {dtype:?} parity mismatch",
+                            ra.attn_idx
+                        );
+                        assert_eq!(
+                            da.v_act_bytes.as_deref(),
+                            Some(exp_v.as_slice()),
+                            "{id}: CHSP attn {} V {dtype:?} parity mismatch",
+                            ra.attn_idx
+                        );
+                    }
+                    let mut cache = CascadeCpuCache::default();
+                    assert!(cache.hydrate_from_chsp(d).is_err());
+                }
+                _ => return Err(format!("{id}: plan variant mismatch").into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::similar_names)]
+fn parallel_large_mkkv_rope_and_overflow_fail_closed_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("parallel_parity")?;
+    let n_tokens = 1024u32;
+    let n_kv = 2u16;
+    let hd = 512u16;
+    let n_el = (n_tokens as usize) * usize::from(n_kv) * usize::from(hd);
+    let k_vals: Vec<f32> = (0..n_el)
+        .map(|i| (((i * 37) % 1000) as f32 - 500.0) * 0.004)
+        .collect();
+    let v_vals: Vec<f32> = (0..n_el)
+        .map(|i| (((i * 53) % 1000) as f32 - 500.0) * 0.004)
+        .collect();
+    let (k_bf16, ks_bf16) = quantize_mkkv_tensor(&k_vals, KvQuantKind::Bf16)?;
+    let (v_bf16, vs_bf16) = quantize_mkkv_tensor(&v_vals, KvQuantKind::Bf16)?;
+    let (k_q8, ks_q8) = quantize_mkkv_tensor(&k_vals, KvQuantKind::Int8Group32)?;
+    let (v_q8, vs_q8) = quantize_mkkv_tensor(&v_vals, KvQuantKind::Int8Group32)?;
+    let (k_q4, ks_q4) = quantize_mkkv_tensor(&k_vals, KvQuantKind::Int4Group32)?;
+    let (v_q4, vs_q4) = quantize_mkkv_tensor(&v_vals, KvQuantKind::Int4Group32)?;
+
+    let layers = vec![
+        MkkvLayer {
+            layer_id: 5,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(KvQuantKind::Bf16),
+            k_data: k_bf16,
+            v_data: v_bf16,
+            k_scales_f16: ks_bf16,
+            v_scales_f16: vs_bf16,
+        },
+        MkkvLayer {
+            layer_id: 11,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(KvQuantKind::Int4Group32),
+            k_data: k_q4.clone(),
+            v_data: v_q4.clone(),
+            k_scales_f16: ks_q4.clone(),
+            v_scales_f16: vs_q4.clone(),
+        },
+        MkkvLayer {
+            layer_id: 17,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(KvQuantKind::Int4Group32),
+            k_data: k_q4,
+            v_data: v_q4,
+            k_scales_f16: ks_q4,
+            v_scales_f16: vs_q4,
+        },
+        MkkvLayer {
+            layer_id: 23,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data: k_q8,
+            v_data: v_q8,
+            k_scales_f16: ks_q8,
+            v_scales_f16: vs_q8,
+        },
+    ];
+    let page = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: n_kv,
+        is_mixed_v2: true,
+        layers,
+    };
+    let wire = encode_mkkv_v2_with_options(&page, true)?;
+    fs::write(tmp.path().join("large_mixed.mkkv"), &wire)?;
+
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    // Verify bit-exact parity for both pos_offset=0 AND pos_offset=512 (RoPE rebasing)
+    // across parallel multi-threaded F32, F16, and BF16 paths!
+    for pos_off in [0u32, 512u32] {
+        let spec = MongrelKvPageSpec::Object(MongrelKvPageObject {
+            path: "large_mixed.mkkv".to_owned(),
+            pos_offset: Some(pos_off),
+            expected_sha256: Some(sha256_hex(&wire)),
+            ..MongrelKvPageObject::default()
+        });
+        let HydratedPrefixPlan::SparseMkkv(f32_plan) =
+            load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None)?
+        else {
+            return Err("expected SparseMkkv".into());
+        };
+        // Cross-check FP32 output directly against canonical mongrelkv::dequantize_mkkv_layer_to_f32
+        // + rebase_rope_keys_f32!
+        let canonical = mongrelkv::decode_mkkv_with_options(&wire, true)?;
+        for (l_idx, layer) in canonical.layers.iter().enumerate() {
+            let (mut ref_k_thd, ref_v_thd) = mongrelkv::dequantize_mkkv_layer_to_f32(
+                layer,
+                canonical.quant,
+                canonical.n_tokens,
+                canonical.n_kv_heads,
+            )?;
+            if pos_off > 0 {
+                ref_k_thd = rebase_rope_keys_f32(
+                    &ref_k_thd,
+                    usize::from(hd),
+                    i128::from(pos_off),
+                    128,
+                    1_000_000.0,
+                    RopeStyle::Gemma4Proportional,
+                    1.0,
+                    None,
+                    false,
+                    0.0,
+                )?;
+            }
+            let got_k_thd = htd_to_thd(
+                &f32_plan.layers[l_idx].k_h_t_d,
+                usize::from(n_kv),
+                n_tokens as usize,
+                usize::from(hd),
+            );
+            let got_v_thd = htd_to_thd(
+                &f32_plan.layers[l_idx].v_h_t_d,
+                usize::from(n_kv),
+                n_tokens as usize,
+                usize::from(hd),
+            );
+            assert_eq!(got_k_thd.len(), ref_k_thd.len());
+            for i in 0..ref_k_thd.len() {
+                assert_eq!(
+                    got_k_thd[i].to_bits(),
+                    ref_k_thd[i].to_bits(),
+                    "pos_off={pos_off} layer {l_idx} K[{i}] FP32 bit mismatch"
+                );
+                assert_eq!(
+                    got_v_thd[i].to_bits(),
+                    ref_v_thd[i].to_bits(),
+                    "pos_off={pos_off} layer {l_idx} V[{i}] FP32 bit mismatch"
+                );
+            }
+        }
+
+        // Cross-check direct F16 & BF16 paths bit-for-bit against f32_to_act_bytes_checked.
+        for (dtype, act_is_f16) in [(HydrationDType::F16, true), (HydrationDType::Bf16, false)] {
+            let HydratedPrefixPlan::SparseMkkv(compact) = load_and_hydrate_pages_with_dtype(
+                &cfg,
+                &target,
+                std::slice::from_ref(&spec),
+                None,
+                dtype,
+            )?
+            else {
+                return Err("expected SparseMkkv".into());
+            };
+            for (rl, dl) in f32_plan.layers.iter().zip(compact.layers.iter()) {
+                assert_eq!(
+                    dl.k_act_bytes.as_deref(),
+                    Some(f32_to_act_bytes_checked(&rl.k_h_t_d, act_is_f16)?.as_slice()),
+                    "pos_off={pos_off} layer {} K {dtype:?} mismatch",
+                    rl.layer_id
+                );
+                assert_eq!(
+                    dl.v_act_bytes.as_deref(),
+                    Some(f32_to_act_bytes_checked(&rl.v_h_t_d, act_is_f16)?.as_slice()),
+                    "pos_off={pos_off} layer {} V {dtype:?} mismatch",
+                    rl.layer_id
+                );
+            }
+        }
+    }
+
+    // Fail-closed test: BF16 value 100_000.0 succeeds in F32 & BF16, but MUST fail closed in F16!
+    let mut big_k = vec![1.0_f32; 4 * usize::from(n_kv) * usize::from(hd)];
+    big_k[7] = 100_000.0;
+    let big_v = vec![1.0_f32; 4 * usize::from(n_kv) * usize::from(hd)];
+    let (bk, bks) = quantize_mkkv_tensor(&big_k, KvQuantKind::Bf16)?;
+    let (bv, bvs) = quantize_mkkv_tensor(&big_v, KvQuantKind::Bf16)?;
+    let big_page = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens: 4,
+        n_kv_heads: n_kv,
+        is_mixed_v2: false,
+        layers: [5u16, 11, 17, 23]
+            .into_iter()
+            .map(|lid| MkkvLayer {
+                layer_id: lid,
+                head_dim: hd,
+                is_global: true,
+                quant: None,
+                k_data: bk.clone(),
+                v_data: bv.clone(),
+                k_scales_f16: bks.clone(),
+                v_scales_f16: bvs.clone(),
+            })
+            .collect(),
+    };
+    let big_wire = mongrelkv::encode_mkkv_v1_with_options(&big_page, true)?;
+    fs::write(tmp.path().join("big_bf16.mkkv"), &big_wire)?;
+    let big_spec = MongrelKvPageSpec::from_path("big_bf16.mkkv");
+    assert!(
+        load_and_hydrate_pages_with_dtype(
+            &cfg,
+            &target,
+            std::slice::from_ref(&big_spec),
+            None,
+            HydrationDType::Bf16,
+        )
+        .is_ok(),
+        "100_000.0 is finite in BF16"
+    );
+    assert!(
+        load_and_hydrate_pages_with_dtype(&cfg, &target, &[big_spec], None, HydrationDType::F16,)
+            .is_err(),
+        "100_000.0 overflows F16 and MUST fail closed in direct F16 hydration"
+    );
+
+    // Fail-closed test: MKKV INT8_G32 non-canonical -128 in wire bytes rejected in all dtypes!
+    let (mut q8_k, q8_ks) = quantize_mkkv_tensor(&big_v, KvQuantKind::Int8Group32)?;
+    let (q8_v, q8_vs) = quantize_mkkv_tensor(&big_v, KvQuantKind::Int8Group32)?;
+    let valid_q8_page = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 32,
+        n_tokens: 4,
+        n_kv_heads: n_kv,
+        is_mixed_v2: false,
+        layers: [5u16, 11, 17, 23]
+            .into_iter()
+            .map(|lid| MkkvLayer {
+                layer_id: lid,
+                head_dim: hd,
+                is_global: true,
+                quant: None,
+                k_data: q8_k.clone(),
+                v_data: q8_v.clone(),
+                k_scales_f16: q8_ks.clone(),
+                v_scales_f16: q8_vs.clone(),
+            })
+            .collect(),
+    };
+    let mut bad_q8_wire = mongrelkv::encode_mkkv_v1_with_options(&valid_q8_page, true)?;
+    // Corrupt first byte of layer 5 k_data (offset 20 header + 22 v1 desc) to -128 (0x80).
+    q8_k[0] = 0x80;
+    bad_q8_wire[20 + 22] = q8_k[0];
+    fs::write(tmp.path().join("bad_i8_min.mkkv"), &bad_q8_wire)?;
+    let bad_q8_spec = MongrelKvPageSpec::from_path("bad_i8_min.mkkv");
+    for dtype in [
+        HydrationDType::F32,
+        HydrationDType::F16,
+        HydrationDType::Bf16,
+    ] {
+        assert!(
+            load_and_hydrate_pages_with_dtype(
+                &cfg,
+                &target,
+                std::slice::from_ref(&bad_q8_spec),
+                None,
+                dtype,
+            )
+            .is_err(),
+            "non-canonical INT8 -128 MUST fail closed for {dtype:?}"
+        );
+    }
+
+    // Parallel f32_to_act_bytes_checked parity & non-finite fail-closed test (> 65_536 elems).
+    let large_f32: Vec<f32> = (0..100_000)
+        .map(|i| (((i * 29) % 1000) as f32 - 500.0) * 0.01)
+        .collect();
+    let f16_bytes = f32_to_act_bytes_checked(&large_f32, true)?;
+    let bf16_bytes = f32_to_act_bytes_checked(&large_f32, false)?;
+    assert_eq!(f16_bytes.len(), large_f32.len() * 2);
+    assert_eq!(bf16_bytes.len(), large_f32.len() * 2);
+    for (i, &v) in large_f32.iter().enumerate() {
+        assert_eq!(
+            u16::from_le_bytes([f16_bytes[2 * i], f16_bytes[2 * i + 1]]),
+            mongrelkv::f32_to_f16(v)
+        );
+        assert_eq!(
+            u16::from_le_bytes([bf16_bytes[2 * i], bf16_bytes[2 * i + 1]]),
+            mongrelkv::f32_to_bf16(v)
+        );
+    }
+    let mut bad_large = large_f32;
+    bad_large[77_777] = f32::NAN;
+    assert!(f32_to_act_bytes_checked(&bad_large, true).is_err());
+    assert!(f32_to_act_bytes_checked(&bad_large, false).is_err());
+    bad_large[77_777] = 70_000.0;
+    assert!(f32_to_act_bytes_checked(&bad_large, true).is_err());
+    assert!(f32_to_act_bytes_checked(&bad_large, false).is_ok());
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::similar_names)]
+fn parallel_large_mhsp_and_chsp_direct_dtype_bit_exact_and_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mongrelkv::{
+        CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage,
+        HybridEnvelope, HybridFamily, HybridRecurrentQuant, MHSP_INDEXER_RING_ENTRIES,
+        MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
+        MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, Qwen4GdnState, Qwen4Header, Qwen4IndexerState,
+        Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, quantize_f32_to_f16_bytes,
+        quantize_f32_to_q8_0_bytes,
+    };
+
+    let tmp = TempDirGuard::new("parallel_hybrid_parity")?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+
+    // 1. Large parallel MHSP v2 (> 1 MiB payload => exercises multi-threaded branch)
+    //    for BOTH F16 and Q8_0 KV, and BOTH Int8Group32 and Bf16 recurrent states!
+    let n_pos = 512u32;
+    for (kv_type, rec_quant, tag) in [
+        (
+            Qwen4KvType::F16,
+            HybridRecurrentQuant::Int8Group32,
+            "f16_i8",
+        ),
+        (Qwen4KvType::Q8_0, HybridRecurrentQuant::Bf16, "q8_bf16"),
+    ] {
+        let tok_hist: Vec<i32> = (0..n_pos).map(|i| (i % 500).cast_signed() + 1).collect();
+        let mut tok_le = Vec::with_capacity((n_pos as usize) * 4);
+        for &t in &tok_hist {
+            tok_le.extend_from_slice(&t.to_le_bytes());
+        }
+        let header = Qwen4Header {
+            hidden: 128,
+            n_layers: 8,
+            n_qsa: 4,
+            n_gdn: 4,
+            n_kv_heads: 2,
+            head_dim: 256,
+            idx_hd: 32,
+            idx_kpool: 16,
+            ple_index: 0,
+            hc: 2,
+            gdn_nk: 4,
+            gdn_nv: 8,
+            gdn_dk: 32,
+            gdn_dv: 32,
+            gdn_dconv: 4,
+            ple_conv_k: 3,
+            ple_ngram: 4,
+            vocab: 4096,
+            kv_type,
+            has_mtp: 0,
+            enable_thinking: 0,
+            reserved: 0,
+        };
+        let kv_el = (n_pos as usize) * 2 * 256;
+        let k_f32: Vec<f32> = (0..kv_el)
+            .map(|i| (((i * 19) % 400) as f32 - 200.0) * 0.005)
+            .collect();
+        let v_f32: Vec<f32> = (0..kv_el)
+            .map(|i| (((i * 31) % 400) as f32 - 200.0) * 0.005)
+            .collect();
+        let (k_wire, v_wire) = match kv_type {
+            Qwen4KvType::F16 => (
+                quantize_f32_to_f16_bytes(&k_f32, "k")?,
+                quantize_f32_to_f16_bytes(&v_f32, "v")?,
+            ),
+            Qwen4KvType::Q8_0 => (
+                quantize_f32_to_q8_0_bytes(&k_f32, "k")?,
+                quantize_f32_to_q8_0_bytes(&v_f32, "v")?,
+            ),
+        };
+        let ring = vec![0.125_f32; MHSP_INDEXER_RING_ENTRIES * 32];
+        let n_pool = n_pos / 16;
+        let pooled = vec![-0.25_f32; (n_pool as usize) * 32];
+        let conv = vec![0.5_f32; header.gdn_conv_elements()?];
+        let rec: Vec<f32> = (0..header.gdn_state_elements()?)
+            .map(|i| (((i * 11) % 200) as f32 - 100.0) * 0.01)
+            .collect();
+        let mut layers = Vec::new();
+        for lid in 0..8u16 {
+            if lid % 2 == 1 {
+                layers.push(Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: lid,
+                        layer_type: MHSP_LAYER_TYPE_QSA,
+                        presence: MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                        pool_stride: 16,
+                        n_pool,
+                        reserved: 0,
+                    },
+                    k_bytes: Some(k_wire.clone()),
+                    v_bytes: Some(v_wire.clone()),
+                    indexer: Some(Qwen4IndexerState {
+                        ring: ring.clone(),
+                        pooled_keys: pooled.clone(),
+                    }),
+                    gdn: None,
+                });
+            } else {
+                layers.push(Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: lid,
+                        layer_type: MHSP_LAYER_TYPE_GDN,
+                        presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                        pool_stride: 16,
+                        n_pool,
+                        reserved: 0,
+                    },
+                    k_bytes: None,
+                    v_bytes: None,
+                    indexer: None,
+                    gdn: Some(Qwen4GdnState {
+                        conv_state: Some(conv.clone()),
+                        state: Some(rec.clone()),
+                    }),
+                });
+            }
+        }
+        let page = Qwen4StatePage {
+            envelope: HybridEnvelope::new_with_quant(
+                HybridFamily::Qwen4,
+                n_pos,
+                n_pos * 2,
+                [1u8; 32],
+                [2u8; 32],
+                [0u8; 32],
+                mongrelkv::sha256_bytes(&tok_le),
+                rec_quant,
+            ),
+            header: header.clone(),
+            layers,
+            ple_conv: vec![0.1_f32; header.ple_conv_elements()?],
+            tok_hist,
+            last_h_nextn: vec![0.2_f32; header.nextn_elements()?],
+        };
+        let target = OxilTargetArchitecture::Qwen4Moe(Qwen4TargetGeometry::from_mhsp_page(&page));
+        let wire = page.encode_with_quant(rec_quant)?;
+        let fname = format!("par_mhsp_{tag}.mhsp");
+        fs::write(tmp.path().join(&fname), &wire)?;
+        let spec = MongrelKvPageSpec::Object(MongrelKvPageObject {
+            path: fname,
+            expected_sha256: Some(sha256_hex(&wire)),
+            ..MongrelKvPageObject::default()
+        });
+
+        let HydratedPrefixPlan::Qwen4Mhsp(f32_mhsp) =
+            load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None)?
+        else {
+            return Err("expected Qwen4Mhsp".into());
+        };
+        // Cross-check FP32 hydration against canonical mongrelkv::Qwen4StatePage::decode!
+        let canonical = Qwen4StatePage::decode(&wire)?;
+        let mut qsa_i = 0usize;
+        let mut gdn_i = 0usize;
+        for cl in &canonical.layers {
+            if cl.row.layer_type == MHSP_LAYER_TYPE_QSA {
+                let ref_k_thd = mongrelkv::dequantize_hybrid_kv_to_f32(
+                    cl.k_bytes.as_deref().ok_or("missing canonical K")?,
+                    header.kv_type.is_q8_0(),
+                    n_pos,
+                    header.n_kv_heads,
+                    header.head_dim,
+                    "MHSP K",
+                )?;
+                let got_k_thd = htd_to_thd(
+                    &f32_mhsp.qsa_layers[qsa_i].k_h_t_d,
+                    header.n_kv_heads as usize,
+                    n_pos as usize,
+                    header.head_dim as usize,
+                );
+                assert_eq!(got_k_thd.len(), ref_k_thd.len());
+                for i in 0..ref_k_thd.len() {
+                    assert_eq!(got_k_thd[i].to_bits(), ref_k_thd[i].to_bits());
+                }
+                qsa_i += 1;
+            } else {
+                let ref_gdn = cl.gdn.as_ref().ok_or("missing canonical gdn")?;
+                assert_eq!(
+                    f32_mhsp.gdn_layers[gdn_i].recurrent_state.as_deref(),
+                    ref_gdn.state.as_deref()
+                );
+                gdn_i += 1;
+            }
+        }
+        // Cross-check direct F16 & BF16 paths bit-exact against reference narrowing.
+        for (dtype, act_is_f16) in [(HydrationDType::F16, true), (HydrationDType::Bf16, false)] {
+            let HydratedPrefixPlan::Qwen4Mhsp(compact) = load_and_hydrate_pages_with_dtype(
+                &cfg,
+                &target,
+                std::slice::from_ref(&spec),
+                None,
+                dtype,
+            )?
+            else {
+                return Err("expected Qwen4Mhsp".into());
+            };
+            for (rq, dq) in f32_mhsp.qsa_layers.iter().zip(compact.qsa_layers.iter()) {
+                assert_eq!(
+                    dq.k_act_bytes.as_deref(),
+                    Some(f32_to_act_bytes_checked(&rq.k_h_t_d, act_is_f16)?.as_slice()),
+                    "MHSP {tag} layer {} K {dtype:?} mismatch",
+                    rq.layer_id
+                );
+                assert_eq!(
+                    dq.v_act_bytes.as_deref(),
+                    Some(f32_to_act_bytes_checked(&rq.v_h_t_d, act_is_f16)?.as_slice()),
+                    "MHSP {tag} layer {} V {dtype:?} mismatch",
+                    rq.layer_id
+                );
+            }
+        }
+    }
+
+    // 2. Large parallel CHSP v2 (> 1 MiB payload) for F16 and Q8_0 KV.
+    for (kv_type, rec_quant, tag) in [
+        (
+            CascadeKvType::F16,
+            HybridRecurrentQuant::Int8Group32,
+            "f16_i8",
+        ),
+        (CascadeKvType::Q8_0, HybridRecurrentQuant::Bf16, "q8_bf16"),
+    ] {
+        let header = CascadeHeader {
+            hidden: 128,
+            n_mamba: 4,
+            n_attn: 4,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 256,
+            rope_dim: 0,
+            ssm_conv_kernel: 4,
+            ssm_inner_size: 256,
+            ssm_n_groups: 2,
+            ssm_state_size: 32,
+            ssm_n_heads: 4,
+            ssm_head_dim: 64,
+            kv_type,
+            last_hidden_valid: 1,
+            position_contract: b"nope_v1".to_vec(),
+            layer_pattern: b"MAMAMAMA".to_vec(),
+        };
+        let kv_el = (n_pos as usize) * 2 * 256;
+        let k_f32: Vec<f32> = (0..kv_el)
+            .map(|i| (((i * 23) % 400) as f32 - 200.0) * 0.005)
+            .collect();
+        let v_f32: Vec<f32> = (0..kv_el)
+            .map(|i| (((i * 43) % 400) as f32 - 200.0) * 0.005)
+            .collect();
+        let (k_wire, v_wire) = match kv_type {
+            CascadeKvType::F16 => (
+                quantize_f32_to_f16_bytes(&k_f32, "k")?,
+                quantize_f32_to_f16_bytes(&v_f32, "v")?,
+            ),
+            CascadeKvType::Q8_0 => (
+                quantize_f32_to_q8_0_bytes(&k_f32, "k")?,
+                quantize_f32_to_q8_0_bytes(&v_f32, "v")?,
+            ),
+        };
+        let page = CascadeStatePage {
+            envelope: HybridEnvelope::new_with_quant(
+                HybridFamily::Cascade,
+                n_pos,
+                n_pos * 2,
+                [3u8; 32],
+                [4u8; 32],
+                [0u8; 32],
+                [5u8; 32],
+                rec_quant,
+            ),
+            header: header.clone(),
+            mamba_layers: (0..4)
+                .map(|_| CascadeMambaLayer {
+                    conv_state: vec![0.25_f32; header.conv_elements().unwrap_or(0)],
+                    ssm_state: vec![-0.125_f32; header.ssm_elements().unwrap_or(0)],
+                })
+                .collect(),
+            attn_layers: (0..4)
+                .map(|_| CascadeAttnLayer {
+                    k_bytes: k_wire.clone(),
+                    v_bytes: v_wire.clone(),
+                })
+                .collect(),
+            last_hidden: vec![0.5_f32; 128],
+        };
+        let target = OxilTargetArchitecture::Cascade3(CascadeTargetGeometry::from_chsp_page(&page));
+        let wire = page.encode_with_quant(rec_quant)?;
+        let fname = format!("par_chsp_{tag}.chsp");
+        fs::write(tmp.path().join(&fname), &wire)?;
+        let spec = MongrelKvPageSpec::from_path(fname);
+
+        let HydratedPrefixPlan::CascadeChsp(f32_chsp) =
+            load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec), None)?
+        else {
+            return Err("expected CascadeChsp".into());
+        };
+        for (dtype, act_is_f16) in [(HydrationDType::F16, true), (HydrationDType::Bf16, false)] {
+            let HydratedPrefixPlan::CascadeChsp(compact) = load_and_hydrate_pages_with_dtype(
+                &cfg,
+                &target,
+                std::slice::from_ref(&spec),
+                None,
+                dtype,
+            )?
+            else {
+                return Err("expected CascadeChsp".into());
+            };
+            for (ra, da) in f32_chsp.attn_layers.iter().zip(compact.attn_layers.iter()) {
+                assert_eq!(
+                    da.k_act_bytes.as_deref(),
+                    Some(f32_to_act_bytes_checked(&ra.k_h_t_d, act_is_f16)?.as_slice()),
+                    "CHSP {tag} attn {} K {dtype:?} mismatch",
+                    ra.attn_idx
+                );
+                assert_eq!(
+                    da.v_act_bytes.as_deref(),
+                    Some(f32_to_act_bytes_checked(&ra.v_h_t_d, act_is_f16)?.as_slice()),
+                    "CHSP {tag} attn {} V {dtype:?} mismatch",
+                    ra.attn_idx
+                );
+            }
+        }
+    }
+
     Ok(())
 }

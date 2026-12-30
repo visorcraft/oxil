@@ -2,21 +2,19 @@
 //! `/v1/mongrelkv/pages` HTTP helpers for `oxil`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use mongrelkv::{
-    CascadeStatePage, MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, PageFormat, Qwen4StatePage,
-    decode_mkkv_with_options, sha256_hex,
-};
+use mongrelkv::{MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, PageFormat, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::OxilMongrelKvError;
 use crate::arch::OxilTargetArchitecture;
+use crate::fast_codec::{ParsedChspView, ParsedMhspView, ParsedMkkvView};
 use crate::http::mongrel_kv_error_response;
 use crate::policy::MongrelKvServerConfig;
 
@@ -116,7 +114,7 @@ impl MongrelKvProps {
 
 #[derive(Debug, Clone)]
 struct StoredPage {
-    blob: Vec<u8>,
+    blob: Arc<[u8]>,
     sha256: String,
     explicit: bool,
 }
@@ -185,16 +183,18 @@ impl MongrelKvPageStore {
     }
 
     /// Validates `blob` against wire format + `target` geometry and stores it under
-    /// `(tenant_id, handle)`.
+    /// `(tenant_id, handle)` as an immutable `Arc<[u8]>` so subsequent `get()` lookups are O(1)
+    /// zero-copy under the store lock.
     pub fn put_validated(
         &self,
         tenant_id: &str,
         requested_handle: Option<&str>,
-        blob: Vec<u8>,
+        blob: impl Into<Arc<[u8]>>,
         target: Option<&OxilTargetArchitecture>,
         strict_bolt_geometry: bool,
     ) -> Result<CachedPageSummary, OxilMongrelKvError> {
         let tenant = normalize_label(tenant_id, "tenant_id", true)?;
+        let blob: Arc<[u8]> = blob.into();
         let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
         if blob.is_empty() || blob.len() > max_blob {
             return Err(OxilMongrelKvError::Validation(format!(
@@ -232,7 +232,11 @@ impl MongrelKvPageStore {
                 let probe = (tenant.clone(), cand.clone());
                 match guard.entries.get(&probe) {
                     None => break (cand, false),
-                    Some(prev) if !prev.explicit && prev.sha256 == sha && prev.blob == blob => {
+                    Some(prev)
+                        if !prev.explicit
+                            && prev.sha256 == sha
+                            && prev.blob.as_ref() == blob.as_ref() =>
+                    {
                         break (cand, false);
                     }
                     Some(_) => {
@@ -280,12 +284,13 @@ impl MongrelKvPageStore {
         })
     }
 
-    /// Retrieves a copy of the cached `(blob, sha256)` strictly scoped to `(tenant_id, handle)`.
+    /// Retrieves a zero-copy `Arc<[u8]>` handle to the cached `(blob, sha256)` strictly scoped
+    /// to `(tenant_id, handle)` in O(1) under the lock.
     pub fn get(
         &self,
         tenant_id: &str,
         handle: &str,
-    ) -> Result<(Vec<u8>, String), OxilMongrelKvError> {
+    ) -> Result<(Arc<[u8]>, String), OxilMongrelKvError> {
         let tenant = normalize_label(tenant_id, "tenant_id", true)?;
         let clean_handle = normalize_label(handle, "page_handle", false)?;
         let key = (tenant, clean_handle);
@@ -296,7 +301,7 @@ impl MongrelKvPageStore {
         guard
             .entries
             .get(&key)
-            .map(|entry| (entry.blob.clone(), entry.sha256.clone()))
+            .map(|entry| (Arc::clone(&entry.blob), entry.sha256.clone()))
             .ok_or_else(|| {
                 OxilMongrelKvError::InvalidRequest(format!(
                     "MongrelKV page handle '{}' not found in tenant scope",
@@ -359,8 +364,8 @@ fn validate_blob_for_cache(
 ) -> Result<(&'static str, u32, usize), OxilMongrelKvError> {
     match PageFormat::detect(blob)? {
         PageFormat::Mkkv => {
-            let page = decode_mkkv_with_options(blob, strict_bolt_geometry)?;
-            if page.n_tokens == 0 {
+            let view = ParsedMkkvView::parse(blob, strict_bolt_geometry)?;
+            if view.n_tokens == 0 {
                 return Err(OxilMongrelKvError::Validation(
                     "MKKV page has n_tokens == 0".into(),
                 ));
@@ -368,7 +373,12 @@ fn validate_blob_for_cache(
             if let Some(tgt) = target {
                 match tgt {
                     OxilTargetArchitecture::Universal(u) => {
-                        let _ = u.validate_mkkv_page(&page, 0)?;
+                        let meta: Vec<(u16, u16, bool)> = view
+                            .layers
+                            .iter()
+                            .map(|l| (l.layer_id, l.head_dim, l.is_global))
+                            .collect();
+                        let _ = u.validate_mkkv_meta(view.scope, view.n_kv_heads, &meta, 0)?;
                     }
                     other => {
                         return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
@@ -378,14 +388,22 @@ fn validate_blob_for_cache(
                     }
                 }
             }
-            Ok(("mkkv", page.n_tokens, page.layers.len()))
+            view.validate_all_numerics_parallel()?;
+            Ok(("mkkv", view.n_tokens, view.layers.len()))
         }
         PageFormat::Mhsp => {
-            let page = Qwen4StatePage::decode(blob)?;
-            let _ = page.recurrent_quant()?;
+            let view = ParsedMhspView::parse(blob)?;
             if let Some(tgt) = target {
                 match tgt {
-                    OxilTargetArchitecture::Qwen4Moe(q4) => q4.validate_mhsp_page(&page)?,
+                    OxilTargetArchitecture::Qwen4Moe(q4) => {
+                        let rows: Vec<_> = view.layers.iter().map(|l| l.row).collect();
+                        q4.validate_mhsp_parts(
+                            &view.header,
+                            view.envelope.n_pos,
+                            &rows,
+                            &view.tok_hist,
+                        )?;
+                    }
                     other => {
                         return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                             "MHSP pages are unsupported on '{}' target",
@@ -394,14 +412,21 @@ fn validate_blob_for_cache(
                     }
                 }
             }
-            Ok(("mhsp", page.envelope.n_pos, page.layers.len()))
+            view.validate_all_numerics_parallel()?;
+            Ok(("mhsp", view.envelope.n_pos, view.layers.len()))
         }
         PageFormat::Chsp => {
-            let page = CascadeStatePage::decode(blob)?;
-            let _ = page.recurrent_quant()?;
+            let view = ParsedChspView::parse(blob)?;
             if let Some(tgt) = target {
                 match tgt {
-                    OxilTargetArchitecture::Cascade3(c3) => c3.validate_chsp_page(&page)?,
+                    OxilTargetArchitecture::Cascade3(c3) => {
+                        c3.validate_chsp_parts(
+                            &view.header,
+                            view.envelope.n_pos,
+                            view.mamba_layers.len(),
+                            view.attn_layers.len(),
+                        )?;
+                    }
                     other => {
                         return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                             "CHSP pages are unsupported on '{}' target",
@@ -410,10 +435,11 @@ fn validate_blob_for_cache(
                     }
                 }
             }
+            view.validate_all_numerics_parallel()?;
             Ok((
                 "chsp",
-                page.envelope.n_pos,
-                page.mamba_layers.len() + page.attn_layers.len(),
+                view.envelope.n_pos,
+                view.mamba_layers.len() + view.attn_layers.len(),
             ))
         }
     }
@@ -517,7 +543,7 @@ fn put_page_inner(
         return cfg.page_store().put_validated(
             tenant,
             header_handle,
-            body.to_vec(),
+            body.as_ref(),
             target,
             cfg.strict_bolt_geometry,
         );

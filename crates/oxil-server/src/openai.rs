@@ -35,7 +35,7 @@ pub(crate) async fn chat_completions_handler(
             "`messages` must contain at least one message".into(),
         )));
     }
-    let mongrel_kv = crate::mongrelkv::resolve_qwen4_openai(&state, &req)?;
+    let mongrel_kv = crate::mongrelkv::resolve_qwen4_openai(&state, &req).await?;
     let messages = convert_messages(&req.messages)?;
     let messages =
         enrich_messages_async(messages, AudioEnrichOptions::qwen4(state.allow_local_media)).await?;

@@ -87,6 +87,21 @@ impl UniversalTargetGeometry {
         page: &MkkvPage,
         delta_pos: i128,
     ) -> Result<Vec<u16>, OxilMongrelKvError> {
+        let layers: Vec<(u16, u16, bool)> = page
+            .layers
+            .iter()
+            .map(|l| (l.layer_id, l.head_dim, l.is_global))
+            .collect();
+        self.validate_mkkv_meta(page.scope, page.n_kv_heads, &layers, delta_pos)
+    }
+
+    pub(crate) fn validate_mkkv_meta(
+        &self,
+        scope: MongrelKvScope,
+        n_kv_heads: u16,
+        layers: &[(u16, u16, bool)],
+        delta_pos: i128,
+    ) -> Result<Vec<u16>, OxilMongrelKvError> {
         if usize::from(self.num_layers) != self.layer_kinds.len() {
             return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                 "Universal target '{}' has inconsistent layer_kinds ({}) vs num_layers ({})",
@@ -95,34 +110,33 @@ impl UniversalTargetGeometry {
                 self.num_layers
             )));
         }
-        if page.n_kv_heads != self.num_kv_heads {
+        if n_kv_heads != self.num_kv_heads {
             return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
-                "MKKV n_kv_heads ({}) does not match target '{}' n_kv_heads ({})",
-                page.n_kv_heads, self.family, self.num_kv_heads
+                "MKKV n_kv_heads ({n_kv_heads}) does not match target '{}' n_kv_heads ({})",
+                self.family, self.num_kv_heads
             )));
         }
         let mut populated_ids = BTreeSet::new();
         let mut covered_global = 0usize;
         let mut covered_swa = 0usize;
-        for layer in &page.layers {
-            if !populated_ids.insert(layer.layer_id) {
+        for &(layer_id, head_dim, is_global) in layers {
+            if !populated_ids.insert(layer_id) {
                 return Err(OxilMongrelKvError::Validation(format!(
-                    "MKKV page contains duplicate layer_id {}",
-                    layer.layer_id
+                    "MKKV page contains duplicate layer_id {layer_id}"
                 )));
             }
-            let idx = usize::from(layer.layer_id);
+            let idx = usize::from(layer_id);
             let Some(&kind) = self.layer_kinds.get(idx) else {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
-                    "MKKV layer_id {} is out of range for target '{}' (num_layers={})",
-                    layer.layer_id, self.family, self.num_layers
+                    "MKKV layer_id {layer_id} is out of range for target '{}' (num_layers={})",
+                    self.family, self.num_layers
                 )));
             };
             let target_is_global = matches!(kind, LayerAttentionKind::Global);
-            if layer.is_global != target_is_global {
+            if is_global != target_is_global {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
-                    "MKKV layer {} is_global={} disagrees with target '{}' schedule ({kind:?})",
-                    layer.layer_id, layer.is_global, self.family
+                    "MKKV layer {layer_id} is_global={is_global} disagrees with target '{}' schedule ({kind:?})",
+                    self.family
                 )));
             }
             let expected_hd = if target_is_global {
@@ -130,22 +144,21 @@ impl UniversalTargetGeometry {
             } else {
                 self.local_head_dim
             };
-            if layer.head_dim != expected_hd {
+            if head_dim != expected_hd {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
-                    "MKKV layer {} head_dim ({}) does not match target '{}' head_dim ({expected_hd})",
-                    layer.layer_id, layer.head_dim, self.family
+                    "MKKV layer {layer_id} head_dim ({head_dim}) does not match target '{}' head_dim ({expected_hd})",
+                    self.family
                 )));
             }
             if !target_is_global && delta_pos != 0 {
                 return Err(OxilMongrelKvError::Validation(format!(
-                    "MKKV local SWA layer {} cannot be RoPE-rebased with non-zero delta_pos={delta_pos}",
-                    layer.layer_id
+                    "MKKV local SWA layer {layer_id} cannot be RoPE-rebased with non-zero delta_pos={delta_pos}"
                 )));
             }
             if target_is_global && delta_pos != 0 && self.has_k_norm_after_rope {
                 return Err(OxilMongrelKvError::Validation(format!(
-                    "MKKV global layer {} cannot be RoPE-rebased (delta_pos={delta_pos}) when target '{}' applies K-norm after RoPE",
-                    layer.layer_id, self.family
+                    "MKKV global layer {layer_id} cannot be RoPE-rebased (delta_pos={delta_pos}) when target '{}' applies K-norm after RoPE",
+                    self.family
                 )));
             }
             if target_is_global {
@@ -166,8 +179,7 @@ impl UniversalTargetGeometry {
                 self.family
             )));
         }
-        if covered_swa != 0 && covered_swa != expected_swa && page.scope != MongrelKvScope::FaPlus22
-        {
+        if covered_swa != 0 && covered_swa != expected_swa && scope != MongrelKvScope::FaPlus22 {
             return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                 "MKKV page covers {covered_swa}/{expected_swa} SWA layers for target '{}' (must be 0%, 100%, or fa_plus_22)",
                 self.family

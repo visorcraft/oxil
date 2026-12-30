@@ -483,7 +483,8 @@ impl Qwen4MoeModel {
     }
 
     /// Returns whether this model's activation tensors use `F16` (`true`) instead of `BF16`.
-    pub(crate) fn act_is_f16(&self, backend: &MlxBackend) -> bool {
+    #[must_use]
+    pub fn act_is_f16(&self, backend: &MlxBackend) -> bool {
         backend
             .inspect_metal_buf(&self.hyper_connection_mixer.hc_norm)
             .is_ok_and(|info| info.dtype == 1)

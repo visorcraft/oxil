@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use mongrelkv::{
-    CascadeStatePage, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA,
-    MHSP_PRESENCE_INDEXER, Qwen4StatePage,
+    CascadeHeader, CascadeStatePage, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA,
+    MHSP_PRESENCE_INDEXER, Qwen4Header, Qwen4LayerRow, Qwen4StatePage,
 };
 
 use crate::OxilMongrelKvError;
@@ -110,7 +110,17 @@ impl Qwen4TargetGeometry {
 
     /// Validates an `MHSP` v1/v2 page strictly against this `Qwen4` target geometry.
     pub fn validate_mhsp_page(&self, page: &Qwen4StatePage) -> Result<(), OxilMongrelKvError> {
-        let h = &page.header;
+        let rows: Vec<Qwen4LayerRow> = page.layers.iter().map(|l| l.row).collect();
+        self.validate_mhsp_parts(&page.header, page.envelope.n_pos, &rows, &page.tok_hist)
+    }
+
+    pub(crate) fn validate_mhsp_parts(
+        &self,
+        h: &Qwen4Header,
+        n_pos: u32,
+        rows: &[Qwen4LayerRow],
+        tok_hist: &[i32],
+    ) -> Result<(), OxilMongrelKvError> {
         let checks = [
             ("hidden", h.hidden, self.hidden),
             ("n_layers", h.n_layers, self.n_layers),
@@ -145,15 +155,15 @@ impl Qwen4TargetGeometry {
                 self.n_layers
             )));
         }
-        if page.envelope.n_pos as usize > self.max_context_tokens {
+        if n_pos as usize > self.max_context_tokens {
             return Err(OxilMongrelKvError::Validation(format!(
-                "MHSP n_pos ({}) exceeds Qwen4 max_context_tokens ({})",
-                page.envelope.n_pos, self.max_context_tokens
+                "MHSP n_pos ({n_pos}) exceeds Qwen4 max_context_tokens ({})",
+                self.max_context_tokens
             )));
         }
         if self.vocab > 0 {
             let vocab_i64 = i64::from(self.vocab);
-            for &tok in &page.tok_hist {
+            for &tok in tok_hist {
                 if i64::from(tok) < 0 || i64::from(tok) >= vocab_i64 {
                     return Err(OxilMongrelKvError::Validation(format!(
                         "MHSP tok_hist token id {tok} out of [0, {}) bounds",
@@ -166,14 +176,14 @@ impl Qwen4TargetGeometry {
         let mut seen_qsa = 0u32;
         let mut seen_gdn = 0u32;
         let mut seen_mtp = 0u32;
-        for layer in &page.layers {
-            if layer.row.layer_type == MHSP_LAYER_TYPE_MTP {
+        for row in rows {
+            if row.layer_type == MHSP_LAYER_TYPE_MTP {
                 if h.has_mtp == 0 {
                     return Err(OxilMongrelKvError::Validation(
                         "MHSP contains MTP layer row while header.has_mtp == 0".into(),
                     ));
                 }
-                if (layer.row.presence & MHSP_PRESENCE_INDEXER) != 0 {
+                if (row.presence & MHSP_PRESENCE_INDEXER) != 0 {
                     return Err(OxilMongrelKvError::Validation(
                         "MHSP MTP layer must not carry PRESENCE_INDEXER".into(),
                     ));
@@ -186,35 +196,35 @@ impl Qwen4TargetGeometry {
                 }
                 continue;
             }
-            if !seen_layers.insert(layer.row.layer_id) {
+            if !seen_layers.insert(row.layer_id) {
                 return Err(OxilMongrelKvError::Validation(format!(
                     "MHSP contains duplicate layer_id {}",
-                    layer.row.layer_id
+                    row.layer_id
                 )));
             }
-            let idx = usize::from(layer.row.layer_id);
+            let idx = usize::from(row.layer_id);
             let Some(&expected_kind) = self.layer_types.get(idx) else {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                     "MHSP layer_id {} out of range for Qwen4 target (n_layers={})",
-                    layer.row.layer_id, self.n_layers
+                    row.layer_id, self.n_layers
                 )));
             };
             match expected_kind {
-                Qwen4LayerKind::Gdn if layer.row.layer_type == MHSP_LAYER_TYPE_GDN => {
+                Qwen4LayerKind::Gdn if row.layer_type == MHSP_LAYER_TYPE_GDN => {
                     seen_gdn += 1;
                 }
-                Qwen4LayerKind::Qsa if layer.row.layer_type == MHSP_LAYER_TYPE_QSA => {
-                    if (layer.row.presence & MHSP_PRESENCE_INDEXER) != 0 {
-                        if layer.row.pool_stride == 0 || layer.row.pool_stride > 64 {
+                Qwen4LayerKind::Qsa if row.layer_type == MHSP_LAYER_TYPE_QSA => {
+                    if (row.presence & MHSP_PRESENCE_INDEXER) != 0 {
+                        if row.pool_stride == 0 || row.pool_stride > 64 {
                             return Err(OxilMongrelKvError::Validation(format!(
                                 "MHSP QSA layer {} indexer pool_stride={} outside [1, 64]",
-                                layer.row.layer_id, layer.row.pool_stride
+                                row.layer_id, row.pool_stride
                             )));
                         }
-                        if layer.row.pool_stride != self.idx_kpool {
+                        if row.pool_stride != self.idx_kpool {
                             return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                                 "MHSP QSA layer {} pool_stride={} disagrees with target idx_kpool={}",
-                                layer.row.layer_id, layer.row.pool_stride, self.idx_kpool
+                                row.layer_id, row.pool_stride, self.idx_kpool
                             )));
                         }
                     }
@@ -223,7 +233,7 @@ impl Qwen4TargetGeometry {
                 _ => {
                     return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                         "MHSP layer {} type {} does not match Qwen4 target {:?}",
-                        layer.row.layer_id, layer.row.layer_type, expected_kind
+                        row.layer_id, row.layer_type, expected_kind
                     )));
                 }
             }
@@ -300,7 +310,21 @@ impl CascadeTargetGeometry {
 
     /// Validates a `CHSP` v1/v2 page strictly against this Cascade 3 target geometry.
     pub fn validate_chsp_page(&self, page: &CascadeStatePage) -> Result<(), OxilMongrelKvError> {
-        let h = &page.header;
+        self.validate_chsp_parts(
+            &page.header,
+            page.envelope.n_pos,
+            page.mamba_layers.len(),
+            page.attn_layers.len(),
+        )
+    }
+
+    pub(crate) fn validate_chsp_parts(
+        &self,
+        h: &CascadeHeader,
+        n_pos: u32,
+        mamba_len: usize,
+        attn_len: usize,
+    ) -> Result<(), OxilMongrelKvError> {
         let checks = [
             ("hidden", h.hidden, self.hidden),
             ("n_mamba", h.n_mamba, self.n_mamba),
@@ -328,21 +352,16 @@ impl CascadeTargetGeometry {
                 "CHSP layer_pattern does not match Cascade 3 target".into(),
             ));
         }
-        if page.mamba_layers.len() != self.n_mamba as usize
-            || page.attn_layers.len() != self.n_attn as usize
-        {
+        if mamba_len != self.n_mamba as usize || attn_len != self.n_attn as usize {
             return Err(OxilMongrelKvError::Validation(format!(
-                "CHSP payload counts (mamba={}, attn={}) do not match target (mamba={}, attn={})",
-                page.mamba_layers.len(),
-                page.attn_layers.len(),
-                self.n_mamba,
-                self.n_attn
+                "CHSP payload counts (mamba={mamba_len}, attn={attn_len}) do not match target (mamba={}, attn={})",
+                self.n_mamba, self.n_attn
             )));
         }
-        if page.envelope.n_pos as usize > self.max_context_tokens {
+        if n_pos as usize > self.max_context_tokens {
             return Err(OxilMongrelKvError::Validation(format!(
-                "CHSP n_pos ({}) exceeds Cascade 3 max_context_tokens ({})",
-                page.envelope.n_pos, self.max_context_tokens
+                "CHSP n_pos ({n_pos}) exceeds Cascade 3 max_context_tokens ({})",
+                self.max_context_tokens
             )));
         }
         Ok(())

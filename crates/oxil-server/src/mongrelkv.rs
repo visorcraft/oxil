@@ -14,9 +14,10 @@ use axum::routing::{delete, get, post};
 use clap::Args;
 use oxil_engine::EngineError;
 use oxil_mongrelkv::{
-    HydratedPrefixPlan, MongrelKvProps, MongrelKvRequestInput, MongrelKvServerConfig,
-    OxilMongrelKvError, OxilTargetArchitecture, compute_system_prompt_sha256_from_texts,
-    handle_delete_page, handle_put_page, load_and_hydrate_pages, mongrel_kv_error_response,
+    HydratedPrefixPlan, HydrationDType, MongrelKvProps, MongrelKvRequestInput,
+    MongrelKvServerConfig, OxilMongrelKvError, OxilTargetArchitecture,
+    compute_system_prompt_sha256_from_texts, handle_delete_page, handle_put_page,
+    load_and_hydrate_pages_with_dtype, mongrel_kv_error_response,
 };
 
 use crate::discovery::expand_tilde;
@@ -295,11 +296,12 @@ fn anthropic_system_prompt_sha256(
     Ok(compute_system_prompt_sha256_from_texts(&refs))
 }
 
-fn resolve_for_target(
-    cfg: Option<&MongrelKvServerConfig>,
-    target: &OxilTargetArchitecture,
+async fn resolve_for_target(
+    cfg: Option<Arc<MongrelKvServerConfig>>,
+    target: OxilTargetArchitecture,
     input: &MongrelKvRequestInput,
     sys_sha: Result<String, OxilMongrelKvError>,
+    target_dtype: HydrationDType,
 ) -> Result<Option<HydratedPrefixPlan>, ApiError> {
     if !input.is_present() {
         return Ok(None);
@@ -311,12 +313,26 @@ fn resolve_for_target(
         .normalize(server_cfg.max_pages_per_request)
         .map_err(|e| map_mk_err(&e))?;
     let digest = sys_sha.map_err(|e| map_mk_err(&e))?;
-    let plan = load_and_hydrate_pages(server_cfg, target, &specs, Some(digest.as_str()))
-        .map_err(|e| map_mk_err(&e))?;
+    let plan = tokio::task::spawn_blocking(move || {
+        load_and_hydrate_pages_with_dtype(
+            &server_cfg,
+            &target,
+            &specs,
+            Some(digest.as_str()),
+            target_dtype,
+        )
+    })
+    .await
+    .map_err(|e| {
+        map_mk_err(&OxilMongrelKvError::Io(format!(
+            "MongrelKV blocking hydration task failed: {e}"
+        )))
+    })?
+    .map_err(|e| map_mk_err(&e))?;
     Ok(Some(plan))
 }
 
-fn resolve_qwen4_with_input(
+async fn resolve_qwen4_with_input(
     state: &AppState,
     input: &MongrelKvRequestInput,
     has_media: bool,
@@ -325,7 +341,7 @@ fn resolve_qwen4_with_input(
     if !input.is_present() {
         return Ok(None);
     }
-    let Some(cfg) = state.mongrel_kv.as_deref() else {
+    let Some(cfg) = state.mongrel_kv.clone() else {
         return Err(map_mk_err(&OxilMongrelKvError::Disabled));
     };
     if has_media {
@@ -351,16 +367,19 @@ fn resolve_qwen4_with_input(
             "no Qwen4 model geometry loaded".into(),
         ))
     })?;
+    let target_dtype = HydrationDType::from_act_is_f16(info.act_is_f16);
     resolve_for_target(
         Some(cfg),
-        &OxilTargetArchitecture::Qwen4Moe(geom),
+        OxilTargetArchitecture::Qwen4Moe(geom),
         input,
         sys_sha,
+        target_dtype,
     )
+    .await
 }
 
 /// Validates and hydrates optional MongrelKV pages on the Qwen4 `/v1/chat/completions` route.
-pub(crate) fn resolve_qwen4_openai(
+pub(crate) async fn resolve_qwen4_openai(
     state: &AppState,
     req: &ChatCompletionRequest,
 ) -> Result<Option<HydratedPrefixPlan>, ApiError> {
@@ -371,10 +390,11 @@ pub(crate) fn resolve_qwen4_openai(
         openai_has_media(&req.messages),
         openai_system_prompt_sha256(&req.messages),
     )
+    .await
 }
 
 /// Validates and hydrates optional MongrelKV pages on the Qwen4 `/v1/messages` route.
-pub(crate) fn resolve_qwen4_anthropic(
+pub(crate) async fn resolve_qwen4_anthropic(
     state: &AppState,
     req: &AnthropicMessagesRequest,
 ) -> Result<Option<HydratedPrefixPlan>, ApiError> {
@@ -388,9 +408,10 @@ pub(crate) fn resolve_qwen4_anthropic(
         anthropic_has_media(&req.messages),
         anthropic_system_prompt_sha256(req.system.as_ref(), &req.messages),
     )
+    .await
 }
 
-fn resolve_universal_with_input(
+async fn resolve_universal_with_input(
     state: &UniversalAppState,
     input: &MongrelKvRequestInput,
     has_media: bool,
@@ -399,7 +420,7 @@ fn resolve_universal_with_input(
     if !input.is_present() {
         return Ok(());
     }
-    let Some(cfg) = state.mongrel_kv.as_deref() else {
+    let Some(cfg) = state.mongrel_kv.clone() else {
         return Err(map_mk_err(&OxilMongrelKvError::Disabled));
     };
     if has_media {
@@ -410,7 +431,7 @@ fn resolve_universal_with_input(
     let target = OxilTargetArchitecture::Universal(oxil_models::universal_target_geometry(
         state.sessions.config(),
     ));
-    let _plan = resolve_for_target(Some(cfg), &target, input, sys_sha)?;
+    let _plan = resolve_for_target(Some(cfg), target, input, sys_sha, HydrationDType::Bf16).await?;
     Err(map_mk_err(&OxilMongrelKvError::UnsupportedRuntime(
         "Universal Direct Metal 4 backend validated the sparse MKKV page, but host-to-GPU KV \
          buffer upload is not yet exposed by DirectUnivEngine; failing closed rather than \
@@ -420,7 +441,7 @@ fn resolve_universal_with_input(
 }
 
 /// Validates MongrelKV pages on the Universal `/v1/chat/completions` route.
-pub(crate) fn resolve_universal_openai(
+pub(crate) async fn resolve_universal_openai(
     state: &UniversalAppState,
     req: &ChatCompletionRequest,
 ) -> Result<(), ApiError> {
@@ -431,10 +452,11 @@ pub(crate) fn resolve_universal_openai(
         openai_has_media(&req.messages),
         openai_system_prompt_sha256(&req.messages),
     )
+    .await
 }
 
 /// Validates MongrelKV pages on the Universal `/v1/messages` route.
-pub(crate) fn resolve_universal_anthropic(
+pub(crate) async fn resolve_universal_anthropic(
     state: &UniversalAppState,
     req: &AnthropicMessagesRequest,
 ) -> Result<(), ApiError> {
@@ -448,10 +470,11 @@ pub(crate) fn resolve_universal_anthropic(
         anthropic_has_media(&req.messages),
         anthropic_system_prompt_sha256(req.system.as_ref(), &req.messages),
     )
+    .await
 }
 
 /// Validates MongrelKV requests on Mistral 5 `/v1/chat/completions` (always fails closed if present).
-pub(crate) fn resolve_mistral5_openai(
+pub(crate) async fn resolve_mistral5_openai(
     state: &Mistral5AppState,
     req: &ChatCompletionRequest,
 ) -> Result<(), ApiError> {
@@ -463,11 +486,13 @@ pub(crate) fn resolve_mistral5_openai(
         model_id: state.model_id.clone(),
     };
     let _ = resolve_for_target(
-        state.mongrel_kv.as_deref(),
-        &target,
+        state.mongrel_kv.clone(),
+        target,
         &input,
         openai_system_prompt_sha256(&req.messages),
-    )?;
+        HydrationDType::Bf16,
+    )
+    .await?;
     Ok(())
 }
 
@@ -540,8 +565,8 @@ async fn qwen4_props_handler(State(state): State<Arc<AppState>>) -> Json<Mongrel
 
 fn qwen4_page_cache_target(
     state: &AppState,
-) -> Result<(&MongrelKvServerConfig, OxilTargetArchitecture), OxilMongrelKvError> {
-    let Some(cfg) = state.mongrel_kv.as_deref() else {
+) -> Result<(Arc<MongrelKvServerConfig>, OxilTargetArchitecture), OxilMongrelKvError> {
+    let Some(cfg) = state.mongrel_kv.clone() else {
         return Err(OxilMongrelKvError::Disabled);
     };
     let Some(eng) = state.engine.as_ref() else {
@@ -569,7 +594,18 @@ async fn qwen4_put_page_handler(
     body: Bytes,
 ) -> Response {
     match qwen4_page_cache_target(&state) {
-        Ok((cfg, target)) => handle_put_page(Some(cfg), Some(&target), &headers, &body),
+        Ok((cfg, target)) => {
+            match tokio::task::spawn_blocking(move || {
+                handle_put_page(Some(cfg.as_ref()), Some(&target), &headers, &body)
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(e) => mongrel_kv_error_response(&OxilMongrelKvError::Io(format!(
+                    "MongrelKV blocking page-cache task failed: {e}"
+                ))),
+            }
+        }
         Err(err) => mongrel_kv_error_response(&err),
     }
 }
@@ -580,7 +616,7 @@ async fn qwen4_delete_page_handler(
     AxumPath(handle): AxumPath<String>,
 ) -> Response {
     match qwen4_page_cache_target(&state) {
-        Ok((cfg, _)) => handle_delete_page(Some(cfg), &headers, &handle),
+        Ok((cfg, _)) => handle_delete_page(Some(cfg.as_ref()), &headers, &handle),
         Err(err) => mongrel_kv_error_response(&err),
     }
 }
@@ -646,10 +682,20 @@ async fn m5_put_page_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let cfg = state.mongrel_kv.clone();
     let target = OxilTargetArchitecture::Mistral5 {
         model_id: state.model_id.clone(),
     };
-    handle_put_page(state.mongrel_kv.as_deref(), Some(&target), &headers, &body)
+    match tokio::task::spawn_blocking(move || {
+        handle_put_page(cfg.as_deref(), Some(&target), &headers, &body)
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => mongrel_kv_error_response(&OxilMongrelKvError::Io(format!(
+            "MongrelKV blocking page-cache task failed: {e}"
+        ))),
+    }
 }
 
 async fn m5_delete_page_handler(State(state): State<Arc<Mistral5AppState>>) -> Response {
@@ -664,7 +710,7 @@ async fn m5_delete_page_handler(State(state): State<Arc<Mistral5AppState>>) -> R
 }
 
 /// Validates MongrelKV requests on Mistral 5 `/v1/messages` (always fails closed if present).
-pub(crate) fn resolve_mistral5_anthropic(
+pub(crate) async fn resolve_mistral5_anthropic(
     state: &Mistral5AppState,
     req: &AnthropicMessagesRequest,
 ) -> Result<(), ApiError> {
@@ -679,11 +725,13 @@ pub(crate) fn resolve_mistral5_anthropic(
         model_id: state.model_id.clone(),
     };
     let _ = resolve_for_target(
-        state.mongrel_kv.as_deref(),
-        &target,
+        state.mongrel_kv.clone(),
+        target,
         &input,
         anthropic_system_prompt_sha256(req.system.as_ref(), &req.messages),
-    )?;
+        HydrationDType::Bf16,
+    )
+    .await?;
     Ok(())
 }
 

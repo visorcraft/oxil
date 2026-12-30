@@ -2,21 +2,50 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use mongrelkv::{
-    MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MemoryPageManifest,
-    parse_manifest_json, read_bounded_regular_file, resolve_confined_path, sha256_hex,
+    HybridEnvelope, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES,
+    MemoryPageManifest, MkkvPage, PageSecurityPolicy, crc32_ieee, parse_manifest_json,
+    read_bounded_regular_file, resolve_confined_path, sha256_hex, verify_page_security,
 };
 
 use crate::OxilMongrelKvError;
 use crate::policy::{MongrelKvServerConfig, eq_hex_ct};
 use crate::request::MongrelKvPageSpec;
 
+pub(crate) enum PageBlob {
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for PageBlob {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Shared(arc) => arc,
+            Self::Owned(vec) => vec,
+        }
+    }
+}
+
 pub(crate) struct LoadedFileBundle {
-    pub(crate) blob: Vec<u8>,
-    pub(crate) blob_sha256: String,
+    pub(crate) blob: PageBlob,
+    blob_sha256: OnceLock<String>,
     pub(crate) manifest: Option<MemoryPageManifest>,
     pub(crate) raw_sidecar: Option<Vec<u8>>,
+}
+
+impl LoadedFileBundle {
+    /// Returns the canonical lowercase hex SHA-256 of `self.blob`, computing it at most once
+    /// (and zero times when already cached in `MongrelKvPageStore`).
+    pub(crate) fn sha256(&self) -> &str {
+        self.blob_sha256
+            .get_or_init(|| sha256_hex(&self.blob))
+            .as_str()
+    }
 }
 
 pub(crate) fn load_file_bundle(
@@ -24,18 +53,19 @@ pub(crate) fn load_file_bundle(
     spec: &MongrelKvPageSpec,
 ) -> Result<LoadedFileBundle, OxilMongrelKvError> {
     if let Some(handle) = spec.page_handle() {
-        let (blob, blob_sha256) = config.page_store().get(spec.tenant_id(), handle)?;
+        let (blob, sha) = config.page_store().get(spec.tenant_id(), handle)?;
+        let cell = OnceLock::new();
+        let _ = cell.set(sha);
         return Ok(LoadedFileBundle {
-            blob,
-            blob_sha256,
+            blob: PageBlob::Shared(blob),
+            blob_sha256: cell,
             manifest: None,
             raw_sidecar: None,
         });
     }
     let page_path = resolve_confined_path(Path::new(spec.path()), config.allowed_dirs())?;
     let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
-    let blob = read_bounded_regular_file(&page_path, max_blob)?;
-    let blob_sha256 = sha256_hex(&blob);
+    let blob = PageBlob::Owned(read_bounded_regular_file(&page_path, max_blob)?);
 
     let manifest_path = resolve_optional_manifest_path(config, spec, &page_path)?;
     let manifest = match manifest_path {
@@ -50,10 +80,49 @@ pub(crate) fn load_file_bundle(
     let raw_sidecar = resolve_optional_raw_sidecar(config, spec, &page_path, manifest.as_ref())?;
     Ok(LoadedFileBundle {
         blob,
-        blob_sha256,
+        blob_sha256: OnceLock::new(),
         manifest,
         raw_sidecar,
     })
+}
+
+/// Runs canonical [`verify_page_security`] while reusing `bundle.sha256()` so the raw page
+/// bytes are hashed at most once across security verification and cache-salt derivation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_page_security_once(
+    bundle: &LoadedFileBundle,
+    mut policy: PageSecurityPolicy,
+    mkkv_page: Option<&MkkvPage>,
+    hybrid_envelope: Option<&HybridEnvelope>,
+    request_system_prompt_sha256: Option<&str>,
+    request_base_fingerprint: Option<&str>,
+) -> Result<(), OxilMongrelKvError> {
+    if let Some(exp_crc) = policy.expected_crc32.take() {
+        let actual_crc = crc32_ieee(&bundle.blob);
+        if actual_crc != exp_crc {
+            return Err(OxilMongrelKvError::Security(format!(
+                "page CRC32 mismatch: actual 0x{actual_crc:08x} != expected 0x{exp_crc:08x}"
+            )));
+        }
+    }
+    if let Some(exp_sha) = policy.expected_sha256.take()
+        && !eq_hex_ct(bundle.sha256(), &exp_sha)
+    {
+        return Err(OxilMongrelKvError::Security(
+            "page SHA-256 digest mismatch".into(),
+        ));
+    }
+    verify_page_security(
+        &bundle.blob,
+        &policy,
+        bundle.manifest.as_ref(),
+        bundle.raw_sidecar.as_deref(),
+        mkkv_page,
+        hybrid_envelope,
+        request_system_prompt_sha256,
+        request_base_fingerprint,
+    )?;
+    Ok(())
 }
 
 fn resolve_optional_manifest_path(
@@ -118,24 +187,4 @@ pub(crate) fn check_request_sys_expectation(
         ));
     }
     Ok(())
-}
-
-/// Transposes `[src_tokens, n_kv, head_dim]` into `[n_kv, dst_total_tokens, head_dim]`
-/// starting at token slice `dst_t_offset`.
-pub(crate) fn transpose_thd_into_htd(
-    src_thd: &[f32],
-    dst_htd: &mut [f32],
-    src_tokens: usize,
-    dst_total_tokens: usize,
-    dst_t_offset: usize,
-    n_kv: usize,
-    hd: usize,
-) {
-    for t in 0..src_tokens {
-        for h in 0..n_kv {
-            let src_off = (t * n_kv + h) * hd;
-            let dst_off = (h * dst_total_tokens + (dst_t_offset + t)) * hd;
-            dst_htd[dst_off..dst_off + hd].copy_from_slice(&src_thd[src_off..src_off + hd]);
-        }
-    }
 }

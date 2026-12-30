@@ -338,7 +338,7 @@ pub(crate) async fn univ_chat_completions(
             "`messages` must contain at least one message".into(),
         )));
     }
-    crate::mongrelkv::resolve_universal_openai(&state, &req)?;
+    crate::mongrelkv::resolve_universal_openai(&state, &req).await?;
     let messages = convert_messages(&req.messages)?;
     reject_unsupported_visual_media(&messages, &state.model_id, &state.architecture)?;
     let messages = enrich_messages_async(
@@ -633,7 +633,7 @@ async fn univ_anthropic_messages(
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     admit_univ_request(&state)?;
-    crate::mongrelkv::resolve_universal_anthropic(&state, &req)?;
+    crate::mongrelkv::resolve_universal_anthropic(&state, &req).await?;
     let (all_tools, _constraint) = resolve_anthropic_constraint(
         std::mem::take(&mut req.tools),
         req.tool_choice.as_ref(),
