@@ -13,6 +13,7 @@ final class NotchContentView: NSView {
     private let leftModelLbl = NSTextField(labelWithString: "OXIL")
     private let rightMetricLbl = NSTextField(labelWithString: "OFF")
     private let batchBadge = NSTextField(labelWithString: "")
+    private let voiceWaveform = VoiceWaveformView()
 
     // Expanded architectural card controls
     let expandedContainer = NSView()
@@ -24,7 +25,9 @@ final class NotchContentView: NSView {
 
     private let ruleTop = CALayer()
     private let ruleBottom = CALayer()
+    private let ruleVoice = CALayer()
     private let vRules = [CALayer(), CALayer(), CALayer()]
+    private let voiceDrawer = VoiceDrawerView()
 
     private let tileDecode = MetricCellView(title: "DECODE", flushLeft: true)
     private let tilePrefill = MetricCellView(title: "PREFILL")
@@ -49,6 +52,13 @@ final class NotchContentView: NSView {
     var hardwareNotchWidth: CGFloat = 185
     var hardwareNotchHeight: CGFloat = 32
     var isExpanded: Bool = false
+    var voiceEnabled: Bool = false {
+        didSet {
+            ruleVoice.isHidden = !voiceEnabled
+            voiceDrawer.isHidden = !voiceEnabled
+            needsLayout = true
+        }
+    }
     var closedWidth: CGFloat = 357
     var expandedWidth: CGFloat = 492
     var expandedHeight: CGFloat = 184
@@ -59,8 +69,17 @@ final class NotchContentView: NSView {
     var onRestartServer: (() -> Void)?
     var onQuit: (() -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
+    var onVoiceFixPermission: (() -> Void)? {
+        didSet { voiceDrawer.onFixPermission = onVoiceFixPermission }
+    }
+    var onVoiceCopyHistory: ((Int) -> Void)? {
+        didSet { voiceDrawer.onCopyHistory = onVoiceCopyHistory }
+    }
 
     private var dotPulsing = false
+    private var lipShimmering = false
+    private var latestSnapshot = NotchSnapshot()
+    private var latestVoice = VoiceSnapshot()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -128,7 +147,8 @@ final class NotchContentView: NSView {
         batchBadge.layer?.backgroundColor = OxilDS.paper.withAlphaComponent(0.08).cgColor
         batchBadge.isHidden = true
 
-        [monogramView, leftModelLbl, rightMetricLbl, batchBadge].forEach { closedContainer.addSubview($0) }
+        voiceWaveform.isHidden = true
+        [monogramView, leftModelLbl, rightMetricLbl, batchBadge, voiceWaveform].forEach { closedContainer.addSubview($0) }
     }
 
     private func setupExpanded() {
@@ -152,10 +172,12 @@ final class NotchContentView: NSView {
         expModelLbl.textColor = OxilDS.paper.withAlphaComponent(0.68)
         expModelLbl.lineBreakMode = .byTruncatingMiddle
 
-        for rule in [ruleTop, ruleBottom] + vRules {
+        for rule in [ruleTop, ruleBottom, ruleVoice] + vRules {
             rule.backgroundColor = OxilDS.hairline.cgColor
             expandedContainer.layer?.addSublayer(rule)
         }
+        ruleVoice.isHidden = true
+        voiceDrawer.isHidden = true
 
         ramTitleLbl.font = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .medium)
         ramTitleLbl.textColor = OxilDS.faint
@@ -188,6 +210,7 @@ final class NotchContentView: NSView {
             lockupView, expMetaLbl, expStateLbl, expModelLbl,
             tileDecode, tilePrefill, tileTtft, tileKv,
             sparklineView, ramTitleLbl, ramValueLbl, swapLbl, thermalLbl,
+            voiceDrawer,
             btnActiveOnly, btnPin, btnLogs, btnRestart, btnQuit,
         ].forEach { expandedContainer.addSubview($0) }
     }
@@ -198,55 +221,75 @@ final class NotchContentView: NSView {
     }
 
     func update(snapshot s: NotchSnapshot) {
+        latestSnapshot = s
+        renderAll()
+    }
+
+    func update(voice v: VoiceSnapshot) {
+        latestVoice = v
+        voiceDrawer.update(snapshot: v)
+        renderAll()
+    }
+
+    private func renderAll() {
+        let s = latestSnapshot
+        let v = latestVoice
+        let voiceOverlay = v.enabled && v.state.isNotchVisible
         let isBusy = (s.activity == .decoding || s.activity == .prefilling)
         let isAlert = (s.activity == .alert)
         let dotColor: NSColor = (isBusy || isAlert) ? OxilDS.accent
             : (s.online ? OxilDS.paper.withAlphaComponent(0.85) : OxilDS.faint)
 
-        monogramView.setFillColor(dotColor)
-        expDot.backgroundColor = dotColor.cgColor
-        updatePulse(active: isBusy)
-
-        // Closed wings (strict monochrome + single #ea4e13 dot/lip when active)
-        leftModelLbl.stringValue = s.online ? s.shortModel : "OXIL"
-        if !s.online {
-            rightMetricLbl.stringValue = "OFF"
-            rightMetricLbl.textColor = OxilDS.faint
-            batchBadge.isHidden = true
-            prefillLipTrack.isHidden = true
-        } else if s.activity == .prefilling {
-            let pct = s.prefillRatio.map { "\(Int(($0 * 100).rounded()))%" } ?? "…"
-            rightMetricLbl.stringValue = "PRE \(pct)"
-            rightMetricLbl.textColor = OxilDS.paper
-            batchBadge.isHidden = s.activeRequests <= 1
-            batchBadge.stringValue = "B\(s.activeRequests)"
-            prefillLipTrack.isHidden = isExpanded
-            if let r = s.prefillRatio {
-                prefillLipFill.frame = CGRect(x: 0, y: 0, width: prefillLipTrack.bounds.width * CGFloat(r), height: 1.5)
-            }
-        } else if s.activity == .decoding, let live = s.liveDecodeTokS {
-            rightMetricLbl.stringValue = live >= 100.0
-                ? String(format: "%.0f t/s", live)
-                : String(format: "%.1f t/s", live)
-            rightMetricLbl.textColor = OxilDS.paper
-            batchBadge.isHidden = s.activeRequests <= 1
-            batchBadge.stringValue = "B\(s.activeRequests)"
-            prefillLipTrack.isHidden = true
+        if voiceOverlay {
+            renderClosedVoice(v)
         } else {
-            let ramTxt = String(format: "%.1fG", s.residentGB)
-            if s.swapDeltaMB >= 64 {
-                rightMetricLbl.stringValue = "\(ramTxt) SWP"
-                rightMetricLbl.textColor = OxilDS.accent
-            } else if s.hyprexActive {
-                rightMetricLbl.stringValue = "\(ramTxt) HX"
-                rightMetricLbl.textColor = OxilDS.paper.withAlphaComponent(0.88)
+            voiceWaveform.isHidden = true
+            updateLipShimmer(active: false)
+            monogramView.setFillColor(dotColor)
+            updatePulse(active: isBusy)
+
+            // Closed wings (strict monochrome + single #ea4e13 dot/lip when active)
+            leftModelLbl.stringValue = s.online ? s.shortModel : "OXIL"
+            if !s.online {
+                rightMetricLbl.stringValue = "OFF"
+                rightMetricLbl.textColor = OxilDS.faint
+                batchBadge.isHidden = true
+                prefillLipTrack.isHidden = true
+            } else if s.activity == .prefilling {
+                let pct = s.prefillRatio.map { "\(Int(($0 * 100).rounded()))%" } ?? "…"
+                rightMetricLbl.stringValue = "PRE \(pct)"
+                rightMetricLbl.textColor = OxilDS.paper
+                batchBadge.isHidden = s.activeRequests <= 1
+                batchBadge.stringValue = "B\(s.activeRequests)"
+                prefillLipTrack.isHidden = isExpanded
+                if let r = s.prefillRatio {
+                    prefillLipFill.frame = CGRect(x: 0, y: 0, width: prefillLipTrack.bounds.width * CGFloat(r), height: 1.5)
+                }
+            } else if s.activity == .decoding, let live = s.liveDecodeTokS {
+                rightMetricLbl.stringValue = live >= 100.0
+                    ? String(format: "%.0f t/s", live)
+                    : String(format: "%.1f t/s", live)
+                rightMetricLbl.textColor = OxilDS.paper
+                batchBadge.isHidden = s.activeRequests <= 1
+                batchBadge.stringValue = "B\(s.activeRequests)"
+                prefillLipTrack.isHidden = true
             } else {
-                rightMetricLbl.stringValue = ramTxt
-                rightMetricLbl.textColor = OxilDS.muted
+                let ramTxt = String(format: "%.1fG", s.residentGB)
+                if s.swapDeltaMB >= 64 {
+                    rightMetricLbl.stringValue = "\(ramTxt) SWP"
+                    rightMetricLbl.textColor = OxilDS.accent
+                } else if s.hyprexActive {
+                    rightMetricLbl.stringValue = "\(ramTxt) HX"
+                    rightMetricLbl.textColor = OxilDS.paper.withAlphaComponent(0.88)
+                } else {
+                    rightMetricLbl.stringValue = ramTxt
+                    rightMetricLbl.textColor = OxilDS.muted
+                }
+                batchBadge.isHidden = true
+                prefillLipTrack.isHidden = true
             }
-            batchBadge.isHidden = true
-            prefillLipTrack.isHidden = true
         }
+        expDot.backgroundColor = dotColor.cgColor
 
         // Expanded header (canonical OXIL geometric lockup + monochrome tags)
         var meta: [String] = []
@@ -268,7 +311,9 @@ final class NotchContentView: NSView {
         }
         expStateLbl.textColor = (isBusy || isAlert) ? OxilDS.accent : OxilDS.muted
 
-        var modelLine = s.online ? s.modelName : "oxil-server stopped · run `oxil start`"
+        var modelLine = s.online
+            ? s.modelName
+            : (voiceEnabled ? "oxil-server offline · OXIL Voice active on ANE" : "oxil-server stopped · run `oxil start`")
         var addons: [String] = []
         if s.dflashLoaded { addons.append("DFlash2") }
         if s.mtpLoaded { addons.append("MTP") }
@@ -535,16 +580,22 @@ final class NotchContentView: NSView {
         )
 
         let rightX = closedR.width / 2 + centerGap / 2
-        let badgeW: CGFloat = batchBadge.isHidden ? 0 : (batchBadge.stringValue.count > 2 ? 22 : 18)
-        if !batchBadge.isHidden {
+        let waveW: CGFloat = voiceWaveform.isHidden ? 0 : 28
+        if !voiceWaveform.isHidden {
+            voiceWaveform.frame = CGRect(x: rightX + 2, y: round(midY - 7), width: 24, height: 14)
+        }
+        let badgeW: CGFloat = (batchBadge.isHidden || !voiceWaveform.isHidden)
+            ? 0 : (batchBadge.stringValue.count > 2 ? 22 : 18)
+        if !batchBadge.isHidden && voiceWaveform.isHidden {
             let bh = max(13, batchBadge.intrinsicContentSize.height + 1)
             batchBadge.frame = CGRect(x: rightX + 1, y: round(midY - bh / 2), width: badgeW, height: bh)
         }
-        let rightPad: CGFloat = batchBadge.isHidden ? 10 : 7
+        let rightLead = max(waveW, badgeW)
+        let rightPad: CGFloat = (rightLead == 0) ? 10 : 7
         rightMetricLbl.frame = CGRect(
-            x: rightX + badgeW + 2,
+            x: rightX + rightLead + 2,
             y: round(midY - rightH / 2),
-            width: max(10, sideW - badgeW - rightPad),
+            width: max(10, sideW - rightLead - rightPad),
             height: rightH
         )
         prefillLipTrack.frame = CGRect(
@@ -617,6 +668,13 @@ final class NotchContentView: NSView {
         swapLbl.frame = CGRect(x: rightStart, y: y, width: rightW * 0.58, height: 12)
         thermalLbl.frame = CGRect(x: rightStart + rightW * 0.56, y: y, width: rightW * 0.44, height: 12)
 
+        if voiceEnabled {
+            y -= 7
+            ruleVoice.frame = CGRect(x: padX, y: y, width: innerW, height: 0.75)
+            y -= 44
+            voiceDrawer.frame = CGRect(x: padX, y: y + 2, width: innerW, height: 39)
+        }
+
         // Minimal editorial footer (generously inset from 24pt curved bottom corners)
         let footerY: CGFloat = 12
         let btnH: CGFloat = 21
@@ -625,6 +683,80 @@ final class NotchContentView: NSView {
         btnLogs.frame = CGRect(x: ew - padX - 154, y: footerY, width: 44, height: btnH)
         btnRestart.frame = CGRect(x: ew - padX - 105, y: footerY, width: 56, height: btnH)
         btnQuit.frame = CGRect(x: ew - padX - 44, y: footerY, width: 44, height: btnH)
+    }
+
+    private func renderClosedVoice(_ v: VoiceSnapshot) {
+        let doneGreen = NSColor(srgbRed: 0.29, green: 0.87, blue: 0.50, alpha: 1.0)
+        batchBadge.isHidden = true
+
+        switch v.state {
+        case .listening(let locked, let elapsed, let levels):
+            monogramView.setFillColor(OxilDS.accent)
+            updatePulse(active: true)
+            updateLipShimmer(active: false)
+            prefillLipTrack.isHidden = true
+            leftModelLbl.stringValue = locked ? "LOCK" : v.languageBadge
+            let totalSec = Int(elapsed.rounded(.down))
+            rightMetricLbl.stringValue = String(format: "%d:%02d", totalSec / 60, totalSec % 60)
+            rightMetricLbl.textColor = OxilDS.paper
+            voiceWaveform.isHidden = false
+            voiceWaveform.update(levels: levels)
+        case .transcribing:
+            monogramView.setFillColor(OxilDS.accent)
+            updatePulse(active: true)
+            leftModelLbl.stringValue = "VOICE"
+            rightMetricLbl.stringValue = "ANE…"
+            rightMetricLbl.textColor = OxilDS.accent
+            voiceWaveform.isHidden = true
+            prefillLipTrack.isHidden = isExpanded
+            updateLipShimmer(active: !isExpanded)
+        case .done(_, let latencyMs, let copiedOnly):
+            monogramView.setFillColor(doneGreen)
+            updatePulse(active: false)
+            monogramView.markLayer.opacity = 1.0
+            updateLipShimmer(active: false)
+            prefillLipTrack.isHidden = true
+            voiceWaveform.isHidden = true
+            leftModelLbl.stringValue = copiedOnly ? "Copied" : "✓ Done"
+            rightMetricLbl.stringValue = "\(latencyMs)ms"
+            rightMetricLbl.textColor = OxilDS.paper
+        case .notice(let msg), .error(let msg):
+            monogramView.setFillColor(OxilDS.accent)
+            updatePulse(active: false)
+            updateLipShimmer(active: false)
+            prefillLipTrack.isHidden = true
+            voiceWaveform.isHidden = true
+            leftModelLbl.stringValue = "VOICE"
+            rightMetricLbl.stringValue = msg
+            rightMetricLbl.textColor = OxilDS.accent
+        case .idle, .loading:
+            voiceWaveform.isHidden = true
+            updateLipShimmer(active: false)
+            prefillLipTrack.isHidden = true
+        }
+    }
+
+    private func updateLipShimmer(active: Bool) {
+        if active && !lipShimmering {
+            lipShimmering = true
+            let trackW = max(80, prefillLipTrack.bounds.width)
+            let barW = max(36, trackW * 0.28)
+            prefillLipFill.frame = CGRect(x: -barW, y: 0, width: barW, height: 1.5)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let anim = CABasicAnimation(keyPath: "position.x")
+                anim.fromValue = -barW / 2.0
+                anim.toValue = trackW + barW / 2.0
+                anim.duration = 0.78
+                anim.repeatCount = .infinity
+                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                prefillLipFill.add(anim, forKey: "oxil_voice_shimmer")
+            } else {
+                prefillLipFill.frame = CGRect(x: 0, y: 0, width: trackW, height: 1.5)
+            }
+        } else if !active && lipShimmering {
+            lipShimmering = false
+            prefillLipFill.removeAnimation(forKey: "oxil_voice_shimmer")
+        }
     }
 
     private func updatePulse(active: Bool) {

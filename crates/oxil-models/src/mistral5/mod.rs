@@ -71,7 +71,9 @@ pub use hypic::{
     compute_anchor32_hash, plan_hypic_m5_stitches,
 };
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
-pub use sampling::{M5ThinkBudgetGuard, SplitMix64, m5_gpu_sample_enabled};
+pub use sampling::{
+    M5DecodeGrammar, M5ThinkBudgetGuard, SplitMix64, filter_m5_grammar_token, m5_gpu_sample_enabled,
+};
 pub(crate) use sampling::{m5_gpu_row_desc, sample_from_logits, verify_sampled_draft};
 pub use span_cache::M5ExactSpanCache;
 pub use tekken::TekkenTokenizer;
@@ -695,28 +697,15 @@ impl Mistral5Model {
             let mut matched_all = true;
 
             for (i, &cand) in drafts.iter().enumerate() {
-                if need_logits {
+                let accepted = if need_logits {
                     let row = &verify_logits[i * v..(i + 1) * v];
-                    match verify_sampled_draft(row, cand, sample, &mut rng) {
-                        Ok(()) => {
-                            stats.draft_accepted += 1;
-                            accepted_in_verify += 1;
-                            generated.push(cand);
-                            if cand == eos || !on_token(cand) || generated.len() >= max_tokens {
-                                stopped = true;
-                                matched_all = false;
-                                break;
-                            }
-                        }
-                        Err(correction) => {
-                            next_tok = correction;
-                            matched_all = false;
-                            break;
-                        }
-                    }
+                    verify_sampled_draft(row, cand, sample, &mut rng)
                 } else {
                     let tgt = step.argmax_tokens.get(i).copied().unwrap_or(eos);
-                    if tgt == cand {
+                    if tgt == cand { Ok(()) } else { Err(tgt) }
+                };
+                match accepted {
+                    Ok(()) => {
                         stats.draft_accepted += 1;
                         accepted_in_verify += 1;
                         generated.push(cand);
@@ -725,8 +714,9 @@ impl Mistral5Model {
                             matched_all = false;
                             break;
                         }
-                    } else {
-                        next_tok = tgt;
+                    }
+                    Err(correction) => {
+                        next_tok = correction;
                         matched_all = false;
                         break;
                     }

@@ -44,6 +44,7 @@ struct HyprexSplitExecPlan {
   std::uint64_t pinned_step_id = 0u;
   std::uint32_t n_hits = 0u;
   std::uint32_t n_misses = 0u;
+  bool is_prefill = false;
   bool bypass_shrank = false;
   std::vector<std::uint32_t> miss_positions;
 };
@@ -77,6 +78,7 @@ void oxil_metal_hyprex_set_policy(bool disabled, std::uint64_t budget_bytes) noe
 bool oxil_metal_hyprex_is_disabled() noexcept;
 std::uint64_t hyprex_policy_budget_bytes() noexcept;
 bool hyprex_split_pass_enabled() noexcept;
+bool hyprex_async_overlap_enabled() noexcept;
 
 #ifdef __OBJC__
 
@@ -128,17 +130,19 @@ class HyprexArena {
       std::size_t n_uniq,
       std::uint64_t* out_gpu_addrs) noexcept;
 
-  // Split-Pass Phase 1 (decode): checks `uniq_eids[0..n_uniq-1]`, pins EVERY resident HIT slot
-  // immediately (so Phase 2 MISS I/O can never overwrite any slot read by GPU Pass 1), updates
-  // HIT scores & `HOT+STAGE` promotions, fills `out_gpu_addrs[i]` + `out_is_hit[i]`, and records
-  // the exact MISS subset into `plan_out`.
+  // Split-Pass Phase 1 (decode or prefill): checks `uniq_eids[0..n_uniq-1]`, pins EVERY resident
+  // HIT slot immediately (so Phase 2 MISS I/O can never overwrite any slot read by GPU Pass 1),
+  // fills `out_gpu_addrs[i]` + `out_is_hit[i]`, and records the exact MISS subset into `plan_out`.
+  // When `is_prefill == true`, skips DLFU decay/score churn and routes MISSes to `PrefillBypass`
+  // after cold boot so hot Tier-1 decode experts are never evicted.
   void plan_split_layer(
       std::uint32_t tiered_layer_idx,
       const std::uint32_t* uniq_eids,
       std::size_t n_uniq,
       std::uint64_t* out_gpu_addrs,
       std::uint8_t* out_is_hit,
-      HyprexSplitExecPlan& plan_out);
+      HyprexSplitExecPlan& plan_out,
+      bool is_prefill = false);
 
   // Split-Pass Phase 2 (decode): fetches ONLY `plan.miss_positions` via `F_NOCACHE QD=8` into
   // unpinned slots (100% memory-disjoint from pinned HIT slots in GPU Pass 1), commits directory

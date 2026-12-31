@@ -338,18 +338,17 @@ std::unique_ptr<MlxArrayPair> op_inkling_short_conv(
       {"x", "w", "state", "residual", "scale"},
       {"out", "nstate"},
       kShortConvSrc,
-      kInklingHeader,
-      false);
+      kInklingHeader);
   mx::Dtype t = x.inner.dtype();
   mx::Dtype wdt = w.inner.dtype();
   mx::Dtype odt = out_dtype_ref.inner.dtype();
   mx::Dtype rdt = residual.inner.dtype();
   mx::array scale_arr(scale, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(x.inner),
-       mx::contiguous(w.inner),
-       mx::contiguous(state.inner),
-       mx::contiguous(residual.inner),
+      {x.inner,
+       w.inner,
+       state.inner,
+       residual.inner,
        scale_arr},
       {mx::Shape{b, l, c}, mx::Shape{b, k - 1, c}},
       {odt, mx::float32},
@@ -395,17 +394,16 @@ std::unique_ptr<MlxArrayPair> op_inkling_dynamic_conv(
       {"x", "dyn", "static_w", "state", "scale"},
       {"out", "nstate"},
       kDynamicConvSrc,
-      kInklingHeader,
-      false);
+      kInklingHeader);
   mx::Dtype t = x.inner.dtype();
   mx::Dtype wdt = static_w.inner.dtype();
   mx::Dtype odt = out_dtype_ref.inner.dtype();
   mx::array scale_arr(scale, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(x.inner),
-       mx::contiguous(dynamic.inner),
-       mx::contiguous(static_w.inner),
-       mx::contiguous(state.inner),
+      {x.inner,
+       dynamic.inner,
+       static_w.inner,
+       state.inner,
        scale_arr},
       {mx::Shape{b, l, c}, mx::Shape{b, k - 1, c}},
       {odt, mx::float32},
@@ -445,7 +443,7 @@ std::unique_ptr<MlxArray> op_inkling_l2_clip(
   mx::Dtype sdt = scale.inner.dtype();
   mx::array th(threshold, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(x.inner), mx::contiguous(scale.inner), th},
+      {x.inner, scale.inner, th},
       {x.inner.shape()},
       {t},
       {rows * tg, 1, 1},
@@ -482,7 +480,7 @@ std::unique_ptr<MlxArray> op_inkling_softcapped_swiglu(
   mx::array uc(up_cap, mx::float32);
   const int grid = round_up(total, 256);
   auto outs = kernel(
-      {mx::contiguous(gate.inner), mx::contiguous(up.inner), gc, uc},
+      {gate.inner, up.inner, gc, uc},
       {gate.inner.shape()},
       {t},
       {grid, 1, 1},
@@ -515,7 +513,7 @@ std::unique_ptr<MlxArray> op_inkling_attn_res_mix(
       {"out"},
       kAttnResMixSrc);
   auto outs = kernel(
-      {mx::contiguous(blocks.inner), mx::contiguous(partial.inner), mx::contiguous(query.inner)},
+      {blocks.inner, partial.inner, query.inner},
       {mx::Shape{1, l, q, h}},
       {mx::float32},
       {l * 128, 1, 1},
@@ -549,11 +547,10 @@ std::unique_ptr<MlxArray> op_inkling_banded_mask(
       {"rel", "proj", "kshape"},
       {"out"},
       kBandedMaskSrc,
-      "",
-      false);
+      "");
   mx::Dtype t = rel.inner.dtype();
   auto outs = kernel(
-      {mx::contiguous(rel.inner), mx::contiguous(proj.inner), shape_ref.inner},
+      {rel.inner, proj.inner, shape_ref.inner},
       {mx::Shape{b, h, lq, s}},
       {t},
       {round_up(s, 8), round_up(lq, 8), b * h},
@@ -599,14 +596,13 @@ std::unique_ptr<MlxArray> op_inkling_mix_inputs(
       {"x", "message", "eps"},
       {"out"},
       kMixInputsSrc,
-      kInklingHeader,
-      false);
+      kInklingHeader);
   mx::Dtype t = x.inner.dtype();
   mx::Dtype mdt = message.inner.dtype();
   mx::Dtype odt = out_dtype_ref.inner.dtype();
   mx::array eps_arr(eps, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(x.inner), mx::contiguous(message.inner), eps_arr},
+      {x.inner, message.inner, eps_arr},
       {mx::Shape{b, l, 2 * h}},
       {odt},
       {(b * l) * 256, 1, 1},
@@ -641,8 +637,7 @@ std::unique_ptr<MlxArray> op_inkling_mix_blend(
       {"gates", "x", "message", "norm_weight", "eps"},
       {"out"},
       kMixBlendSrc,
-      kInklingHeader,
-      false);
+      kInklingHeader);
   mx::Dtype gdt = gates.inner.dtype();
   mx::Dtype t = x.inner.dtype();
   mx::Dtype mdt = message.inner.dtype();
@@ -650,10 +645,10 @@ std::unique_ptr<MlxArray> op_inkling_mix_blend(
   mx::Dtype odt = out_dtype_ref.inner.dtype();
   mx::array eps_arr(eps, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(gates.inner),
-       mx::contiguous(x.inner),
-       mx::contiguous(message.inner),
-       mx::contiguous(norm_weight.inner),
+      {gates.inner,
+       x.inner,
+       message.inner,
+       norm_weight.inner,
        eps_arr},
       {x.inner.shape()},
       {odt},

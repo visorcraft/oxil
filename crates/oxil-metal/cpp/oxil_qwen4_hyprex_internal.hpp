@@ -28,6 +28,17 @@ constexpr std::size_t kQ4SplitP2EptrsOff = 24576u;  // 512 * 48 B = 24576 B
 constexpr std::size_t kQ4SplitP1MetaOff  = 49152u;  // 512 * 12 B = 6144 B
 constexpr std::size_t kQ4SplitP2MetaOff  = 57344u;  // 512 * 12 B = 6144 B (end 63488 <= 65536)
 
+// Disjoint 256-byte aligned regions inside `prefill_split_buf` (256 KiB): Pass 1 (`aux`) ONLY
+// reads `P1*` + `slots[0..n_p1_slots)`, Pass 2 (`stream`) ONLY reads `P2*` + `slots[n_p1_slots..)`.
+constexpr std::uint32_t kQ4PreMaxTiles      = 2048u;
+constexpr std::uint32_t kQ4PreMaxSlots      = 32768u;
+constexpr std::size_t kQ4PreSplitBufBytes   = 262144u;
+constexpr std::size_t kQ4PreSplitP1EptrsOff = 0u;      // 512 * 48 B = 24576 B
+constexpr std::size_t kQ4PreSplitP2EptrsOff = 24576u;  // 512 * 48 B = 24576 B
+constexpr std::size_t kQ4PreSplitP1TilesOff = 49152u;  // 2048 * 8 B = 16384 B
+constexpr std::size_t kQ4PreSplitP2TilesOff = 65536u;  // 2048 * 8 B = 16384 B
+constexpr std::size_t kQ4PreSplitSlotsOff   = 81920u;  // 32768 * 4 B = 131072 B (end 212992 <= 262144)
+
 struct Q4HyprexLayerMeta {
   std::uint32_t gu_bits = 0u;
   std::uint32_t gu_gs = 64u;
@@ -57,6 +68,8 @@ struct Qwen4HyprexState {
   Q4HyprexExpertPtrsGpu* eptrs_host = nullptr;
   id<MTLBuffer> split_buf = nil;
   std::uint8_t* split_host = nullptr;
+  id<MTLBuffer> prefill_split_buf = nil;
+  std::uint8_t* prefill_split_host = nullptr;
   std::vector<std::uint64_t> tmp_addrs;
   std::vector<std::uint32_t> tmp_eids;
 
@@ -65,10 +78,12 @@ struct Qwen4HyprexState {
       auto retired = std::make_shared<std::vector<id<MTLBuffer>>>();
       if (eptrs_buf) { retired->push_back(eptrs_buf); eptrs_buf = nil; }
       if (split_buf) { retired->push_back(split_buf); split_buf = nil; }
+      if (prefill_split_buf) { retired->push_back(prefill_split_buf); prefill_split_buf = nil; }
       if (!retired->empty()) OxilContext::instance().retire_owned(std::move(retired));
     }
     eptrs_buf = nil;
     split_buf = nil;
+    prefill_split_buf = nil;
   }
 
   BufRef layer_eptrs_ref(std::uint32_t tiered_idx) const noexcept {
@@ -83,6 +98,10 @@ struct Qwen4HyprexState {
 
   BufRef split_ref(std::size_t off, std::size_t bytes) const noexcept {
     return BufRef{reinterpret_cast<std::uint64_t>((__bridge void*)split_buf), off, bytes};
+  }
+
+  BufRef prefill_split_ref(std::size_t off, std::size_t bytes) const noexcept {
+    return BufRef{reinterpret_cast<std::uint64_t>((__bridge void*)prefill_split_buf), off, bytes};
   }
 
   void write_eptrs_to(

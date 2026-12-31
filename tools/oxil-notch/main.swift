@@ -10,14 +10,18 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
     private let host: String
     private let port: Int
     private let demoMode: Bool
+    private let voiceEnabled: Bool
+    private let voiceModelDir: String?
     private var activeOnly: Bool
     private var pinned: Bool = false
     private var expanded: Bool = false
     private var lastSnapshot = NotchSnapshot()
+    private var lastVoiceSnapshot = VoiceSnapshot()
 
     private var panel: NotchPanel!
     private var content: NotchContentView!
     private var poller: MetricsPoller!
+    private var voiceController: VoiceController?
     private var hoverTimer: DispatchWorkItem?
     private var leaveTimer: DispatchWorkItem?
     private var pointerTimer: Timer?
@@ -30,12 +34,22 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
     private var hasHardwareNotch: Bool = true
     private let pidPath: String
 
-    init(host: String, port: Int, activeOnly: Bool, demoMode: Bool, preferredScreen: String = "auto") {
+    init(
+        host: String,
+        port: Int,
+        activeOnly: Bool,
+        demoMode: Bool,
+        preferredScreen: String = "auto",
+        voiceEnabled: Bool = false,
+        voiceModelDir: String? = nil
+    ) {
         self.host = host
         self.port = port
         self.activeOnly = activeOnly
         self.demoMode = demoMode
         self.preferredScreen = preferredScreen
+        self.voiceEnabled = voiceEnabled
+        self.voiceModelDir = voiceModelDir
         let stateDir = ProcessInfo.processInfo.environment["OXIL_STATE_DIR"]
             ?? (NSHomeDirectory() as NSString).appendingPathComponent(".cache/oxil")
         self.pidPath = (stateDir as NSString).appendingPathComponent("notch.pid")
@@ -54,6 +68,15 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
         }
         poller.start()
 
+        if voiceEnabled {
+            let vc = VoiceController(explicitModelDir: voiceModelDir)
+            vc.onUpdate = { [weak self] vSnap in
+                self?.handleVoiceSnapshot(vSnap)
+            }
+            voiceController = vc
+            vc.start()
+        }
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screenChanged),
@@ -63,6 +86,7 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        voiceController?.stop()
         poller?.stop()
         pointerTimer?.invalidate()
         pointerTimer = nil
@@ -127,7 +151,14 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
         content.hasHardwareNotch = hasHardwareNotch
         content.hardwareNotchWidth = notchWidth
         content.hardwareNotchHeight = notchHeight
+        content.voiceEnabled = voiceEnabled
         content.setToggles(activeOnly: activeOnly, pinned: pinned)
+        content.onVoiceFixPermission = { [weak self] in
+            self?.voiceController?.fixMissingPermission()
+        }
+        content.onVoiceCopyHistory = { [weak self] idx in
+            self?.voiceController?.copyHistoryItem(at: idx)
+        }
         content.onHoverChanged = { [weak self] inside in
             self?.handleHoverSignal(inside: inside)
         }
@@ -266,11 +297,13 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
         return CGRect(x: s.frame.midX - w / 2, y: s.frame.maxY - h, width: w, height: h)
     }
 
+    private var voiceExtraHeight: CGFloat { voiceEnabled ? 52 : 0 }
+
     private func expandedHitRect() -> CGRect {
         guard let s = currentScreen else { return panel.frame }
         let w: CGFloat = 492 + 18
         let topBarH: CGFloat = max(28, notchHeight)
-        let h: CGFloat = topBarH + 152 + 14
+        let h: CGFloat = topBarH + 152 + voiceExtraHeight + 14
         return CGRect(x: s.frame.midX - w / 2, y: s.frame.maxY - h, width: w, height: h)
     }
 
@@ -280,7 +313,7 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
         // fades naturally to 0 alpha on bright/white wallpapers with zero rectangular clipping.
         let canvasW: CGFloat = 588
         let closedH: CGFloat = notchHeight
-        let expandedH: CGFloat = max(28, notchHeight) + 196
+        let expandedH: CGFloat = max(28, notchHeight) + 196 + voiceExtraHeight
         let h = exp ? expandedH : closedH
         return CGRect(
             x: round(s.frame.midX - canvasW / 2),
@@ -309,7 +342,7 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
         content.hardwareNotchHeight = notchHeight
         content.closedWidth = closedPillWidth()
         content.expandedWidth = 492
-        content.expandedHeight = max(28, notchHeight) + 152
+        content.expandedHeight = max(28, notchHeight) + 152 + voiceExtraHeight
 
         if exp {
             // Instant invisible canvas expansion (0 px shift of the top-glued closed shape),
@@ -352,11 +385,18 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
         refreshVisibility()
     }
 
+    private func handleVoiceSnapshot(_ vSnap: VoiceSnapshot) {
+        lastVoiceSnapshot = vSnap
+        content.update(voice: vSnap)
+        refreshVisibility()
+    }
+
     private func refreshVisibility() {
         let busy = lastSnapshot.activeRequests > 0
             || lastSnapshot.prefillTotal > 0
             || lastSnapshot.activity == .alert
-        let shouldShow = !activeOnly || expanded || pinned || busy
+        let voiceBusy = voiceEnabled && lastVoiceSnapshot.state.isNotchVisible
+        let shouldShow = !activeOnly || expanded || pinned || busy || voiceBusy
         let targetAlpha: CGFloat = shouldShow ? 1.0 : 0.0
         if abs(panel.alphaValue - targetAlpha) > 0.01 {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -367,12 +407,18 @@ final class NotchAppController: NSObject, NSApplicationDelegate {
     }
 }
 
-// CLI argument parsing: oxil-notch [--host 127.0.0.1] [--port 8080] [--active-only] [--demo] [--screen auto|built-in]
+// Headless CLI entrypoints (`--transcribe`, `--warmup-voice`, `--check-voice-perms`) exit before launching UI.
+VoiceCli.runIfRequested(args: CommandLine.arguments)
+
+// CLI argument parsing:
+// oxil-notch [--host 127.0.0.1] [--port 8080] [--active-only] [--demo] [--screen auto|built-in] [--voice] [--voice-model <dir>]
 var host = ProcessInfo.processInfo.environment["OXIL_HOST"] ?? "127.0.0.1"
 var port = Int(ProcessInfo.processInfo.environment["OXIL_PORT"] ?? "8080") ?? 8080
 var activeOnly = false
 var demoMode = false
 var preferredScreen = "auto"
+var voiceEnabled = false
+var voiceModelDir: String?
 
 let args = CommandLine.arguments
 var i = 1
@@ -388,6 +434,10 @@ while i < args.count {
         activeOnly = true
     case "--demo":
         demoMode = true
+    case "--voice":
+        voiceEnabled = true
+    case "--voice-model":
+        if i + 1 < args.count { voiceModelDir = args[i + 1]; i += 1 }
     default:
         break
     }
@@ -397,7 +447,13 @@ while i < args.count {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let controller = NotchAppController(
-    host: host, port: port, activeOnly: activeOnly, demoMode: demoMode, preferredScreen: preferredScreen
+    host: host,
+    port: port,
+    activeOnly: activeOnly,
+    demoMode: demoMode,
+    preferredScreen: preferredScreen,
+    voiceEnabled: voiceEnabled,
+    voiceModelDir: voiceModelDir
 )
 app.delegate = controller
 

@@ -18,6 +18,10 @@ void mlx_list_push(MlxArrayList& list, const MlxArray& arr) {
   list.items.push_back(arr.inner);
 }
 
+bool mlx_array_is_donatable(const MlxArray& arr) {
+  return arr.inner.is_donatable();
+}
+
 std::size_t mlx_list_len(const MlxArrayList& list) {
   return list.items.size();
 }

@@ -197,7 +197,7 @@ impl MtpDraftModel {
             let end = (offset + step).min(prompt_tokens.len());
             let chunk = &prompt_tokens[offset..end];
             let chunk_len = to_i32(chunk.len())?;
-            let (hidden, _) = model.forward_hidden(backend, chunk, target_cache, 0)?;
+            let hidden = model.forward_hidden_all_rows(backend, chunk, target_cache)?;
 
             let mtp_pair = match prev_last_hidden.take() {
                 None if chunk.len() >= 2 => {

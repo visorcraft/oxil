@@ -11,10 +11,43 @@ pub struct Inkling2VisitCache {
     /// Four convolution windows `[1, K-1, C]` FP32:
     /// key conv, value conv, post-attention conv, post-MLP conv.
     pub conv: [Tensor; 4],
-    /// Chronological attention keys `[1, n_kv, S, head_dim]`.
+    /// Attention keys `[1, n_kv, S, head_dim]`, oldest row at `ring_start`.
     pub keys: Option<Tensor>,
-    /// Chronological attention values `[1, n_kv, S, head_dim]`.
+    /// Attention values `[1, n_kv, S, head_dim]`, oldest row at `ring_start`.
     pub values: Option<Tensor>,
+    /// Physical start of a full sliding-window ring. Zero while the cache is
+    /// chronological or still growing toward its window.
+    pub ring_start: usize,
+}
+
+impl Inkling2VisitCache {
+    /// Restores chronological row order so K/V can be appended to by the
+    /// non-ring attention paths. No-op for caches that are already chronological.
+    pub(super) fn unroll_ring(&mut self, backend: &MlxBackend) -> Result<(), ModelError> {
+        let start = std::mem::take(&mut self.ring_start);
+        if start == 0 {
+            return Ok(());
+        }
+        let overflow = |_| ModelError::InvalidShape("ring shape overflow".into());
+        let row = i32::try_from(start).map_err(overflow)?;
+        for slot in [&mut self.keys, &mut self.values] {
+            let Some(tensor) = slot.as_ref() else {
+                continue;
+            };
+            let end = tensor
+                .shape()
+                .iter()
+                .map(|&d| i32::try_from(d))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(overflow)?;
+            let mut head_end = end.clone();
+            head_end[2] = row;
+            let oldest = backend.slice(tensor, &[0, 0, row, 0], &end)?;
+            let newest = backend.slice(tensor, &[0, 0, 0, 0], &head_end)?;
+            *slot = Some(backend.concat2(&oldest, &newest, 2)?);
+        }
+        Ok(())
+    }
 }
 
 /// Per-stream Inkling 2 cache across every layer visit (loop passes included).
@@ -57,6 +90,7 @@ impl Inkling2Cache {
                 conv,
                 keys: None,
                 values: None,
+                ring_start: 0,
             });
         }
         Ok(Self {
@@ -94,6 +128,7 @@ impl Inkling2Cache {
             }
             visit.keys = None;
             visit.values = None;
+            visit.ring_start = 0;
         }
         self.pos = 0;
         for item in &mut self.loop_messages {
@@ -106,5 +141,46 @@ impl Inkling2Cache {
     #[must_use]
     pub const fn seq_len(&self) -> usize {
         self.pos
+    }
+
+    pub(super) fn ring_starts(&self, config: &Inkling2LoopConfig) -> Vec<u32> {
+        let schedule = config.layer_schedule();
+        self.visits
+            .iter()
+            .enumerate()
+            .map(|(i, visit)| {
+                if schedule
+                    .get(i)
+                    .is_some_and(|(layer_idx, _)| config.layer_is_sliding(*layer_idx))
+                {
+                    u32::try_from(visit.ring_start).unwrap_or(0)
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn advance_ring_starts(
+        &mut self,
+        config: &Inkling2LoopConfig,
+        old_lengths: &[usize],
+    ) {
+        let schedule = config.layer_schedule();
+        for (i, visit) in self.visits.iter_mut().enumerate() {
+            if schedule
+                .get(i)
+                .is_some_and(|(layer_idx, _)| config.layer_is_sliding(*layer_idx))
+            {
+                let window = config.sliding_window_size;
+                visit.ring_start = if old_lengths.get(i).copied() == Some(window) {
+                    (visit.ring_start + 1) % window
+                } else {
+                    0
+                };
+            } else {
+                visit.ring_start = 0;
+            }
+        }
     }
 }

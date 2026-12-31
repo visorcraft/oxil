@@ -380,9 +380,19 @@ pub(crate) async fn m5_anthropic_messages_handler(
 
     let (tx, rx) = mpsc::unbounded_channel::<GenerationEvent>();
     let cancel = CancellationToken::new();
-    let mut ev_rx = state
-        .batch
-        .submit(prepared, max_tokens, sample, constraint, cancel.clone());
+    let lazy_grammar = crate::mistral5_batch::build_m5_lazy_tool_grammar(
+        &state.model.tokenizer,
+        &tool_split.parser_tools,
+        constraint.as_ref(),
+    );
+    let mut ev_rx = state.batch.submit(
+        prepared,
+        max_tokens,
+        sample,
+        constraint,
+        lazy_grammar,
+        cancel.clone(),
+    );
     let cancel_bg = cancel.clone();
     let st = Arc::clone(&state);
     let stop_sequences = req.stop_sequences;

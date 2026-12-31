@@ -589,11 +589,21 @@ pub(crate) async fn m5_chat_handler(
             .max(1),
     );
 
+    let lazy = crate::mistral5_batch::build_m5_lazy_tool_grammar(
+        &state.model.tokenizer,
+        &tools,
+        constraint.as_ref(),
+    );
+    let cancel = CancellationToken::new();
+    let mut ev_rx = state.batch.submit(
+        prepared,
+        max_tokens,
+        sample,
+        constraint,
+        lazy,
+        cancel.clone(),
+    );
     if req.stream {
-        let cancel = CancellationToken::new();
-        let ev_rx = state
-            .batch
-            .submit(prepared, max_tokens, sample, constraint, cancel.clone());
         return Ok(build_m5_openai_sse(
             Arc::clone(&state),
             ev_rx,
@@ -609,12 +619,7 @@ pub(crate) async fn m5_chat_handler(
             temp,
         ));
     }
-
-    let cancel = CancellationToken::new();
     let _cancel_guard = cancel.clone().drop_guard();
-    let mut ev_rx = state
-        .batch
-        .submit(prepared, max_tokens, sample, constraint, cancel.clone());
     let eos_id = state.model.tokenizer.eos_id().0;
     let mut toks = Vec::with_capacity(max_tokens.min(1024));
     let mut stop_checker = (!stop_sequences.is_empty()).then(|| {

@@ -326,10 +326,10 @@ std::unique_ptr<MlxArray> op_inkling_expert_gather(
   mx::Dtype t = x.inner.dtype();
   const bool is_bf16 = t == mx::bfloat16;
   auto outs = it->second(
-      {mx::contiguous(x.inner),
-       mx::contiguous(w.inner),
-       mx::contiguous(scales.inner),
-       mx::contiguous(rhs.inner)},
+      {x.inner,
+       w.inner,
+       scales.inner,
+       rhs.inner},
       {mx::Shape{pairs, n}},
       {t},
       {32, 2 * (n / 8), pairs},
@@ -399,11 +399,11 @@ std::unique_ptr<MlxArray> op_inkling_expert_gate_up_swiglu(
   mx::array ucap(up_cap, mx::float32);
   const mx::array& gs_ref = has_gs ? gscale.inner : scales.inner;
   auto outs = it->second(
-      {mx::contiguous(x.inner),
-       mx::contiguous(w.inner),
-       mx::contiguous(scales.inner),
-       mx::contiguous(rhs.inner),
-       mx::contiguous(gs_ref),
+      {x.inner,
+       w.inner,
+       scales.inner,
+       rhs.inner,
+       gs_ref,
        gcap,
        ucap},
       {mx::Shape{pairs, n / 2}},

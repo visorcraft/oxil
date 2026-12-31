@@ -127,6 +127,12 @@ impl MlxBackend {
         ByteBudget(ffi::raw::active_memory_bytes())
     }
 
+    /// Returns bytes currently held in `libmlx`'s reusable Metal allocator pool (`0` before GPU init).
+    #[must_use]
+    pub fn cache_memory_bytes(&self) -> u64 {
+        ffi::raw::cache_memory_bytes()
+    }
+
     /// Initializes the Metal `libmlx` backend after verifying C++ ABI compatibility and GPU availability.
     pub fn new() -> Result<Self, BackendError> {
         let _ = mlx_abi::enforce_mlx_abi()?;

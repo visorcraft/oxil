@@ -28,10 +28,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxil_backend::{TokenId, require_metal_backend};
+use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig};
 use oxil_models::gguf::GgmlType;
 use oxil_models::{
-    BatchLogitsMode, KvQuantMode, ModelConfig, Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer,
-    ResolvedPleBacking, ResolvedVisionMode, compute_logit_oracle_metrics, is_qwen4_gguf,
+    BatchLogitsMode, HotMtpState, KvQuantMode, ModelConfig, Qwen4LoadOptions, Qwen4MoeModel,
+    Qwen4Tokenizer, ResolvedPleBacking, ResolvedVisionMode, compute_logit_oracle_metrics,
+    is_qwen4_gguf,
 };
 
 static NEXT_TMP: AtomicUsize = AtomicUsize::new(1);
@@ -963,6 +965,47 @@ fn qwen4_35b_a3b_native_gguf_v3_ple_mtp_and_batch_metal_parity() -> Result<(), B
     let (first_tok, _last_h) =
         mtp.prefill_prompt(&model, &backend, &prompt, &mut t_cache, &mut m_cache, 16)?;
     assert!((first_tok.0 as usize) < sp.vocab);
+
+    // A follow-up turn also feeds every target hidden row of the new tokens to MTP.
+    let mut hot_cache = model.new_cache_reserved(&backend, KvQuantMode::Bf16, 64)?;
+    let _ = model.forward(&backend, &p0, &mut hot_cache)?;
+    let mut hot_mtp = HotMtpState::new(KvQuantMode::Bf16);
+    let mut store = HypicStore::new(PlannerConfig::default(), DriftGuardConfig::default());
+    let _ = model.prefill_hot_delta_recording(
+        &backend,
+        "qwen4-gguf-hot-mtp",
+        &[&p0, &p1],
+        p0.len(),
+        &mut hot_cache,
+        Some((&mtp, &mut hot_mtp)),
+        None,
+        &mut store,
+        KvQuantMode::Bf16,
+        64,
+    )?;
+    assert_eq!(hot_cache.offset(), p0.len() + p1.len());
+    assert!(hot_mtp.has_tail_or_pending());
+    Ok(())
+}
+
+/// Macs under a 20 GiB GPU working set prefill through Direct Metal, larger ones through MLX.
+/// Reruns the test above in a child process with Direct Metal forced, so any Mac covers both.
+#[test]
+fn qwen4_gguf_mtp_parity_with_direct_prefill_forced() -> Result<(), Box<dyn Error>> {
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "qwen4_35b_a3b_native_gguf_v3_ple_mtp_and_batch_metal_parity",
+            "--nocapture",
+        ])
+        .env("OXIL_QWEN4_PREFILL_BACKEND", "direct")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "direct prefill run failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
 

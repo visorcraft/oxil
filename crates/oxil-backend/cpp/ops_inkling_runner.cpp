@@ -196,7 +196,9 @@ void inkling_runner_set_final(
 std::unique_ptr<MlxArrayList> inkling_runner_call(
     InklingDecodeRunner& runner,
     const MlxArrayList& inputs,
-    std::int32_t pos) {
+    std::int32_t pos,
+    rust::Slice<const std::uint8_t> reusable_cache,
+    rust::Slice<const std::uint32_t> ring_starts) {
   const int nvisits = static_cast<int>(runner.visits.size());
   if (inputs.items.size() != static_cast<std::size_t>(1 + 6 * nvisits)) {
     throw std::invalid_argument("runner input count mismatch");
@@ -356,6 +358,9 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
           rel_proj.shape(1) != layer.rel_extent) {
         throw std::runtime_error("inkling direct attention: shape mismatch");
       }
+      // A cache can be reused in place only while the runner owns its backing
+      // buffer exclusively.  Snapshots share the buffer and clear donatable,
+      // which forces the primitive down the copy-on-write allocation path.
       mx::array old_k = keys[vi];
       mx::array old_v = values[vi];
       require_bf16(old_k, "old_k");
@@ -368,6 +373,16 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
       }
       const int old_s = old_k.shape(2);
       const int new_s = layer.is_sliding ? std::min(old_s + 1, layer.window) : old_s + 1;
+      // A sliding cache can reuse its backing allocation while it is still
+      // growing or exactly at the window. If an oversized prefill cache must
+      // be compacted, retain the old copy-and-pack path.
+      const std::size_t reuse_index = static_cast<std::size_t>(vi);
+      const bool owns_cache =
+          reuse_index < reusable_cache.size() && reusable_cache[reuse_index] != 0u;
+      const bool ring_candidate =
+          layer.is_sliding && old_s == layer.window && new_s == layer.window &&
+          reuse_index < ring_starts.size();
+      const bool reuse_cache = owns_cache && ring_candidate;
       oxil::metal::InklingAttnDesc desc{};
       desc.n_heads = static_cast<std::uint32_t>(layer.n_heads);
       desc.n_kv = static_cast<std::uint32_t>(layer.n_kv);
@@ -378,6 +393,9 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
       desc.rel_extent = static_cast<std::uint32_t>(layer.rel_extent);
       desc.window = static_cast<std::uint32_t>(layer.window);
       desc.sliding = layer.is_sliding ? 1u : 0u;
+      desc.ring = ring_candidate ? 1u : 0u;
+      desc.ring_start = ring_candidate ? ring_starts[reuse_index] : 0u;
+      desc.reuse_cache = reuse_cache ? 1u : 0u;
       desc.qk_clip = runner.qk_clip;
       desc.r_clip = runner.r_clip;
       desc.eps = runner.eps;

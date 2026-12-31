@@ -334,8 +334,7 @@ void m5_hyprex_run_moe_block(
 }
 
 bool m5_hyprex_async_mode_a_enabled() noexcept {
-  const char* v = std::getenv("OXIL_HYPREX_SYNC");
-  return !(v && v[0] != '\0' && v[0] != '0');
+  return hyprex_async_overlap_enabled();
 }
 
 void m5_hyprex_run_block_async_mode_a(

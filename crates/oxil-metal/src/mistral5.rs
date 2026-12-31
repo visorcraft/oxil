@@ -571,11 +571,8 @@ mod tests {
     }
 
     #[test]
-    fn m5_hyprex_arena_multislab_and_bypass_selftest() {
-        assert!(
-            hyprex_selftest().is_ok(),
-            "HYPREX v1 multi-slab / DLFU / PrefillBypass selftest failed"
-        );
+    fn m5_hyprex_arena_multislab_and_bypass_selftest() -> Result<(), MetalError> {
+        hyprex_selftest()
     }
 
     #[test]

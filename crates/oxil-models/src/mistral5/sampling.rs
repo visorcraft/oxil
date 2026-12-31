@@ -5,7 +5,66 @@ use std::sync::OnceLock;
 
 use oxil_metal::ffi_sampling::{GpuSampleRowDescFfi, NO_INDEX, ROW_FLAG_SPEC_VERIFY};
 
-use crate::mistral5::Mistral5SampleParams;
+use crate::mistral5::{Mistral5SampleParams, TekkenTokenizer};
+
+/// Optional lazy post-trigger grammar hook for Mistral 5 decoding (`tool_choice: "auto"`).
+///
+/// Incurs zero overhead while inactive (`!is_active()`); activates upon `[TOOL_CALLS]` outside
+/// `[THINK]` to enforce valid declared tool names, `[ARGS]`, and RFC-8259 JSON arguments (#88).
+pub trait M5DecodeGrammar: Send {
+    /// Returns `true` while strict token masking is currently active.
+    fn is_active(&self) -> bool;
+
+    /// Observes a committed token while inactive (tracks `[THINK]`/`[/THINK]` and `[TOOL_CALLS]`).
+    fn observe_unconstrained(&mut self, tok: &TekkenTokenizer, token_id: u32);
+
+    /// Returns `true` iff `token_id` is accepted by the active grammar state (`O(1)` fast path).
+    fn accepts_token(&self, tok: &TekkenTokenizer, token_id: u32) -> bool;
+
+    /// Advances active grammar state after `token_id` is committed.
+    fn advance_active(&mut self, tok: &TekkenTokenizer, token_id: u32);
+
+    /// Selects the exact next grammar-valid token from `logits` and advances state.
+    fn select_next_token(
+        &mut self,
+        tok: &TekkenTokenizer,
+        logits: &[f32],
+        sample: Mistral5SampleParams,
+        rng: &mut SplitMix64,
+        remaining_tokens: usize,
+    ) -> u32;
+}
+
+/// Applies an optional [`M5DecodeGrammar`] to a sampled/argmax token.
+///
+/// - Inactive: observes token for lazy `[TOOL_CALLS]` triggering.
+/// - Active & accepted: advances grammar in `O(1)` with zero full-vocabulary scan.
+/// - Active & rejected: masks `logits` to sample a strictly valid continuation.
+pub fn filter_m5_grammar_token(
+    grammar: Option<&mut (dyn M5DecodeGrammar + 'static)>,
+    tok: &TekkenTokenizer,
+    raw_tok: u32,
+    logits: Option<&[f32]>,
+    sample: Mistral5SampleParams,
+    rng: &mut SplitMix64,
+    remaining_tokens: usize,
+) -> u32 {
+    let Some(g) = grammar else {
+        return raw_tok;
+    };
+    if !g.is_active() {
+        g.observe_unconstrained(tok, raw_tok);
+        return raw_tok;
+    }
+    if g.accepts_token(tok, raw_tok) {
+        g.advance_active(tok, raw_tok);
+        return raw_tok;
+    }
+    if let Some(row) = logits {
+        return g.select_next_token(tok, row, sample, rng, remaining_tokens);
+    }
+    raw_tok
+}
 
 /// Whether zero-readback GPU sampling is active on Mistral 5 `temp > 0` decode steps
 /// (default `true`; opt out via `OXIL_M5_GPU_SAMPLE=0` for CPU logits A/B comparison).

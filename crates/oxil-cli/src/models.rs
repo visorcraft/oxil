@@ -155,6 +155,16 @@ pub fn cmd_list(cfg: &ServerConfig) {
             "    Audio  (Transcribe Nano, 870 MB) : not installed — `oxil models pull transcribe-nano`"
         );
     }
+    if let Some(vdir) = crate::voice::find_local_voice_ane(None) {
+        println!(
+            "    Voice  (ANE 0% GPU, ~442 MB)     : installed ({})",
+            compact_home(&vdir)
+        );
+    } else {
+        println!(
+            "    Voice  (ANE 0% GPU, ~442 MB)     : not installed — `oxil models pull transcribe-nano-ane`"
+        );
+    }
 
     println!(
         "\nSwitch: `oxil models use <name>` | Qwen4: `swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
@@ -271,13 +281,19 @@ pub struct PullOpts<'a> {
 /// `HuggingFace` `org/repo` via `hf`, auto-bundling companion drafters/vision/audio add-ons.
 #[allow(clippy::too_many_lines)]
 pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
-    let (repo, folder, extra_hf_args) =
-        if let Some((r, f, extra)) = crate::gguf_pull::resolve_gguf_pull_spec(target) {
-            (r, f, extra)
-        } else {
-            let (r, f) = resolve_pull_spec(target)?;
-            (r, f, Vec::new())
-        };
+    let is_voice_ane = crate::voice::is_voice_ane_preset(target);
+    let (repo, folder, extra_hf_args) = if is_voice_ane {
+        (
+            crate::voice::VOICE_ANE_REPO.to_owned(),
+            crate::voice::VOICE_ANE_FOLDER.to_owned(),
+            crate::voice::voice_ane_hf_include_args(),
+        )
+    } else if let Some((r, f, extra)) = crate::gguf_pull::resolve_gguf_pull_spec(target) {
+        (r, f, extra)
+    } else {
+        let (r, f) = resolve_pull_spec(target)?;
+        (r, f, Vec::new())
+    };
     let models_root = opts.dir.map_or_else(
         || home_dir().join("models"),
         |d| {
@@ -289,7 +305,13 @@ pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
         },
     );
     let dest = opts.dir.map_or_else(
-        || home_dir().join("models").join(&folder),
+        || {
+            if is_voice_ane {
+                crate::voice::default_voice_ane_dir()
+            } else {
+                home_dir().join("models").join(&folder)
+            }
+        },
         |d| expand_tilde(&d.display().to_string()),
     );
     let companion = companion_dflash_spec(&repo, &folder);
@@ -402,6 +424,12 @@ pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
         return Err(format!("{bin_label} download exited with {status}"));
     }
     println!("\nDownloaded {repo} to {}.", dest.display());
+    if is_voice_ane {
+        println!(
+            "Installed Pure-ANE voice pack (0% GPU, Apache-2.0). Start dictation with: `oxil voice setup` or `oxil voice start`."
+        );
+        return Ok(());
+    }
     if repo.to_ascii_lowercase().contains("cohere-transcribe") {
         println!(
             "Installed native Metal 4 ASR tower (auto-detected for video+audio, 0 MiB idle RAM)."
@@ -565,6 +593,9 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         }
         "transcribe-nano" | "cohere-transcribe" | "cohere-transcribe-2-nano" | "asr" => {
             "CohereLabs/cohere-transcribe-2.0-nano"
+        }
+        "transcribe-nano-ane" | "voice" | "voice-ane" | "oxil-voice" | "cohere-transcribe-ane" => {
+            crate::voice::VOICE_ANE_REPO
         }
         _ => q,
     };

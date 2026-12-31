@@ -623,3 +623,30 @@ fn small_non_looped_gqa6_decode_runner_matches_eager() -> Result<(), crate::Mode
     }
     Ok(())
 }
+
+#[test]
+fn unroll_ring_restores_chronological_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let Ok(backend) = MlxBackend::new() else {
+        return Ok(());
+    };
+    // Two KV heads, four rows, one channel. Row 3 holds the oldest token.
+    let shape = TensorShape::new(vec![1, 2, 4, 1]);
+    let keys = backend.tensor_from_f32(&[1., 2., 3., 0., 11., 12., 13., 10.], &shape)?;
+    let conv = || backend.tensor_from_f32(&[0.0], &TensorShape::new(vec![1, 1, 1]));
+    let mut visit = crate::inkling2::Inkling2VisitCache {
+        conv: [conv()?, conv()?, conv()?, conv()?],
+        keys: Some(keys.clone()),
+        values: Some(keys),
+        ring_start: 3,
+    };
+    for _ in 0..2 {
+        // The second pass checks that an already chronological cache is untouched.
+        visit.unroll_ring(&backend)?;
+        assert_eq!(visit.ring_start, 0);
+        for slot in [&visit.keys, &visit.values] {
+            let rows = slot.as_ref().ok_or("missing K/V")?.to_vec_f32()?;
+            assert_eq!(rows, [0., 1., 2., 3., 10., 11., 12., 13.]);
+        }
+    }
+    Ok(())
+}

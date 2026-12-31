@@ -55,6 +55,44 @@ impl Qwen4MoeModel {
         tap_layers: &[usize],
         tap_mode: DFlashTapMode,
     ) -> Result<(Tensor, Vec<Vec<f32>>, Option<Tensor>), ModelError> {
+        self.forward_hidden_routed(
+            backend,
+            tokens,
+            cache,
+            probe_layers,
+            tap_layers,
+            tap_mode,
+            tap_layers.is_empty(),
+        )
+    }
+
+    /// Runs prefill and always returns the hidden state of every token, `[1, L, HC*H]`.
+    ///
+    /// MTP needs each `h_{t-1}`, so it cannot use [`Self::forward_hidden`], which returns only the
+    /// final row when Direct Metal prefill is active.
+    pub(super) fn forward_hidden_all_rows(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        cache: &mut Qwen4Cache,
+    ) -> Result<Tensor, ModelError> {
+        let mode = DFlashTapMode::LayerOutputMean;
+        Ok(self
+            .forward_hidden_routed(backend, tokens, cache, 0, &[], mode, false)?
+            .0)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn forward_hidden_routed(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        cache: &mut Qwen4Cache,
+        probe_layers: usize,
+        tap_layers: &[usize],
+        tap_mode: DFlashTapMode,
+        only_last_head: bool,
+    ) -> Result<(Tensor, Vec<Vec<f32>>, Option<Tensor>), ModelError> {
         if tokens.is_empty() {
             return Err(ModelError::InvalidShape(
                 "tokens slice must not be empty".into(),
@@ -69,10 +107,7 @@ impl Qwen4MoeModel {
                 cache,
                 tap_layers,
                 tap_mode,
-                crate::qwen4::direct_prefill::DirectPrefillHints::for_serving(
-                    tap_layers.is_empty(),
-                    true,
-                ),
+                crate::qwen4::direct_prefill::DirectPrefillHints::for_serving(only_last_head, true),
             )?
         {
             return Ok((h, Vec::new(), t));

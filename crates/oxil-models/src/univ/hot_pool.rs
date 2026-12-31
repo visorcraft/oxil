@@ -351,9 +351,13 @@ pub(crate) fn select_univ_eviction_victim(
     has_parked_side: bool,
     slots: &[(u32, usize, u64)],
     protected_slot_id: Option<u32>,
+    min_keep_hot: usize,
 ) -> Option<UnivEvictChoice> {
     if has_parked_side {
         return Some(UnivEvictChoice::ParkedSide);
+    }
+    if slots.len() <= min_keep_hot {
+        return None;
     }
     select_cost_aware_hot_victim(slots, protected_slot_id).map(UnivEvictChoice::HotSlot)
 }
@@ -398,6 +402,16 @@ pub(crate) fn metal_err(e: oxil_metal::MetalError) -> ModelError {
         oxil_metal::MetalError::GpuWaitTimeout { secs } => ModelError::GpuStall { secs },
         other @ oxil_metal::MetalError::Runtime(_) => ModelError::InvalidShape(other.to_string()),
     }
+}
+
+pub(crate) fn lock_err() -> ModelError {
+    ModelError::InvalidShape("Universal HotSessionPool lock poisoned".into())
+}
+
+pub(crate) fn seed_from_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(42, |d| d.as_secs() ^ u64::from(d.subsec_nanos()))
 }
 
 #[cfg(test)]
@@ -481,21 +495,35 @@ mod tests {
 
         // 1. When `parked_side_slot` exists, it ALWAYS drops first before any `hot_slots` entry.
         assert_eq!(
-            select_univ_eviction_victim(true, &slots, Some(12)),
+            select_univ_eviction_victim(true, &slots, Some(12), 1),
             Some(UnivEvictChoice::ParkedSide)
         );
 
         // 2. Once `parked_side_slot` is gone, strictly cheaper 4K idle slot (idx 1) drops
         //    BEFORE discarding the 40K large session (idx 0)!
         assert_eq!(
-            select_univ_eviction_victim(false, &slots, Some(12)),
+            select_univ_eviction_victim(false, &slots, Some(12), 1),
             Some(UnivEvictChoice::HotSlot(1))
         );
 
         // 3. Without a 2x-cheaper idle alternative, falls back to oldest LRU (idx 0).
         let similar = [(10u32, 40_000usize, 1u64), (11, 25_000, 2)];
         assert_eq!(
-            select_univ_eviction_victim(false, &similar, None),
+            select_univ_eviction_victim(false, &similar, None, 1),
+            Some(UnivEvictChoice::HotSlot(0))
+        );
+
+        // 4. Regression #109: under Soft admission pressure (`min_keep_hot = 1`), NEVER evict the
+        //    last remaining active hot slot (e.g. `hot_slots = 1` on 24 GB Macs), while Hard
+        //    pressure (`min_keep_hot = 0`) still reclaims it before returning HTTP 503.
+        let single = [(10u32, 14_654usize, 1u64)];
+        assert_eq!(select_univ_eviction_victim(false, &single, None, 1), None);
+        assert_eq!(
+            select_univ_eviction_victim(true, &single, None, 1),
+            Some(UnivEvictChoice::ParkedSide)
+        );
+        assert_eq!(
+            select_univ_eviction_victim(false, &single, None, 0),
             Some(UnivEvictChoice::HotSlot(0))
         );
     }

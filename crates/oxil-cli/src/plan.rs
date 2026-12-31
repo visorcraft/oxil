@@ -48,6 +48,7 @@ pub fn build_launch_plan(
         }
         AgentKind::Vibe => push_vibe_plan(rest, &mut args, &mut env_set, &mut env_remove),
         AgentKind::Pi => push_pi_plan(ep, rest, &mut args),
+        AgentKind::Omp => push_omp_plan(ep, rest, &mut args),
         AgentKind::Copilot => push_copilot_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Aider => push_aider_plan(&base_v1, ep, rest, &mut args, &mut env_set),
         AgentKind::Cline => {
@@ -225,6 +226,20 @@ fn push_pi_plan(ep: &ServerEndpoint, rest: &[String], args: &mut Vec<String>) {
     args.extend(rest.iter().cloned());
 }
 
+/// Local `Oh My Pi` (`omp`) launch plan (Issue #107).
+///
+/// Targets the `oxil` provider registered in `~/.omp/agent/models.yml` via `--model oxil/<id>`
+/// unless the user explicitly overrides `-m` / `--model`.
+fn push_omp_plan(ep: &ServerEndpoint, rest: &[String], args: &mut Vec<String>) {
+    let has_model = rest
+        .iter()
+        .any(|a| a == "--model" || a.starts_with("--model=") || a == "-m" || a.starts_with("-m="));
+    if !has_model {
+        args.extend(["--model".to_owned(), format!("oxil/{}", ep.model_id)]);
+    }
+    args.extend(rest.iter().cloned());
+}
+
 /// BYOK provider env vars for the `GitHub Copilot CLI` (`copilot`), mirroring the
 /// `COPILOT_PROVIDER_*` / `COPILOT_MODEL` contract documented by `copilot help providers-env`.
 ///
@@ -378,5 +393,35 @@ mod pi_plan_tests {
             custom.args,
             vec!["--model", "Mistral-5-OXIL-Lite", "--provider", "custom"]
         );
+    }
+
+    #[test]
+    fn omp_launch_plan_injects_oxil_model_unless_overridden() {
+        let ep = ServerEndpoint {
+            base_url: "http://127.0.0.1:8080".to_owned(),
+            model_id: "Qwen4-35B-A3B-oQ2.5e-mtp".to_owned(),
+            context_length: 262_144,
+            vision_loaded: false,
+        };
+        let plan = build_launch_plan(
+            AgentKind::Omp,
+            Path::new("/usr/local/bin/omp"),
+            &ep,
+            &["-p".to_owned(), "hi".to_owned()],
+            None,
+        );
+        assert_eq!(
+            plan.args,
+            vec!["--model", "oxil/Qwen4-35B-A3B-oQ2.5e-mtp", "-p", "hi"]
+        );
+
+        let custom = build_launch_plan(
+            AgentKind::Omp,
+            Path::new("/usr/local/bin/omp"),
+            &ep,
+            &["--model".to_owned(), "ollama/llama3".to_owned()],
+            None,
+        );
+        assert_eq!(custom.args, vec!["--model", "ollama/llama3"]);
     }
 }

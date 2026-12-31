@@ -13,6 +13,8 @@ pub enum AgentKind {
     Vibe,
     /// `Pi` coding agent CLI (`~/.pi/agent/models.json`) via native `openai-completions`.
     Pi,
+    /// `Oh My Pi` (`omp`) CLI (`~/.omp/agent/models.yml`) via native `openai-completions`.
+    Omp,
     /// `GitHub Copilot CLI` via BYOK `COPILOT_PROVIDER_*` environment variables.
     Copilot,
     /// `Aider` AI pair programmer via `OpenAI` `/v1`.
@@ -48,6 +50,7 @@ impl AgentKind {
             "claude" | "claude-code" => Some(Self::Claude),
             "vibe" | "mistral-vibe" | "mistralvibe" => Some(Self::Vibe),
             "pi" | "pi-coding-agent" => Some(Self::Pi),
+            "omp" | "oh-my-pi" | "ohmypi" => Some(Self::Omp),
             "copilot" | "copilot-cli" | "gh-copilot" => Some(Self::Copilot),
             "aider" => Some(Self::Aider),
             "cline" => Some(Self::Cline),
@@ -72,6 +75,7 @@ impl AgentKind {
             Self::Claude => "claude",
             Self::Vibe => "vibe",
             Self::Pi => "pi",
+            Self::Omp => "omp",
             Self::Copilot => "copilot",
             Self::Aider => "aider",
             Self::Cline => "cline",
@@ -95,6 +99,7 @@ impl AgentKind {
             Self::Claude => "Claude Code",
             Self::Vibe => "Mistral Vibe",
             Self::Pi => "Pi Coding Agent",
+            Self::Omp => "Oh My Pi",
             Self::Copilot => "GitHub Copilot CLI",
             Self::Aider => "Aider",
             Self::Cline => "Cline",
@@ -117,6 +122,7 @@ impl AgentKind {
             Self::Claude => Some("claude"),
             Self::Vibe => Some("vibe"),
             Self::Pi => Some("pi"),
+            Self::Omp => Some("omp"),
             Self::Copilot => Some("copilot"),
             Self::Aider => Some("aider"),
             Self::Cline => Some("cline"),
@@ -152,6 +158,7 @@ impl AgentKind {
             Self::Claude => Some("CLAUDE_BIN"),
             Self::Vibe => Some("VIBE_BIN"),
             Self::Pi => Some("PI_BIN"),
+            Self::Omp => Some("OMP_BIN"),
             Self::Copilot => Some("COPILOT_BIN"),
             Self::Aider => Some("AIDER_BIN"),
             Self::Cline => Some("CLINE_BIN"),
@@ -177,6 +184,9 @@ impl AgentKind {
                 "https://github.com/mistralai/mistral-vibe (uv tool install mistral-vibe)"
             }
             Self::Pi => "https://pi.dev (npm i -g @mariozechner/pi-coding-agent)",
+            Self::Omp => {
+                "https://github.com/can1357/oh-my-pi (bun install -g @oh-my-pi/pi-coding-agent)"
+            }
             Self::Copilot => {
                 "https://docs.github.com/en/copilot/how-tos/copilot-cli (brew install --cask copilot-cli or npm i -g @github/copilot)"
             }
@@ -195,12 +205,13 @@ impl AgentKind {
     }
 
     /// All launchable agents and apps in display order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Opencode,
         Self::OpencodeDesktop,
         Self::Claude,
         Self::Vibe,
         Self::Pi,
+        Self::Omp,
         Self::Copilot,
         Self::Aider,
         Self::Cline,
@@ -248,5 +259,9 @@ mod tests {
         assert_eq!(AgentKind::parse("pi"), Some(AgentKind::Pi));
         assert_eq!(AgentKind::parse("PI"), Some(AgentKind::Pi));
         assert_eq!(AgentKind::parse("pi-coding-agent"), Some(AgentKind::Pi));
+        assert_eq!(AgentKind::parse("omp"), Some(AgentKind::Omp));
+        assert_eq!(AgentKind::parse("OMP"), Some(AgentKind::Omp));
+        assert_eq!(AgentKind::parse("oh-my-pi"), Some(AgentKind::Omp));
+        assert_eq!(AgentKind::parse("ohmypi"), Some(AgentKind::Omp));
     }
 }

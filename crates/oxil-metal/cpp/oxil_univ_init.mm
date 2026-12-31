@@ -28,11 +28,9 @@ namespace {
 constexpr std::size_t kMaxWinBytes = 1024ULL << 20;
 
 std::mutex& univ_mu() { static auto* m = new std::mutex(); return *m; }
-auto& univ_engines() {
-  static auto* m = new std::unordered_map<std::uint64_t, std::unique_ptr<UnivEngineImpl>>();
-  return *m;
-}
+auto& univ_engines() { static auto* m = new std::unordered_map<std::uint64_t, std::unique_ptr<UnivEngineImpl>>(); return *m; }
 std::uint64_t g_univ_next = 1u;
+std::uint32_t g_univ_creating = 0u;
 
 inline std::size_t align_page(std::size_t n) { return (n + 16383u) & ~std::size_t(16383u); }
 inline std::size_t align128(std::size_t n) { return (n + 127u) & ~std::size_t(127u); }
@@ -456,6 +454,7 @@ void UnivEngineImpl::ensure_logits_buf(std::uint32_t rows) {
 }
 
 std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
+  struct CreatingGuard { CreatingGuard() { std::lock_guard<std::mutex> lk(univ_mu()); ++g_univ_creating; } ~CreatingGuard() { std::lock_guard<std::mutex> lk(univ_mu()); --g_univ_creating; } } creating_guard;
   @autoreleasepool {
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
@@ -740,9 +739,8 @@ void oxil_metal_univ_destroy(std::uint64_t handle) {
       auto& map = univ_engines();
       auto it = map.find(handle);
       if (it != map.end()) {
-        doomed = std::move(it->second);
-        map.erase(it);
-        clear_res = map.empty();
+        doomed = std::move(it->second); map.erase(it);
+        clear_res = map.empty() && (g_univ_creating == 0u);
       }
     }
     if (doomed) {

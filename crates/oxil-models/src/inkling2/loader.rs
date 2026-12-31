@@ -8,7 +8,7 @@ use crate::weights::{EmbeddingWeights, LinearWeights, WeightStore};
 
 use super::keys::NormalizedKeys;
 use super::loader_layer::{load_layer, load_message_queries, reshape_query};
-use super::weights::Inkling2Weights;
+use super::weights::{Inkling2LayerWeights, Inkling2Weights};
 
 pub(super) fn take_req(
     store: &mut WeightStore,
@@ -367,6 +367,29 @@ fn load_embedding(
     })
 }
 
+/// Computes the derived loop-controller weights once. Left lazy, the compiled decode traces would
+/// capture their concatenations and casts and repeat them for every token.
+fn materialize_controllers(
+    backend: &MlxBackend,
+    layers: &[Inkling2LayerWeights],
+) -> Result<(), ModelError> {
+    let mut batch = backend.eval_batch();
+    for layer in layers {
+        for gate in layer.controllers.iter().flatten() {
+            batch.push(&gate.fg_bf16);
+        }
+        let stacked = [
+            &layer.controller_down3,
+            &layer.controller_fg3,
+            &layer.controller_norms3,
+        ];
+        for tensor in stacked.into_iter().flatten() {
+            batch.push(tensor);
+        }
+    }
+    Ok(batch.eval()?)
+}
+
 /// Loads all text weights from a checkpoint directory.
 pub fn load_weights(
     backend: &MlxBackend,
@@ -395,6 +418,7 @@ pub fn load_weights(
             &message_queries,
         )?);
     }
+    materialize_controllers(backend, &layers)?;
     let lm_head = load_linear(
         backend,
         &mut store,

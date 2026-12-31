@@ -20,6 +20,7 @@ mod merge;
 mod mlx;
 mod models;
 mod notch;
+mod omp_config;
 mod pi_config;
 mod plan;
 mod profiles;
@@ -31,6 +32,7 @@ mod update;
 mod upgrade;
 mod user_config;
 mod vibe_config;
+mod voice;
 mod watch;
 
 #[cfg(test)]
@@ -136,6 +138,16 @@ enum Commands {
         /// Target display (`auto` follows primary display with simulated notch on external screens; `built-in` locks to physical MacBook notch).
         #[arg(long, value_name = "SCREEN")]
         screen: Option<String>,
+        /// Also enable 24/7 ANE voice dictation inside `oxil-notch`.
+        #[arg(long)]
+        voice: bool,
+    },
+    /// Local Apple Neural Engine voice dictation inside `oxil-notch` (`0%` GPU, works 24/7).
+    #[command(about = "Local Apple Neural Engine voice dictation (Fn push-to-talk, 0% GPU)")]
+    Voice {
+        /// Voice action (`setup`, `start`, `stop`, `status`, `autostart`, `test`). Defaults to `status`.
+        #[command(subcommand)]
+        action: Option<voice::VoiceAction>,
     },
     /// Summarize recent request latency and decode throughput from `telemetry.jsonl`.
     #[command(about = "Summarize recent latency and decode throughput from telemetry.jsonl")]
@@ -307,7 +319,7 @@ enum Commands {
         /// Print the resolved command and environment without launching the agent.
         #[arg(long)]
         dry_run: bool,
-        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `vibe`, `pi`, `copilot`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
+        /// Tool name (`list`, `opencode`, `opencode-desktop`, `claude`, `vibe`, `pi`, `omp`, `copilot`, `aider`, `cline`, `kilo`, `openhands`, `openclaw`, `hermes`, `openwork`, `open-webui`, `cherry-studio`, `msty`, `editor`).
         tool: String,
         /// Additional arguments forwarded verbatim to the launched agent.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -343,10 +355,22 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
-    /// Remove `oxil` from a configured tool and restore its original settings (`opencode`, `vibe`, `pi`, `openclaw`, `hermes`).
-    #[command(about = "Remove oxil from a configured tool (opencode, vibe, pi, openclaw, hermes)")]
+    /// Shorthand for `oxil launch omp [args...]` (`Oh My Pi` CLI, Issue #107).
+    #[command(about = "Shorthand for: oxil launch omp [args...] (Oh My Pi CLI)")]
+    Omp {
+        /// Print the resolved command without launching `Oh My Pi`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Extra arguments forwarded verbatim to `Oh My Pi`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Remove `oxil` from a configured tool and restore its original settings (`opencode`, `vibe`, `pi`, `omp`, `openclaw`, `hermes`).
+    #[command(
+        about = "Remove oxil from a configured tool (opencode, vibe, pi, omp, openclaw, hermes)"
+    )]
     Disconnect {
-        /// Tool name (`opencode`, `vibe`, `pi`, `openclaw`, `hermes`).
+        /// Tool name (`opencode`, `vibe`, `pi`, `omp`, `openclaw`, `hermes`).
         tool: String,
     },
     /// View or modify persistent `oxil` settings (`~/.config/oxil/config.json`).
@@ -501,9 +525,11 @@ fn is_update_notice_eligible(command: &Commands) -> bool {
         | Commands::Code { .. }
         | Commands::Vibe { .. }
         | Commands::Pi { .. }
+        | Commands::Omp { .. }
         | Commands::Stop
         | Commands::Logs
         | Commands::Notch { .. }
+        | Commands::Voice { .. }
         | Commands::Stats { .. }
         | Commands::Serve { .. }
         | Commands::Cache { .. }
@@ -544,8 +570,9 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
             active_only,
             demo,
             screen,
+            voice,
         } => match action.as_deref().unwrap_or("start") {
-            "start" => notch::cmd_start(cfg, active_only, demo, screen.as_deref()),
+            "start" => notch::cmd_start(cfg, active_only, demo, screen.as_deref(), voice),
             "stop" => {
                 notch::cmd_stop();
                 Ok(())
@@ -558,6 +585,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
                 "unknown `oxil notch` action '{other}' (expected start, stop, or status)"
             )),
         },
+        Commands::Voice { action } => voice::dispatch(cfg, action),
         Commands::Stats { limit } => stats::cmd_stats(cfg, limit),
         Commands::Serve { extra } => server::cmd_serve(cfg, &extra),
         Commands::Doctor => doctor::cmd_doctor(cfg),
@@ -725,6 +753,7 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         Commands::Code { dry_run, rest } => agents::cmd_launch(cfg, "opencode", &rest, dry_run),
         Commands::Vibe { dry_run, rest } => agents::cmd_launch(cfg, "vibe", &rest, dry_run),
         Commands::Pi { dry_run, rest } => agents::cmd_launch(cfg, "pi", &rest, dry_run),
+        Commands::Omp { dry_run, rest } => agents::cmd_launch(cfg, "omp", &rest, dry_run),
         Commands::Disconnect { tool } => agents::cmd_disconnect(&tool),
         Commands::Config { action } => match action.unwrap_or(ConfigAction::Show) {
             ConfigAction::Show => {

@@ -600,12 +600,18 @@ impl Inkling2Model {
         {
             return Ok(None);
         }
+        let old_lengths: Vec<usize> = cache
+            .visits
+            .iter()
+            .map(|visit| visit.keys.as_ref().map_or(0, |keys| keys.shape()[2]))
+            .collect();
         let outputs = {
             let mut runner_ref = self.decode_runner.borrow_mut();
             let runner = runner_ref
                 .as_mut()
                 .ok_or_else(|| ModelError::InvalidShape("missing decode runner".into()))?;
             let mut inputs: Vec<&Tensor> = Vec::with_capacity(1 + cache.visits.len() * 6);
+            let ring_starts = cache.ring_starts(&self.config);
             inputs.push(x);
             for visit in &cache.visits {
                 inputs.push(&visit.conv[0]);
@@ -625,7 +631,7 @@ impl Inkling2Model {
                         .ok_or_else(|| ModelError::InvalidShape("missing values".into()))?,
                 );
             }
-            runner.call(&inputs, pos)?
+            runner.call(&inputs, pos, &ring_starts)?
         };
         let mut it = outputs.into_iter();
         let normalized = it
@@ -652,6 +658,10 @@ impl Inkling2Model {
                 it.next()
                     .ok_or_else(|| ModelError::InvalidShape("runner missing values".into()))?,
             );
+        }
+        // Only the direct kernel writes in ring order; the MLX path stays chronological.
+        if self.decode_runner_direct.get() {
+            cache.advance_ring_starts(&self.config, &old_lengths);
         }
         let msg_visits = self.decode_message_visits.borrow().clone();
         for visit in msg_visits {

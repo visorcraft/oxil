@@ -29,23 +29,24 @@ enum M5Phase {
 }
 
 #[derive(Debug, Clone)]
-enum M5ToolState {
+pub(crate) enum M5ToolState {
     ExpectToolCalls { ws_left: u8 },
     ToolName { buf: Vec<u8> },
     ToolArgs { json: JsonSchemaAutomaton },
 }
 
 #[derive(Debug, Clone)]
-struct M5ToolAutomaton {
+pub(crate) struct M5ToolAutomaton {
     allowed_tools: Vec<ToolConstraintSpec>,
     allow_multiple: bool,
+    permissive_args: bool,
     tool_calls_id: TokenId,
     args_id: TokenId,
     state: M5ToolState,
 }
 
 impl M5ToolAutomaton {
-    fn new(
+    pub(crate) fn new(
         allowed_tools: Vec<ToolConstraintSpec>,
         allow_multiple: bool,
         tool_calls_id: TokenId,
@@ -59,6 +60,7 @@ impl M5ToolAutomaton {
         Ok(Self {
             allowed_tools,
             allow_multiple,
+            permissive_args: false,
             tool_calls_id,
             args_id,
             state: M5ToolState::ExpectToolCalls {
@@ -67,11 +69,36 @@ impl M5ToolAutomaton {
         })
     }
 
-    fn is_complete(&self) -> bool {
+    /// Initializes right after a `[TOOL_CALLS]` trigger token in `tool_choice: "auto"` mode,
+    /// enforcing declared tool names, `[ARGS]`, and valid RFC-8259 JSON object arguments (#88).
+    pub(crate) fn new_after_tool_calls(
+        tool_names: Vec<String>,
+        tool_calls_id: TokenId,
+        args_id: TokenId,
+    ) -> Self {
+        let allowed_tools = tool_names
+            .into_iter()
+            .map(|name| ToolConstraintSpec {
+                name,
+                required_params: Vec::new(),
+                allowed_params: None,
+            })
+            .collect();
+        Self {
+            allowed_tools,
+            allow_multiple: true,
+            permissive_args: true,
+            tool_calls_id,
+            args_id,
+            state: M5ToolState::ToolName { buf: Vec::new() },
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
         matches!(&self.state, M5ToolState::ToolArgs { json } if json.is_complete())
     }
 
-    fn allowed_first_bytes(&self) -> [bool; 256] {
+    pub(crate) fn allowed_first_bytes(&self) -> [bool; 256] {
         let mut mask = [false; 256];
         match &self.state {
             M5ToolState::ExpectToolCalls { ws_left } => {
@@ -94,7 +121,12 @@ impl M5ToolAutomaton {
         mask
     }
 
-    fn accepts_token(&self, tok: &TekkenTokenizer, id: TokenId, eos_id: TokenId) -> bool {
+    pub(crate) fn accepts_token(
+        &self,
+        tok: &TekkenTokenizer,
+        id: TokenId,
+        eos_id: TokenId,
+    ) -> bool {
         if id == eos_id {
             return self.is_complete();
         }
@@ -138,7 +170,7 @@ impl M5ToolAutomaton {
         }
     }
 
-    fn advance(&mut self, tok: &TekkenTokenizer, id: TokenId) {
+    pub(crate) fn advance(&mut self, tok: &TekkenTokenizer, id: TokenId) {
         if id == self.tool_calls_id {
             self.state = M5ToolState::ToolName { buf: Vec::new() };
             return;
@@ -150,9 +182,12 @@ impl M5ToolAutomaton {
                     .iter()
                     .find(|s| s.name.as_bytes() == buf.as_slice())
             {
-                self.state = M5ToolState::ToolArgs {
-                    json: build_tool_args_automaton(spec),
+                let json = if self.permissive_args {
+                    JsonSchemaAutomaton::json_object()
+                } else {
+                    build_tool_args_automaton(spec)
                 };
+                self.state = M5ToolState::ToolArgs { json };
             }
             return;
         }

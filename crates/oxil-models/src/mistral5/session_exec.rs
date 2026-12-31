@@ -36,6 +36,7 @@ impl Drop for HypicRecordGuard<'_> {
         self.abort();
     }
 }
+use crate::mistral5::sampling::M5DecodeGrammar;
 use crate::mistral5::session_decode::DecodeSlotResult;
 use crate::mistral5::vision::M5MultimodalPrompt;
 use crate::mistral5::{Mistral5DecodeStats, Mistral5SampleParams};
@@ -121,6 +122,37 @@ impl Mistral5SessionManager {
         mm: Option<M5MultimodalPrompt<'_>>,
         max_tokens: usize,
         sample: Mistral5SampleParams,
+        on_token: F,
+        is_cancelled: C,
+        should_yield: Y,
+    ) -> Result<M5YieldableOutcome, ModelError>
+    where
+        F: FnMut(u32) -> bool,
+        C: Fn() -> bool,
+        Y: Fn() -> bool,
+    {
+        self.generate_session_yieldable_with_grammar(
+            prompt_tokens,
+            mm,
+            max_tokens,
+            sample,
+            None,
+            on_token,
+            is_cancelled,
+            should_yield,
+        )
+    }
+
+    /// Same as [`Self::generate_session_yieldable`] with an optional lazy post-trigger grammar
+    /// (`tool_choice: "auto"` strict tool-call protection, Issue #88).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_session_yieldable_with_grammar<F, C, Y>(
+        &self,
+        prompt_tokens: &[u32],
+        mm: Option<M5MultimodalPrompt<'_>>,
+        max_tokens: usize,
+        sample: Mistral5SampleParams,
+        lazy_grammar: Option<&mut (dyn M5DecodeGrammar + 'static)>,
         mut on_token: F,
         is_cancelled: C,
         should_yield: Y,
@@ -212,6 +244,7 @@ impl Mistral5SessionManager {
             &pf.logits,
             pf.prefill_ms + report.ssd_hydrate_ms,
             allow_checkpoints,
+            lazy_grammar,
             &mut on_token,
             &should_yield,
         ) {

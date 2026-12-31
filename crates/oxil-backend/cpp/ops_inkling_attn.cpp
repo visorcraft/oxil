@@ -412,7 +412,7 @@ std::unique_ptr<MlxArray> op_inkling_decode_mask(
   const int total = h * s;
   const int grid = ((total + 255) / 256) * 256;
   auto outs = kernel(
-      {mx::contiguous(rel.inner), mx::contiguous(proj.inner), s_arr},
+      {rel.inner, proj.inner, s_arr},
       {mx::Shape{1, h, 1, s}},
       {odt},
       {grid, 1, 1},
@@ -471,12 +471,12 @@ std::unique_ptr<MlxArrayQuad> op_inkling_qkv_post(
   mx::array eps_arr(eps, mx::float32);
   const int vecs = 2 * nh + 2 * nkv;
   auto outs = kernel(
-      {mx::contiguous(q.inner),
-       mx::contiguous(k.inner),
-       mx::contiguous(v.inner),
-       mx::contiguous(r.inner),
-       mx::contiguous(q_scale.inner),
-       mx::contiguous(r_scale.inner),
+      {q.inner,
+       k.inner,
+       v.inner,
+       r.inner,
+       q_scale.inner,
+       r_scale.inner,
        qk_arr,
        rc_arr,
        eps_arr},
@@ -559,11 +559,11 @@ std::unique_ptr<MlxArray> op_inkling_attn_res(
     }
   }
   mx::array eps_arr(eps, mx::float32);
-  std::vector<mx::array> args = {mx::contiguous(b0.inner), mx::contiguous(b1.inner),
-      mx::contiguous(b2.inner), mx::contiguous(b3.inner), mx::contiguous(b4.inner),
-      mx::contiguous(b5.inner), mx::contiguous(b6.inner), mx::contiguous(partial.inner),
-      mx::contiguous(query.inner), eps_arr};
-  if (has_norm) args.push_back(mx::contiguous(norm_weight.inner));
+  std::vector<mx::array> args = {b0.inner, b1.inner,
+      b2.inner, b3.inner, b4.inner,
+      b5.inner, b6.inner, partial.inner,
+      query.inner, eps_arr};
+  if (has_norm) args.push_back(norm_weight.inner);
   const mx::Shape out_shape = has_norm ? mx::Shape{b, l, h} : mx::Shape{b, l, qi, h};
   const mx::Dtype odt = has_norm ? out_dtype_ref.inner.dtype() : mx::float32;
   const int tgr = (((h + 3) / 4 + 31) / 32) * 32;
@@ -620,10 +620,10 @@ std::unique_ptr<MlxArrayPair> op_inkling_cache_append(
   const int vecs = b * h * s_new * (d / 8);
   const int grid = ((vecs + 255) / 256) * 256;
   auto outs = kernel(
-      {mx::contiguous(old_k.inner),
-       mx::contiguous(new_k.inner),
-       mx::contiguous(old_v.inner),
-       mx::contiguous(new_v.inner),
+      {old_k.inner,
+       new_k.inner,
+       old_v.inner,
+       new_v.inner,
        params},
       {mx::Shape{b, h, s_new, d}, mx::Shape{b, h, s_new, d}},
       {t, t},
@@ -664,7 +664,7 @@ std::unique_ptr<MlxArray> op_inkling_mix_gates_n(
   const int rows = l;
   const int tiles = h / 16;
   auto outs = kernel(
-      {mx::contiguous(low.inner), mx::contiguous(fg.inner)},
+      {low.inner, fg.inner},
       {mx::Shape{n, 1, l, 2 * h}},
       {mx::float32},
       {tiles * 128, n, rows},
@@ -714,10 +714,10 @@ std::unique_ptr<MlxArray> op_inkling_mix_out_n(
   mx::Dtype odt = out_dtype_ref.inner.dtype();
   mx::array eps_arr(eps, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(gates.inner),
-       mx::contiguous(mixed.inner),
-       mx::contiguous(messages.inner),
-       mx::contiguous(norms.inner),
+      {gates.inner,
+       mixed.inner,
+       messages.inner,
+       norms.inner,
        eps_arr},
       {mx::Shape{n, 1, l, h}},
       {odt},

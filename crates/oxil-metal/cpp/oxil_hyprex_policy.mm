@@ -166,20 +166,24 @@ void HyprexArena::plan_split_layer(
     std::size_t n_uniq,
     std::uint64_t* out_gpu_addrs,
     std::uint8_t* out_is_hit,
-    HyprexSplitExecPlan& plan_out) {
+    HyprexSplitExecPlan& plan_out,
+    bool is_prefill) {
   if (tiered_layer_idx >= n_tiered_layers_) {
     throw std::runtime_error("oxil-hyprex: tiered_layer_idx out of range");
   }
   plan_out.tiered_layer_idx = tiered_layer_idx;
   plan_out.n_hits = 0u;
   plan_out.n_misses = 0u;
+  plan_out.is_prefill = is_prefill;
   plan_out.bypass_shrank = false;
   plan_out.miss_positions.clear();
   if (n_uniq == 0u) return;
 
-  plan_out.bypass_shrank = maybe_shrink_bypass_on_decode();
+  plan_out.bypass_shrank = !is_prefill && maybe_shrink_bypass_on_decode();
   ++step_id_;
-  maybe_decay_decode_scores();
+  if (!is_prefill) {
+    maybe_decay_decode_scores();
+  }
   plan_out.pinned_step_id = step_id_;
 
   const std::size_t layer_base = std::size_t(tiered_layer_idx) * std::size_t(experts_per_layer_);
@@ -190,13 +194,17 @@ void HyprexArena::plan_split_layer(
       throw std::runtime_error("oxil-hyprex: expert id out of range");
     }
     const std::size_t gidx = layer_base + eid;
-    scores_[gidx] += 1.0f;
-    last_tick_[gidx] = step_id_;
+    if (!is_prefill) {
+      scores_[gidx] += 1.0f;
+      last_tick_[gidx] = step_id_;
+    }
     const std::int32_t slot = expert_to_slot_[gidx];
     if (slot >= 0) {
       const std::uint32_t s_u = static_cast<std::uint32_t>(slot);
       pinned_step_[s_u] = step_id_;
-      record_hit_and_promote(gidx, s_u, step_id_);
+      if (!is_prefill) {
+        record_hit_and_promote(gidx, s_u, step_id_);
+      }
       const std::uint32_t si = s_u / slots_per_slab_;
       const std::uint32_t li = s_u % slots_per_slab_;
       out_gpu_addrs[i] = slabs_[si].gpu_addr + std::uint64_t(li) * slot_stride_;
@@ -221,7 +229,7 @@ bool HyprexArena::load_split_misses(
   if (plan.miss_positions.empty()) return plan.bypass_shrank;
   const bool bypass_changed = load_miss_subset(
       plan.tiered_layer_idx, uniq_eids, plan.miss_positions,
-      /*is_prefill=*/false, plan.pinned_step_id, out_gpu_addrs);
+      plan.is_prefill, plan.pinned_step_id, out_gpu_addrs);
   return plan.bypass_shrank || bypass_changed;
 }
 

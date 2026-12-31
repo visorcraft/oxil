@@ -21,6 +21,7 @@ fn mk_stream(
             max_tokens,
             sample,
             constraint: None,
+            lazy_grammar: None,
             cancel: CancellationToken::new(),
             event_tx,
         },
@@ -50,6 +51,7 @@ fn mk_job(prompt_len: usize) -> M5BatchJob {
         max_tokens: 64,
         sample: Mistral5SampleParams::default(),
         constraint: None,
+        lazy_grammar: None,
         cancel: CancellationToken::new(),
         event_tx,
     }
@@ -98,6 +100,7 @@ fn batch_step_row_cursor_survives_early_eos_removal_without_shifting() {
     ];
     apply_batch_step_outputs(
         &mut active,
+        None,
         &argmax,
         &logits,
         true,

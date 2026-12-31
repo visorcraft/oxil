@@ -12,8 +12,8 @@ use crate::univ::hot_pool::{
     EPHEMERAL_SIDE_MAX_TOKENS, FORK_MIN_SHARED_PREFIX, PROTECTED_HOT_MIN_TOKENS,
     UNIV_MAX_BATCH_STREAMS, UnivBatchSlotGuard, UnivCacheMode, UnivEvictChoice, UnivHotPoolConfig,
     UnivPoolStats, UnivPreparedBatchSlot, UnivRoutePlan, UnivYieldOutcome, decide_univ_route,
-    is_sliding_rewind_safe, longest_common_prefix, metal_err, select_cost_aware_hot_victim,
-    select_univ_eviction_victim,
+    is_sliding_rewind_safe, lock_err, longest_common_prefix, metal_err, seed_from_clock,
+    select_cost_aware_hot_victim, select_univ_eviction_victim,
 };
 use crate::univ::sample::sample_logits;
 use crate::univ::solo::{SoloLoopStop, UnivDecodeState, run_solo_decode_loop};
@@ -68,11 +68,7 @@ impl UnivSessionManager {
             .filter(|s| s.is_sliding && s.sliding_window > 0)
             .map(|s| {
                 let w = s.sliding_window as usize;
-                let req = w.saturating_add(1024);
-                let mut cap = 1024usize;
-                while cap < req {
-                    cap <<= 1;
-                }
+                let cap = w.saturating_add(1024).next_power_of_two().max(1024);
                 (cap, cap.saturating_sub(w))
             })
             .min_by_key(|&(_, margin)| margin);
@@ -185,20 +181,32 @@ impl UnivSessionManager {
             .sum()
     }
 
-    /// Evicts idle pooled slots to free RAM, dropping `parked_side_slot` FIRST and cheaper idle slots before large sessions.
+    /// Evicts idle pooled slots to free RAM, dropping `parked_side_slot` first.
     pub fn evict_idle_for_headroom(&self, need_bytes: u64) {
-        let Ok(mut st) = self.pool.lock() else {
-            return;
-        };
+        self.evict_idle_preserving(need_bytes, 0);
+    }
+
+    /// Reclaims idle slots on admission (`hard = false` keeps 1 hot slot alive for Turn 2 reuse; #109).
+    pub fn evict_idle_slots(&self, hard: bool) {
+        self.evict_idle_preserving(u64::MAX, usize::from(!hard));
+    }
+
+    fn evict_idle_preserving(&self, need_bytes: u64, min_keep_hot: usize) {
+        let Ok(mut st) = self.pool.lock() else { return };
         let (eng, mut freed) = (self.model.engine(), 0u64);
         while freed < need_bytes {
             let meta = slot_meta(&st.hot_slots);
-            let id = match select_univ_eviction_victim(st.parked_side_slot.is_some(), &meta, None) {
+            let choice = select_univ_eviction_victim(
+                st.parked_side_slot.is_some(),
+                &meta,
+                None,
+                min_keep_hot,
+            );
+            let Some(sid) = (match choice {
                 Some(UnivEvictChoice::ParkedSide) => st.parked_side_slot.take(),
-                Some(UnivEvictChoice::HotSlot(idx)) => Some(st.hot_slots.remove(idx).slot_id),
+                Some(UnivEvictChoice::HotSlot(i)) => Some(st.hot_slots.remove(i).slot_id),
                 None => None,
-            };
-            let Some(sid) = id else {
+            }) else {
                 break;
             };
             freed = freed.saturating_add(eng.slot_mem_bytes(sid).unwrap_or(0));
@@ -785,14 +793,4 @@ fn slot_meta(slots: &[UnivHotSlot]) -> Vec<(u32, usize, u64)> {
         .iter()
         .map(|s| (s.slot_id, s.tokens.len(), s.last_used_tick))
         .collect()
-}
-
-fn lock_err() -> ModelError {
-    ModelError::InvalidShape("Universal HotSessionPool lock poisoned".into())
-}
-
-fn seed_from_clock() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(42, |d| d.as_secs() ^ u64::from(d.subsec_nanos()))
 }

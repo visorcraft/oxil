@@ -264,7 +264,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v026r1_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v0313r1_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -281,6 +281,18 @@ void OxilContext::init_binary_archive() {
     if (fname != cur_name && fname.starts_with("oxil_metal_") && fname.ends_with(".metallib")) {
       std::error_code rm_ec;
       std::filesystem::remove(entry.path(), rm_ec);
+    }
+  }
+
+  // Hard 64 MiB cap on the persistent Metal binary archive: Apple's MTLBinaryArchive appends
+  // pipelines without compaction and deserializes the entire file into permanent CPU `Malloc Large`
+  // RAM at startup (up to 3.7 GiB if allowed to grow to 1+ GiB across builds). Reset cleanly if oversized.
+  constexpr std::uint64_t kMaxBinaryArchiveBytes = 64ULL << 20;
+  if (std::filesystem::is_regular_file(archive_path_, ec)) {
+    std::error_code sz_ec;
+    const std::uint64_t sz = std::filesystem::file_size(archive_path_, sz_ec);
+    if (!sz_ec && sz > kMaxBinaryArchiveBytes) {
+      std::filesystem::remove(archive_path_, sz_ec);
     }
   }
 

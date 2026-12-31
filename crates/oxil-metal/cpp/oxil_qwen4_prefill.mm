@@ -146,7 +146,7 @@ void attach_q4_prefill_residency(
   if (rt.kick_m4) rt.kick_m4->collect_internal_buffers(stable);
   if (rt.body_m4) rt.body_m4->collect_internal_buffers(stable);
   if (rt.commit_m4) rt.commit_m4->collect_internal_buffers(stable);
-  if (rt.taps_m4) rt.taps_m4->collect_internal_buffers(stable);
+  if (rt.taps_m4) rt.taps_m4->collect_internal_buffers(stable); if (rt.hyprex_aux_m4) rt.hyprex_aux_m4->collect_internal_buffers(stable);
   for (const auto& lc : caches) {
     push_raw(stable, lc.gdn_state_buf); push_raw(stable, lc.gdn_conv_buf); push_raw(stable, lc.ple_conv_buf);
     push_raw(stable, lc.k_main_buf);    push_raw(stable, lc.k_sc_buf);     push_raw(stable, lc.v_main_buf);

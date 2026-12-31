@@ -151,6 +151,11 @@ pub async fn serve_universal(
         load_secs = format!("{load_secs:.2}"),
         "Universal Direct Metal 4 model loaded (zero libmlx, continuous batching enabled)"
     );
+    if kv_tq4 && kv_mode == "q4_asym" {
+        info!(
+            "Universal engine maps --kv-quant tq4 to per-group 4-bit asymmetric KV (q4_asym); set OXIL_UNIV_KV_MODE=tq4|bf16 to override"
+        );
+    }
 
     let state = Arc::new(UniversalAppState {
         model_id,
@@ -319,9 +324,7 @@ fn admit_univ_request(state: &UniversalAppState) -> Result<(), ApiError> {
         &state.memory_guard,
         state.batch.stats().active_requests,
         |hard| {
-            state
-                .sessions
-                .evict_idle_for_headroom(if hard { u64::MAX } else { 1 });
+            state.sessions.evict_idle_slots(hard);
         },
     )
     .map_err(ApiError)

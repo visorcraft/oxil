@@ -6,8 +6,9 @@ use std::time::Instant;
 use crate::ModelError;
 use crate::mistral5::hot_pool::{M5HotSlot, Mistral5SessionManager, metal_err};
 use crate::mistral5::{
-    M5AdaptiveMtp, M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams, SplitMix64,
-    m5_gpu_row_desc, m5_gpu_sample_enabled, sample_from_logits, verify_sampled_draft,
+    M5AdaptiveMtp, M5DecodeGrammar, M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams,
+    SplitMix64, filter_m5_grammar_token, m5_gpu_row_desc, m5_gpu_sample_enabled,
+    sample_from_logits, verify_sampled_draft,
 };
 use crate::qwen4::prompt_lookup::SuffixLookup;
 
@@ -69,6 +70,7 @@ impl Mistral5SessionManager {
         first_logits: &[f32],
         total_prefill_ms: f64,
         allow_checkpoints: bool,
+        mut lazy_grammar: Option<&mut (dyn M5DecodeGrammar + 'static)>,
         on_token: &mut F,
         should_yield: &Y,
     ) -> Result<DecodeSlotResult, ModelError>
@@ -112,6 +114,10 @@ impl Mistral5SessionManager {
             first_argmax
         };
         cur_tok = think_guard.filter_and_observe(cur_tok, 0);
+        let tok = &self.model.tokenizer;
+        if let Some(g) = lazy_grammar.as_deref_mut() {
+            g.observe_unconstrained(tok, cur_tok);
+        }
 
         let t_dec = Instant::now();
         generated.push(cur_tok);
@@ -145,8 +151,16 @@ impl Mistral5SessionManager {
                 Vec::new()
             };
             while generated.len() < max_tokens {
+                let g_active = lazy_grammar
+                    .as_deref()
+                    .is_some_and(M5DecodeGrammar::is_active);
+                let step_need_logits = need_logits || g_active;
+                let step_gpu_sample = gpu_sample && !g_active;
+                if step_need_logits && !step_gpu_sample && logits_buf.len() < v {
+                    logits_buf.resize(v, 0.0);
+                }
                 let t_step = Instant::now();
-                let raw_tok = if gpu_sample {
+                let raw_tok = if step_gpu_sample {
                     let row = m5_gpu_row_desc(sample, &mut rng, None);
                     let out = eng
                         .forward_sampled(&[cur_tok], false, false, &[row])
@@ -156,19 +170,19 @@ impl Mistral5SessionManager {
                     let out = eng
                         .forward(
                             &[cur_tok],
-                            need_logits,
+                            step_need_logits,
                             false,
                             false,
                             false,
-                            if need_logits {
-                                &mut logits_buf
+                            if step_need_logits {
+                                &mut logits_buf[..v]
                             } else {
                                 &mut []
                             },
                         )
                         .map_err(metal_err)?;
                     if need_logits {
-                        sample_from_logits(&logits_buf, sample, &mut rng)
+                        sample_from_logits(&logits_buf[..v], sample, &mut rng)
                     } else {
                         out.argmax_tokens.first().copied().unwrap_or(eos)
                     }
@@ -184,7 +198,18 @@ impl Mistral5SessionManager {
                 stats.verify_ms += t_step.elapsed().as_secs_f64() * 1000.0;
                 stats.verify_steps += 1;
 
-                let next_tok = think_guard.filter_and_observe(raw_tok, generated.len());
+                let guarded = think_guard.filter_and_observe(raw_tok, generated.len());
+                let next_tok = filter_m5_grammar_token(
+                    lazy_grammar.as_deref_mut(),
+                    tok,
+                    guarded,
+                    (step_need_logits && !step_gpu_sample)
+                        .then(|| logits_buf.get(..v))
+                        .flatten(),
+                    sample,
+                    &mut rng,
+                    max_tokens.saturating_sub(generated.len()),
+                );
                 generated.push(next_tok);
                 stats.completion_tokens = generated.len();
                 if next_tok == eos || !on_token(next_tok) {
@@ -252,9 +277,17 @@ impl Mistral5SessionManager {
                 prefetched_is_sam = true;
                 prev_commit_ms = 0.0;
             }
+            let g_active = lazy_grammar
+                .as_deref()
+                .is_some_and(M5DecodeGrammar::is_active);
+            let step_need_logits = need_logits || g_active;
+            let step_gpu_sample = gpu_sample && !g_active;
+            if step_need_logits && !step_gpu_sample && verify_logits.len() < 4 * v {
+                verify_logits.resize(4 * v, 0.0);
+            }
             if d == 0 && prefetched_drafts.is_none() {
                 let t_vf = Instant::now();
-                let raw_tok = if gpu_sample {
+                let raw_tok = if step_gpu_sample {
                     let row = m5_gpu_row_desc(sample, &mut rng, None);
                     let out = eng
                         .forward_sampled(&[cur_tok], false, true, &[row])
@@ -264,11 +297,11 @@ impl Mistral5SessionManager {
                     let step = eng
                         .forward(
                             &[cur_tok],
-                            need_logits,
+                            step_need_logits,
                             false,
                             false,
                             true,
-                            if need_logits {
+                            if step_need_logits {
                                 &mut verify_logits[..v]
                             } else {
                                 &mut []
@@ -297,7 +330,18 @@ impl Mistral5SessionManager {
                 }
                 prev_commit_ms = 0.0;
 
-                let next_tok = think_guard.filter_and_observe(raw_tok, generated.len());
+                let guarded = think_guard.filter_and_observe(raw_tok, generated.len());
+                let next_tok = filter_m5_grammar_token(
+                    lazy_grammar.as_deref_mut(),
+                    tok,
+                    guarded,
+                    (step_need_logits && !step_gpu_sample)
+                        .then(|| verify_logits.get(..v))
+                        .flatten(),
+                    sample,
+                    &mut rng,
+                    max_tokens.saturating_sub(generated.len()),
+                );
                 generated.push(next_tok);
                 stats.completion_tokens = generated.len();
                 if let Some(ref mut s) = sam {
@@ -349,7 +393,7 @@ impl Mistral5SessionManager {
             let l_len = verify_buf.len();
 
             let t_vf = Instant::now();
-            let (gpu_eval, cpu_argmax) = if gpu_sample {
+            let (gpu_eval, cpu_argmax) = if step_gpu_sample {
                 sample_rows.clear();
                 for &cand in &drafts {
                     sample_rows.push(m5_gpu_row_desc(sample, &mut rng, Some(cand)));
@@ -364,10 +408,10 @@ impl Mistral5SessionManager {
                     .forward(
                         &verify_buf,
                         false,
-                        need_logits,
+                        step_need_logits,
                         true,
                         false,
-                        if need_logits {
+                        if step_need_logits {
                             &mut verify_logits[..l_len * v]
                         } else {
                             &mut []
@@ -384,6 +428,7 @@ impl Mistral5SessionManager {
             let mut stopped = false;
             let mut next_tok = eos;
             let mut matched_all = true;
+            let mut lazy_triggered_tok: Option<u32> = None;
 
             for (i, &cand) in drafts.iter().enumerate() {
                 if let Some(close_tok) = think_guard.force_close_if_needed(cand, generated.len()) {
@@ -391,73 +436,110 @@ impl Mistral5SessionManager {
                     matched_all = false;
                     break;
                 }
-                if let Some(ref eval) = gpu_eval {
-                    if eval.accepted.get(i).copied().unwrap_or(0) != 0 {
-                        stats.draft_accepted += 1;
-                        accepted_in_verify += 1;
-                        think_guard.observe(cand);
-                        generated.push(cand);
-                        if cand == eos || !on_token(cand) || generated.len() >= max_tokens {
-                            stopped = true;
-                            matched_all = false;
-                            break;
-                        }
-                        if cand == think_close && allow_checkpoints && !captured_think_close_cp {
-                            next_tok = eval.tokens.get(i + 1).copied().unwrap_or(eos);
-                            matched_all = false;
-                            break;
-                        }
-                    } else {
-                        next_tok = eval.tokens.get(i).copied().unwrap_or(eos);
+                if g_active {
+                    let row = &verify_logits[i * v..(i + 1) * v];
+                    let rem_now = max_tokens.saturating_sub(generated.len());
+                    if !lazy_grammar
+                        .as_deref()
+                        .is_none_or(|g| g.accepts_token(tok, cand))
+                    {
+                        next_tok = lazy_grammar.as_deref_mut().map_or(eos, |g| {
+                            g.select_next_token(tok, row, sample, &mut rng, rem_now)
+                        });
                         matched_all = false;
                         break;
                     }
-                } else if need_logits {
-                    let row = &verify_logits[i * v..(i + 1) * v];
-                    match verify_sampled_draft(row, cand, sample, &mut rng) {
+                    let ver_res = if need_logits {
+                        verify_sampled_draft(row, cand, sample, &mut rng)
+                    } else {
+                        let tgt = cpu_argmax.get(i).copied().unwrap_or(eos);
+                        if tgt == cand { Ok(()) } else { Err(tgt) }
+                    };
+                    match ver_res {
                         Ok(()) => {
                             stats.draft_accepted += 1;
                             accepted_in_verify += 1;
                             think_guard.observe(cand);
+                            if let Some(g) = lazy_grammar.as_deref_mut() {
+                                g.advance_active(tok, cand);
+                            }
                             generated.push(cand);
                             if cand == eos || !on_token(cand) || generated.len() >= max_tokens {
                                 stopped = true;
                                 matched_all = false;
                                 break;
                             }
-                            if cand == think_close && allow_checkpoints && !captured_think_close_cp
-                            {
-                                let next_row = &verify_logits[(i + 1) * v..(i + 2) * v];
-                                next_tok = sample_from_logits(next_row, sample, &mut rng);
-                                matched_all = false;
-                                break;
-                            }
                         }
                         Err(correction) => {
-                            next_tok = correction;
+                            next_tok = filter_m5_grammar_token(
+                                lazy_grammar.as_deref_mut(),
+                                tok,
+                                correction,
+                                Some(row),
+                                sample,
+                                &mut rng,
+                                rem_now,
+                            );
                             matched_all = false;
                             break;
                         }
                     }
+                    continue;
+                }
+                let draft_ok = if let Some(ref eval) = gpu_eval {
+                    if eval.accepted.get(i).copied().unwrap_or(0) != 0 {
+                        Ok(eval.tokens.get(i + 1).copied().unwrap_or(eos))
+                    } else {
+                        Err(eval.tokens.get(i).copied().unwrap_or(eos))
+                    }
+                } else if need_logits {
+                    let row = &verify_logits[i * v..(i + 1) * v];
+                    match verify_sampled_draft(row, cand, sample, &mut rng) {
+                        Ok(()) => Ok(sample_from_logits(
+                            &verify_logits[(i + 1) * v..(i + 2) * v],
+                            sample,
+                            &mut rng,
+                        )),
+                        Err(correction) => Err(correction),
+                    }
                 } else {
                     let tgt = cpu_argmax.get(i).copied().unwrap_or(eos);
                     if tgt == cand {
+                        Ok(cpu_argmax.get(i + 1).copied().unwrap_or(eos))
+                    } else {
+                        Err(tgt)
+                    }
+                };
+                match draft_ok {
+                    Ok(after_think_tok) => {
                         stats.draft_accepted += 1;
-                        accepted_in_verify += 1;
                         think_guard.observe(cand);
                         generated.push(cand);
                         if cand == eos || !on_token(cand) || generated.len() >= max_tokens {
+                            accepted_in_verify += 1;
                             stopped = true;
                             matched_all = false;
                             break;
                         }
+                        if let Some(g) = lazy_grammar.as_deref_mut() {
+                            g.observe_unconstrained(tok, cand);
+                            if g.is_active() {
+                                // Commit everything strictly before `cand`, keep `cand` as
+                                // `cur_tok` so the next step runs with CPU logits & strict mask.
+                                lazy_triggered_tok = Some(cand);
+                                matched_all = false;
+                                break;
+                            }
+                        }
+                        accepted_in_verify += 1;
                         if cand == think_close && allow_checkpoints && !captured_think_close_cp {
-                            next_tok = cpu_argmax.get(i + 1).copied().unwrap_or(eos);
+                            next_tok = after_think_tok;
                             matched_all = false;
                             break;
                         }
-                    } else {
-                        next_tok = tgt;
+                    }
+                    Err(correction) => {
+                        next_tok = correction;
                         matched_all = false;
                         break;
                     }
@@ -466,7 +548,7 @@ impl Mistral5SessionManager {
 
             if matched_all {
                 let last_idx = drafts.len();
-                next_tok = if let Some(ref eval) = gpu_eval {
+                let raw_last = if let Some(ref eval) = gpu_eval {
                     eval.tokens.get(last_idx).copied().unwrap_or(eos)
                 } else if need_logits {
                     let row = &verify_logits[last_idx * v..(last_idx + 1) * v];
@@ -474,9 +556,27 @@ impl Mistral5SessionManager {
                 } else {
                     cpu_argmax.get(last_idx).copied().unwrap_or(eos)
                 };
+                next_tok = if g_active {
+                    let row = &verify_logits[last_idx * v..(last_idx + 1) * v];
+                    filter_m5_grammar_token(
+                        lazy_grammar.as_deref_mut(),
+                        tok,
+                        raw_last,
+                        Some(row),
+                        sample,
+                        &mut rng,
+                        max_tokens.saturating_sub(generated.len()),
+                    )
+                } else {
+                    raw_last
+                };
             }
 
-            let accepted_drafts = accepted_in_verify.saturating_sub(1);
+            let accepted_drafts = if lazy_triggered_tok.is_some() {
+                accepted_in_verify
+            } else {
+                accepted_in_verify.saturating_sub(1)
+            };
             if used_sam {
                 if let Some(ref mut s) = sam {
                     s.observe_outcome_short(accepted_drafts, drafts.len(), need_logits);
@@ -495,9 +595,33 @@ impl Mistral5SessionManager {
             let just_committed_think_close = committed_slice.last() == Some(&think_close);
             slot.tokens.extend_from_slice(committed_slice);
             if let Some(ref mut s) = sam {
-                for &tok in &committed_slice[1..] {
-                    s.extend(tok);
+                for &t_id in &committed_slice[1..] {
+                    s.extend(t_id);
                 }
+            }
+            if let Some(trig_tok) = lazy_triggered_tok {
+                let t_cm = Instant::now();
+                eng.commit_spec(committed_slice).map_err(metal_err)?;
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+                if let Some(ref mut s) = sam {
+                    s.extend(trig_tok);
+                }
+                stats.completion_tokens = generated.len();
+                prefetched_drafts = None;
+                prefetched_is_sam = false;
+                prev_commit_ms = 0.0;
+                cur_tok = trig_tok;
+                if should_yield() {
+                    stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(DecodeSlotResult::Yielded {
+                        next_input_token: cur_tok,
+                        rng,
+                        think_guard,
+                        generated_count: generated.len(),
+                        stats,
+                    });
+                }
+                continue;
             }
             if stopped {
                 let t_cm = Instant::now();
@@ -515,6 +639,9 @@ impl Mistral5SessionManager {
             }
 
             next_tok = think_guard.filter_and_observe(next_tok, generated.len());
+            if !g_active && let Some(g) = lazy_grammar.as_deref_mut() {
+                g.observe_unconstrained(tok, next_tok);
+            }
             generated.push(next_tok);
             stats.completion_tokens = generated.len();
             if let Some(ref mut s) = sam {

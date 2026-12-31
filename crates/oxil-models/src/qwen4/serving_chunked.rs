@@ -695,9 +695,10 @@ impl ChunkedPrefillDriver {
                                 store.evict_pure_ram_to_budget(pure_ram_hypic_cap_bytes(ws_bytes));
                         }
                     }
-                    if tight_ws || step_cap <= 1_024 {
-                        backend.clear_cache();
-                    }
+                    crate::qwen4::hypic_ops::clear_mlx_cache_if_ram_tight(
+                        backend,
+                        tight_ws || step_cap <= 1_024,
+                    );
                     chunk_idx += 1;
                     sub_offset = 0;
                     sub_idx = 0;

@@ -293,6 +293,11 @@ impl Qwen4MoeModel {
                     df.tap_mode(),
                 )?;
                 (h, taps)
+            } else if mtp_ctx.is_some() {
+                (
+                    self.forward_hidden_all_rows(backend, sub_toks, cache)?,
+                    None,
+                )
             } else {
                 let (h, _) = self.forward_hidden(backend, sub_toks, cache, 0)?;
                 (h, None)

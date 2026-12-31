@@ -12,6 +12,7 @@ mod emitter;
 mod grammar;
 mod grammar_lex;
 mod grammar_m5;
+mod grammar_m5_lazy;
 mod grammar_schema;
 mod grammar_schema_mask;
 #[cfg(test)]
@@ -39,6 +40,7 @@ mod worker;
 
 pub use grammar::validate_constraint;
 pub use grammar_m5::Mistral5ConstrainedDecoder;
+pub use grammar_m5_lazy::{Mistral5LazyToolDecoder, m5_lazy_tool_grammar_enabled};
 pub use grammar_types::{StructuredOutputConstraint, ToolConstraintSpec};
 pub use memory::{
     MemoryGuard, MemoryGuardConfig, MemoryPressureLevel, current_disk_read_bytes,

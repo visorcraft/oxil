@@ -18,7 +18,9 @@ use crate::qwen4::dflash_config::{DFlashKvRing, DFlashKvSnap};
 use crate::qwen4::hot_mtp::{HotMtpSnap, HotMtpState};
 use crate::qwen4::hot_snap::HotSessionSnapshot;
 use crate::qwen4::hypic_gdn_stream::RecordProfiler;
-use crate::qwen4::hypic_ops::{HypicPrefillReport, empty_report, pure_ram_hypic_cap_bytes};
+use crate::qwen4::hypic_ops::{
+    HypicPrefillReport, clear_mlx_cache_if_ram_tight, empty_report, pure_ram_hypic_cap_bytes,
+};
 use crate::qwen4::hypic_probe::extract_ple_state;
 use crate::qwen4::hypic_stream::StreamRecordOpts;
 use crate::qwen4::mtp::{MtpDraftModel, to_i32};
@@ -194,6 +196,7 @@ impl Qwen4MoeModel {
         let mut mid_checkpoints: Vec<ServingMidCheckpoint> = Vec::new();
         let prefill_t0 = Instant::now();
         let mut last_progress_log = prefill_t0;
+        let mut last_progress_recomp = 0usize;
         let log_progress = planned_tokens.saturating_sub(reused_tokens) >= 8_192;
 
         for idx in prefix_end..chunks.len() {
@@ -248,8 +251,14 @@ impl Qwen4MoeModel {
                 && last_progress_log.elapsed().as_secs_f64() >= 5.0
             {
                 let dt = prefill_t0.elapsed().as_secs_f64().max(1e-3);
+                let win_dt = last_progress_log.elapsed().as_secs_f64().max(1e-3);
+                let win_toks = report
+                    .recomputed_tokens
+                    .saturating_sub(last_progress_recomp);
                 #[allow(clippy::cast_precision_loss)]
                 let tok_s = report.recomputed_tokens as f64 / dt;
+                #[allow(clippy::cast_precision_loss)]
+                let win_rate = win_toks as f64 / win_dt;
                 #[allow(clippy::cast_precision_loss)]
                 let pct = (running_tokens as f64 * 100.0) / (planned_tokens.max(1) as f64);
                 #[allow(clippy::cast_precision_loss)]
@@ -258,10 +267,12 @@ impl Qwen4MoeModel {
                 } else {
                     0.0
                 };
+                let step = self.live_prefill_step_tokens(backend);
                 eprintln!(
-                    "[oxil-q4] prefill progress done={running_tokens} total={planned_tokens} pct={pct:.1}% tok_s={tok_s:.1} eta_s={eta_s:.1}"
+                    "[oxil-q4] prefill progress done={running_tokens} total={planned_tokens} pct={pct:.1}% tok_s={tok_s:.1} win_tok_s={win_rate:.1} step={step} eta_s={eta_s:.1}"
                 );
                 last_progress_log = Instant::now();
+                last_progress_recomp = report.recomputed_tokens;
             }
 
             if should_cache {
@@ -314,9 +325,7 @@ impl Qwen4MoeModel {
                     dflash_snap: dflash_ring.as_ref().map(DFlashKvRing::snapshot),
                 });
             }
-            if tight_ws {
-                backend.clear_cache();
-            }
+            clear_mlx_cache_if_ram_tight(backend, tight_ws);
             if !is_last {
                 on_chunk_done(store)?;
             }

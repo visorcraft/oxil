@@ -46,11 +46,14 @@ struct InklingAttnDesc {
   std::uint32_t rel_extent = 0;
   std::uint32_t window = 0;
   std::uint32_t sliding = 0;
+  std::uint32_t ring = 0;
+  std::uint32_t ring_start = 0;
   float qk_clip = 0.0f;
   float r_clip = 0.0f;
   float eps = 0.0f;
   float scale = 0.0f;
   float tau = 1.0f;
+  std::uint32_t reuse_cache = 0;
 };
 
 // Executes fused Inkling QKV preparation + cache append + relative-bias attention + output gate

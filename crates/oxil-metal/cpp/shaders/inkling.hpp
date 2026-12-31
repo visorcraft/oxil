@@ -68,6 +68,8 @@ struct InklingAttnParams {
   uint splits;
   uint gqa;
   uint sliding;
+  uint ring_start;
+  uint ring;
   float scale;
 };
 
@@ -270,13 +272,21 @@ kernel void inkling_attn_fused_head(
   float z = 0.0f;
   if (begin < end) {
     for (uint j = begin; j < end; ++j) {
-      const size_t kidx = (size_t(kvh) * size_t(p.s_len) + size_t(j)) * size_t(vecs) + lane;
+      uint phys = j;
+      if (p.ring != 0u) {
+        uint start = p.ring_start + 1u;
+        if (start >= p.s_len) start -= p.s_len;
+        phys = start + j;
+        if (phys >= p.s_len) phys -= p.s_len;
+      }
+      const size_t kidx = (size_t(kvh) * size_t(p.s_len) + size_t(phys)) * size_t(vecs) + lane;
       float kv[4];
       ink_unpack4(keys2[kidx], kv);
       float dacc = 0.0f;
       for (uint i = 0u; i < 4u; ++i) dacc = fma(qv[i], kv[i], dacc);
       const uint dist = p.s_len - 1u - j;
-      const float bv = (dist < p.rel_extent) ? ink_bf_ld(bias[h * p.rel_extent + dist]) : 0.0f;
+      float bv = 0.0f;
+      if (dist < p.rel_extent) bv = ink_bf_ld(bias[h * p.rel_extent + dist]);
       const float score = simd_sum(dacc) * p.scale + bv;
       const float nm = max(m, score);
       const float os = metal::fast::exp(m - nm);

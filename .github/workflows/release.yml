@@ -53,6 +53,7 @@ jobs:
         run: |
           cargo build --release --bin oxil --bin oxil-server
           swiftc -O -framework AppKit -framework QuartzCore \
+            -framework CoreML -framework AVFoundation -framework Accelerate -framework Carbon \
             tools/oxil-notch/*.swift \
             -o target/release/oxil-notch
 

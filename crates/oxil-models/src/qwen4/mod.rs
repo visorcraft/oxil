@@ -508,6 +508,8 @@ impl Qwen4MoeModel {
     }
 
     /// Runs embedding and all 40 decoder layers without projecting `lm_head`, updating `cache`.
+    ///
+    /// Only the final row is guaranteed: Direct Metal prefill returns `[1, 1, HC*H]`.
     pub fn forward_hidden(
         &self,
         backend: &MlxBackend,

@@ -10,7 +10,8 @@
 use std::time::Instant;
 
 use oxil_models::{
-    M5AdaptiveMtp, M5SlotCheckpoint, Mistral5BatchSlotGuard, Mistral5Model, ModelError,
+    M5AdaptiveMtp, M5DecodeGrammar, M5SlotCheckpoint, Mistral5BatchSlotGuard, Mistral5Model,
+    ModelError, TekkenTokenizer, filter_m5_grammar_token,
 };
 
 use crate::mistral5_batch::{ActiveBatchStream, M5StreamEvent, finish_active_stream};
@@ -85,6 +86,7 @@ struct RowVerifyOutcome {
 
 fn verify_row_tokens<S>(
     st: &mut ActiveBatchStream<S>,
+    tok: Option<&TekkenTokenizer>,
     drafts: &[u32],
     row_argmax: &[u32],
     row_logits: Option<&[f32]>,
@@ -92,12 +94,19 @@ fn verify_row_tokens<S>(
     eos: u32,
 ) -> RowVerifyOutcome {
     let is_sampled = st.job.sample.temperature > 0.0;
+    let g_active = tok.is_some()
+        && st
+            .job
+            .lazy_grammar
+            .as_deref()
+            .is_some_and(M5DecodeGrammar::is_active);
     let mut accepted_in_verify = 1usize;
     let mut accepted_drafts = 0usize;
     let mut emitted = Vec::with_capacity(drafts.len() + 1);
     let mut stopped = false;
     let mut next_tok = eos;
     let mut matched_all = true;
+    let mut lazy_triggered_mid = false;
     let mut gen_count = st.generated_count;
 
     for (i, &cand) in drafts.iter().enumerate() {
@@ -106,11 +115,26 @@ fn verify_row_tokens<S>(
             matched_all = false;
             break;
         }
-        let accepted = if is_sampled
-            && let Some(lg_all) = row_logits
-            && let Some(row) = lg_all.get(i * vocab..(i + 1) * vocab)
+        let row = row_logits.and_then(|lg| lg.get(i * vocab..(i + 1) * vocab));
+        if g_active
+            && let Some(t) = tok
+            && !st
+                .job
+                .lazy_grammar
+                .as_deref()
+                .is_none_or(|g| g.accepts_token(t, cand))
         {
-            match Mistral5Model::verify_batch_sampled_draft(row, cand, st.job.sample, &mut st.rng) {
+            let rem = st.job.max_tokens.saturating_sub(gen_count);
+            next_tok = if let (Some(g), Some(r)) = (st.job.lazy_grammar.as_deref_mut(), row) {
+                g.select_next_token(t, r, st.job.sample, &mut st.rng, rem)
+            } else {
+                eos
+            };
+            matched_all = false;
+            break;
+        }
+        let accepted = if is_sampled && let Some(r) = row {
+            match Mistral5Model::verify_batch_sampled_draft(r, cand, st.job.sample, &mut st.rng) {
                 Ok(()) => Ok(()),
                 Err(corr) => Err(corr),
             }
@@ -122,18 +146,48 @@ fn verify_row_tokens<S>(
         match accepted {
             Ok(()) => {
                 accepted_drafts += 1;
-                accepted_in_verify += 1;
                 st.think_guard.observe(cand);
                 emitted.push(cand);
                 gen_count += 1;
                 if cand == eos || gen_count >= st.job.max_tokens {
+                    accepted_in_verify += 1;
                     stopped = true;
                     matched_all = false;
                     break;
                 }
+                if let Some(t) = tok
+                    && let Some(g) = st.job.lazy_grammar.as_deref_mut()
+                {
+                    if g_active {
+                        g.advance_active(t, cand);
+                    } else {
+                        g.observe_unconstrained(t, cand);
+                        if g.is_active() {
+                            // Commit strictly before `cand` and feed `cand` on next step with CPU logits.
+                            next_tok = cand;
+                            lazy_triggered_mid = true;
+                            matched_all = false;
+                            break;
+                        }
+                    }
+                }
+                accepted_in_verify += 1;
             }
             Err(corr) => {
-                next_tok = corr;
+                let rem = st.job.max_tokens.saturating_sub(gen_count);
+                next_tok = if g_active && let Some(t) = tok {
+                    filter_m5_grammar_token(
+                        st.job.lazy_grammar.as_deref_mut(),
+                        t,
+                        corr,
+                        row,
+                        st.job.sample,
+                        &mut st.rng,
+                        rem,
+                    )
+                } else {
+                    corr
+                };
                 matched_all = false;
                 break;
             }
@@ -142,24 +196,41 @@ fn verify_row_tokens<S>(
 
     if matched_all {
         let last_i = drafts.len();
-        let raw_next = if is_sampled
-            && let Some(lg_all) = row_logits
-            && let Some(row) = lg_all.get(last_i * vocab..(last_i + 1) * vocab)
-        {
+        let last_row = row_logits.and_then(|lg| lg.get(last_i * vocab..(last_i + 1) * vocab));
+        let raw_next = if is_sampled && let Some(r) = last_row {
             Mistral5Model::sample_batch_row(
                 row_argmax.get(last_i).copied().unwrap_or(eos),
-                Some(row),
+                Some(r),
                 st.job.sample,
                 &mut st.rng,
             )
         } else {
             row_argmax.get(last_i).copied().unwrap_or(eos)
         };
-        next_tok = raw_next;
+        next_tok = if g_active && let Some(t) = tok {
+            let rem = st.job.max_tokens.saturating_sub(gen_count);
+            filter_m5_grammar_token(
+                st.job.lazy_grammar.as_deref_mut(),
+                t,
+                raw_next,
+                last_row,
+                st.job.sample,
+                &mut st.rng,
+                rem,
+            )
+        } else {
+            raw_next
+        };
     }
 
-    if !stopped {
+    if !stopped && !lazy_triggered_mid {
         next_tok = st.think_guard.filter_and_observe(next_tok, gen_count);
+        if !g_active
+            && let Some(t) = tok
+            && let Some(g) = st.job.lazy_grammar.as_deref_mut()
+        {
+            g.observe_unconstrained(t, next_tok);
+        }
         emitted.push(next_tok);
         gen_count += 1;
         if next_tok == eos || gen_count >= st.job.max_tokens {
@@ -190,11 +261,17 @@ where
     let st = &mut active[0];
     st.stats.mtp_used = true;
     let is_sampled = st.job.sample.temperature > 0.0;
+    let g_active = st
+        .job
+        .lazy_grammar
+        .as_deref()
+        .is_some_and(M5DecodeGrammar::is_active);
+    let need_logits = is_sampled || g_active;
     let t_vf = Instant::now();
     let argmax = model.slot_forward_l1_sync_mtp(
         st.slot.slot_id(),
         st.next_input_token,
-        is_sampled,
+        need_logits,
         logits_buf,
     )?;
     let l1_ms = t_vf.elapsed().as_secs_f64() * 1000.0;
@@ -208,9 +285,19 @@ where
     } else {
         argmax
     };
-    let next_tok = st
+    let guarded = st
         .think_guard
         .filter_and_observe(raw_next, st.generated_count);
+    let rem = st.job.max_tokens.saturating_sub(st.generated_count);
+    let next_tok = filter_m5_grammar_token(
+        st.job.lazy_grammar.as_deref_mut(),
+        &model.tokenizer,
+        guarded,
+        need_logits.then(|| logits_buf.get(..vocab)).flatten(),
+        st.job.sample,
+        &mut st.rng,
+        rem,
+    );
     st.generated_count += 1;
     st.stats.completion_tokens = st.generated_count;
     let send_ok = st.job.event_tx.send(M5StreamEvent::Token(next_tok)).is_ok();
@@ -292,7 +379,14 @@ where
     }
 
     let verify_len = max_d + 1;
-    let any_sampled = active.iter().any(|st| st.job.sample.temperature > 0.0);
+    let any_need_logits = active.iter().any(|st| {
+        st.job.sample.temperature > 0.0
+            || st
+                .job
+                .lazy_grammar
+                .as_deref()
+                .is_some_and(M5DecodeGrammar::is_active)
+    });
     let slot_ids: Vec<u32> = active.iter().map(|st| st.slot.slot_id()).collect();
     let mut packed_toks = Vec::with_capacity(b * verify_len);
     for (r, st) in active.iter().enumerate() {
@@ -305,13 +399,13 @@ where
 
     let t_vf = Instant::now();
     let argmax_all = if b == 1 {
-        model.slot_forward_spec(slot_ids[0], &packed_toks, any_sampled, logits_buf)?
+        model.slot_forward_spec(slot_ids[0], &packed_toks, any_need_logits, logits_buf)?
     } else {
         model.forward_batch_mtp_step(
             &slot_ids,
             &packed_toks,
             verify_len,
-            any_sampled,
+            any_need_logits,
             logits_buf,
         )?
     };
@@ -323,12 +417,26 @@ where
         let a_slice = argmax_all
             .get(r * verify_len..(r + 1) * verify_len)
             .unwrap_or(&[]);
-        let lg_slice = if any_sampled && st.job.sample.temperature > 0.0 {
+        let row_wants_logits = st.job.sample.temperature > 0.0
+            || st
+                .job
+                .lazy_grammar
+                .as_deref()
+                .is_some_and(M5DecodeGrammar::is_active);
+        let lg_slice = if any_need_logits && row_wants_logits {
             logits_buf.get(r * verify_len * vocab..(r + 1) * verify_len * vocab)
         } else {
             None
         };
-        let mut out = verify_row_tokens(st, &row_drafts[r], a_slice, lg_slice, vocab, eos);
+        let mut out = verify_row_tokens(
+            st,
+            Some(&model.tokenizer),
+            &row_drafts[r],
+            a_slice,
+            lg_slice,
+            vocab,
+            eos,
+        );
         st.stats.verify_steps += 1;
         st.stats.verify_ms += vf_ms;
         st.stats.draft_accepted += out.accepted_drafts;
@@ -435,6 +543,7 @@ mod tests {
                 max_tokens,
                 sample,
                 constraint: None,
+                lazy_grammar: None,
                 cancel: CancellationToken::new(),
                 event_tx,
             },
@@ -455,7 +564,7 @@ mod tests {
         let greedy = Mistral5SampleParams::default();
         // 1. All 3 drafts match -> 4 tokens emitted, accepted_in_verify = 4!
         let mut s_full = mk_dummy_stream(greedy, 16);
-        let out_full = verify_row_tokens(&mut s_full, &[5, 6, 7], &[5, 6, 7, 8], None, 16, 2);
+        let out_full = verify_row_tokens(&mut s_full, None, &[5, 6, 7], &[5, 6, 7, 8], None, 16, 2);
         assert_eq!(out_full.accepted_in_verify, 4);
         assert_eq!(out_full.accepted_drafts, 3);
         assert_eq!(out_full.emitted, vec![5, 6, 7, 8]);
@@ -464,7 +573,7 @@ mod tests {
 
         // 2. Draft 0 matches, draft 1 mismatches -> 2 tokens emitted (5, 9), accepted_in_verify = 2!
         let mut s_part = mk_dummy_stream(greedy, 16);
-        let out_part = verify_row_tokens(&mut s_part, &[5, 6, 7], &[5, 9, 7, 8], None, 16, 2);
+        let out_part = verify_row_tokens(&mut s_part, None, &[5, 6, 7], &[5, 9, 7, 8], None, 16, 2);
         assert_eq!(out_part.accepted_in_verify, 2);
         assert_eq!(out_part.accepted_drafts, 1);
         assert_eq!(out_part.emitted, vec![5, 9]);
@@ -473,7 +582,7 @@ mod tests {
 
         // 3. Remaining budget == 1 (empty drafts, padded verify row) -> emits row 0, stops cleanly!
         let mut s_rem1 = mk_dummy_stream(greedy, 2);
-        let out_rem1 = verify_row_tokens(&mut s_rem1, &[], &[11, 12, 13, 14], None, 16, 2);
+        let out_rem1 = verify_row_tokens(&mut s_rem1, None, &[], &[11, 12, 13, 14], None, 16, 2);
         assert_eq!(out_rem1.accepted_in_verify, 1);
         assert_eq!(out_rem1.accepted_drafts, 0);
         assert_eq!(out_rem1.emitted, vec![11]);
@@ -486,5 +595,123 @@ mod tests {
         assert_eq!(batch_mtp_target_depth(2, 3), 1);
         assert_eq!(batch_mtp_target_depth(1, 2), 2);
         assert_eq!(batch_mtp_target_depth(2, 1), 1);
+    }
+
+    struct StubLazyGrammar {
+        active: bool,
+        trigger_tok: u32,
+        forbidden_tok: u32,
+        replacement_tok: u32,
+    }
+
+    impl M5DecodeGrammar for StubLazyGrammar {
+        fn is_active(&self) -> bool {
+            self.active
+        }
+        fn observe_unconstrained(&mut self, _tok: &TekkenTokenizer, tok_id: u32) {
+            if tok_id == self.trigger_tok {
+                self.active = true;
+            }
+        }
+        fn accepts_token(&self, _tok: &TekkenTokenizer, tok_id: u32) -> bool {
+            tok_id != self.forbidden_tok
+        }
+        fn advance_active(&mut self, _tok: &TekkenTokenizer, _tok_id: u32) {}
+        fn select_next_token(
+            &mut self,
+            _tok: &TekkenTokenizer,
+            _logits: &[f32],
+            _sample: Mistral5SampleParams,
+            _rng: &mut SplitMix64,
+            _rem_tokens: usize,
+        ) -> u32 {
+            self.replacement_tok
+        }
+    }
+
+    fn mini_tekken_for_mtp_test() -> Result<TekkenTokenizer, Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("oxil_m5_batch_mtp_tok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let specials: Vec<serde_json::Value> = (0u32..40u32)
+            .map(|r| serde_json::json!({"rank": r, "token_str": format!("<s{r}>"), "is_control": true}))
+            .collect();
+        let vocab = vec![serde_json::json!({"rank": 0, "token_bytes": "QQ=="})];
+        let cfg = serde_json::json!({
+            "config": {
+                "pattern": ".",
+                "num_vocab_tokens": 41,
+                "default_vocab_size": 41,
+                "default_num_special_tokens": 40,
+                "version": "v15",
+            },
+            "special_tokens": specials,
+            "vocab": vocab,
+        });
+        std::fs::write(dir.join("tekken.json"), serde_json::to_vec(&cfg)?)?;
+        let tok = TekkenTokenizer::load(&dir)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(tok)
+    }
+
+    #[test]
+    fn verify_row_enforces_lazy_grammar_and_mid_draft_trigger()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let greedy = Mistral5SampleParams::default();
+        let tok = mini_tekken_for_mtp_test()?;
+
+        // 1. Mid-draft `[TOOL_CALLS]` trigger (tok 7): commits strictly before tok 7 so tok 7 is
+        //    re-fed with CPU logits enabled on the next verify step (zero KV corruption).
+        let mut s_trig = mk_dummy_stream(greedy, 16);
+        s_trig.job.lazy_grammar = Some(Box::new(StubLazyGrammar {
+            active: false,
+            trigger_tok: 7,
+            forbidden_tok: 99,
+            replacement_tok: 12,
+        }));
+        let out_trig = verify_row_tokens(
+            &mut s_trig,
+            Some(&tok),
+            &[5, 7, 8],
+            &[5, 7, 8, 9],
+            None,
+            16,
+            2,
+        );
+        assert!(
+            s_trig
+                .job
+                .lazy_grammar
+                .as_deref()
+                .is_some_and(M5DecodeGrammar::is_active)
+        );
+        assert_eq!(out_trig.accepted_in_verify, 2);
+        assert_eq!(out_trig.emitted, vec![5, 7]);
+        assert_eq!(out_trig.next_tok, 7);
+        assert!(!out_trig.stopped);
+
+        // 2. Active grammar blocks forbidden drafted token (tok 9) and resamples valid replacement (12).
+        let mut s_act = mk_dummy_stream(greedy, 16);
+        s_act.job.lazy_grammar = Some(Box::new(StubLazyGrammar {
+            active: true,
+            trigger_tok: 7,
+            forbidden_tok: 9,
+            replacement_tok: 12,
+        }));
+        let fake_logits = vec![0.0f32; 4 * 16];
+        let out_act = verify_row_tokens(
+            &mut s_act,
+            Some(&tok),
+            &[5, 9, 8],
+            &[5, 9, 8, 10],
+            Some(&fake_logits),
+            16,
+            2,
+        );
+        assert_eq!(out_act.accepted_in_verify, 2);
+        assert_eq!(out_act.emitted, vec![5, 12]);
+        assert_eq!(out_act.next_tok, 12);
+        assert!(!out_act.stopped);
+        Ok(())
     }
 }

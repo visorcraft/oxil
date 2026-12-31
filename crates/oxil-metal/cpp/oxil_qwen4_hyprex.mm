@@ -250,7 +250,9 @@ std::uint64_t oxil_metal_q4_hyprex_create(const Q4HyprexInitDesc& desc) {
                                      options:MTLResourceStorageModeShared];
     st->split_buf = [dev newBufferWithLength:kQ4SplitBufBytes
                                      options:MTLResourceStorageModeShared];
-    if (!st->eptrs_buf || !st->split_buf) {
+    st->prefill_split_buf = [dev newBufferWithLength:kQ4PreSplitBufBytes
+                                             options:MTLResourceStorageModeShared];
+    if (!st->eptrs_buf || !st->split_buf || !st->prefill_split_buf) {
       throw std::runtime_error("oxil-q4-hyprex: failed to allocate GPU eptrs/split table");
     }
     st->eptrs_buf.label = @"oxil.q4.hyprex.eptrs";
@@ -259,6 +261,9 @@ std::uint64_t oxil_metal_q4_hyprex_create(const Q4HyprexInitDesc& desc) {
     st->split_buf.label = @"oxil.q4.hyprex.split";
     st->split_host = static_cast<std::uint8_t*>(st->split_buf.contents);
     std::memset(st->split_host, 0, kQ4SplitBufBytes);
+    st->prefill_split_buf.label = @"oxil.q4.hyprex.prefill_split";
+    st->prefill_split_host = static_cast<std::uint8_t*>(st->prefill_split_buf.contents);
+    std::memset(st->prefill_split_host, 0, kQ4PreSplitBufBytes);
 
     std::fprintf(
         stderr,
@@ -308,6 +313,7 @@ void q4_hyprex_append_pinned_buffers(std::uint64_t handle, std::vector<id<MTLBuf
   if (st->arena) st->arena->append_arena_buffers(dst);
   if (st->eptrs_buf) dst.push_back(st->eptrs_buf);
   if (st->split_buf) dst.push_back(st->split_buf);
+  if (st->prefill_split_buf) dst.push_back(st->prefill_split_buf);
 }
 
 void q4_hyprex_append_bypass_buffers(std::uint64_t handle, std::vector<id<MTLBuffer>>& dst) {
@@ -350,6 +356,9 @@ void run_q4_moe_hyprex_prefill(
   const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
 
   const bool pre_x = !bf16_hw;
+  // Phase 1 (GPU, tiny): prescale (if !bf16_hw) + router + sh_gate + route ONLY.
+  // Moving Shared FFN (`sh_gate_up + sh_swiglu [+ sh_down]`) into Pass 1 lets the GPU compute
+  // `Shared FFN + HIT experts` concurrently while CPU fetches `MISS experts` from NVMe!
   if (pre_x) {
     encode_prescale_x(stream, psc.mixed_in, psc.tmp_aux.x_mma, psc.tmp_aux.x_unscale, M, H, f16);
     stream.barrier();
@@ -358,7 +367,6 @@ void run_q4_moe_hyprex_prefill(
   if (!m.has_packed_sg) {
     encode_q4_linear_prefill(stream, arena, m.sh_gate, psc.mixed_in, psc.moe_sh_in, M, psc.tmp_aux, f16, f16, pre_x);
   }
-  encode_q4_linear_prefill(stream, arena, m.sh_gate_up, psc.mixed_in, psc.moe_sh_gu, M, psc.tmp_aux, f16, f16, pre_x);
   stream.barrier();
 
   Q4HyprexPrefillParams mp{
@@ -373,84 +381,304 @@ void run_q4_moe_hyprex_prefill(
   stream.set_buffer(psc.moe_sh_gate, 4);
   stream.set_bytes(&mp, sizeof(mp), 5);
   stream.dispatch(MTLSizeMake(1, (M + 7u) / 8u, 1), MTLSizeMake(256, 1, 1));
-
-  stream.set_pipeline(get_q4_moe_prefill_pso("oxil_q4_moe_prefill_sh_swiglu", f16, lm.gu_bits, lm.gu_gs));
-  stream.set_buffer(psc.moe_sh_gu, 0);
-  stream.set_buffer(psc.moe_sh_act, 1);
-  stream.set_bytes(&mp, sizeof(mp), 2);
-  stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, M, 1), MTLSizeMake(256, 1, 1));
-  stream.barrier();
-
-  stream.set_pipeline(get_q4_moe_prefill_pso("oxil_q4_moe_prefill_bucket", f16, lm.gu_bits, lm.gu_gs));
-  stream.set_buffer(psc.moe_topk_ids, 0);
-  stream.set_buffer(psc.moe_tile_descs, 1);
-  stream.set_buffer(psc.moe_sorted_slots, 2);
-  stream.set_buffer(psc.moe_indirect, 3);
-  stream.set_bytes(&mp, sizeof(mp), 4);
-  stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
-  if (bf16_hw) {
-    encode_q4_linear_prefill(stream, arena, m.sh_down, psc.moe_sh_act, psc.moe_sh_out, M, psc.tmp_aux, f16, f16);
-  }
   stream.commit_and_wait();
 
+  // Phase 2 (CPU, ~5 us): scan `topk_ids`, plan HIT/MISS split (`is_prefill=true` protects Tier-1
+  // decode experts via `PrefillBypass`), and build disjoint tile descriptors directly in shared mem.
   const auto* topk_p = static_cast<const std::uint32_t*>(arena.shared_ptr(topk_ids_shared_off));
-  bool seen[512] = {};
+  std::uint32_t cnt[512] = {};
   hx->tmp_eids.clear();
   const std::uint32_t total = M * m.top_k;
   for (std::uint32_t i = 0u; i < total; ++i) {
     const std::uint32_t e = topk_p[i];
-    if (e < m.num_experts && !seen[e]) {
-      seen[e] = true;
-      hx->tmp_eids.push_back(e);
+    if (e < m.num_experts) {
+      if (cnt[e] == 0u) hx->tmp_eids.push_back(e);
+      ++cnt[e];
     }
   }
-  (void)hx->stage_layer(t_idx, hx->tmp_eids.data(), hx->tmp_eids.size(), true);
 
-  stream.begin();
-  attach_q4_prefill_residency(
-      rt, stream, nullptr, caches, caps, plan.hyprex_handle,
-      step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
-  q4_hyprex_mark_m3_slabs(stream, *hx);
+  const std::size_t n_uniq = hx->tmp_eids.size();
+  if (hx->tmp_addrs.size() < n_uniq) hx->tmp_addrs.resize(n_uniq);
+  std::uint8_t is_hit[512] = {};
+  HyprexSplitExecPlan split_plan{};
+  hx->arena->plan_split_layer(
+      t_idx, hx->tmp_eids.data(), n_uniq, hx->tmp_addrs.data(), is_hit, split_plan,
+      /*is_prefill=*/true);
 
-  const BufRef eptrs_ref = hx->layer_eptrs_ref(t_idx);
-  stream.set_pipeline(
-      get_q4_hyprex_pre_pso("oxil_q4_moe_hyprex_prefill_gu_mma", f16, lm.gu_bits, lm.gu_gs));
-  stream.set_buffer(bf16_hw ? psc.mixed_in : psc.tmp_aux.x_mma, 0);
-  stream.set_buffer(bf16_hw ? psc.mixed_in : psc.tmp_aux.x_unscale, 1);
-  stream.set_buffer(eptrs_ref, 2);
-  stream.set_buffer(psc.moe_tile_descs, 3);
-  stream.set_buffer(psc.moe_sorted_slots, 4);
-  stream.set_buffer(psc.moe_act, 5);
-  stream.set_bytes(&mp, sizeof(mp), 6);
-  stream.dispatch_indirect(
-      BufRef{psc.moe_indirect.mtl_buf, psc.moe_indirect.offset + 0ULL, 12}, MTLSizeMake(128, 1, 1));
-  stream.barrier();
-
-  mp.rt_f16 = lm.dn_is_f16 ? 1u : 0u;
-  stream.set_pipeline(
-      get_q4_hyprex_pre_pso("oxil_q4_moe_hyprex_prefill_down_mma", f16, lm.dn_bits, lm.dn_gs));
-  stream.set_buffer(psc.moe_act, 0);
-  stream.set_buffer(eptrs_ref, 1);
-  stream.set_buffer(psc.moe_tile_descs, 2);
-  stream.set_buffer(psc.moe_sorted_slots, 3);
-  stream.set_buffer(psc.moe_slots, 4);
-  stream.set_bytes(&mp, sizeof(mp), 5);
-  stream.dispatch_indirect(
-      BufRef{psc.moe_indirect.mtl_buf, psc.moe_indirect.offset + 16ULL, 12}, MTLSizeMake(128, 1, 1));
-  if (!bf16_hw) {
-    encode_q4_linear_prefill(stream, arena, m.sh_down, psc.moe_sh_act, psc.moe_sh_out, M, psc.tmp_aux, f16, f16);
+  const bool do_async = hyprex_async_overlap_enabled() && (split_plan.n_misses > 0u);
+  const bool split_hits = do_async && hyprex_split_pass_enabled() && (split_plan.n_hits > 0u);
+  std::uint8_t hit_lut[512] = {};
+  if (!do_async) {
+    for (std::size_t i = 0u; i < n_uniq; ++i) hit_lut[hx->tmp_eids[i]] = 1u;
+  } else if (split_hits) {
+    for (std::size_t i = 0u; i < n_uniq; ++i) {
+      if (is_hit[i]) hit_lut[hx->tmp_eids[i]] = 1u;
+    }
   }
-  stream.barrier();
 
-  stream.set_pipeline(get_q4_moe_prefill_pso("oxil_q4_moe_prefill_combine", f16, lm.dn_bits, lm.dn_gs));
-  stream.set_buffer(psc.moe_slots, 0);
-  stream.set_buffer(psc.moe_topk_w, 1);
-  stream.set_buffer(psc.moe_sh_out, 2);
-  stream.set_buffer(psc.moe_sh_gate, 3);
-  stream.set_buffer(psc.mlp_out, 4);
-  stream.set_bytes(&mp, sizeof(mp), 5);
-  stream.dispatch(MTLSizeMake((H + 255u) / 256u, M, 1), MTLSizeMake(256, 1, 1));
-  stream.barrier();
+  auto* p1_tiles = reinterpret_cast<std::uint32_t*>(hx->prefill_split_host + kQ4PreSplitP1TilesOff);
+  auto* p2_tiles = reinterpret_cast<std::uint32_t*>(hx->prefill_split_host + kQ4PreSplitP2TilesOff);
+  auto* s_slots = reinterpret_cast<std::uint32_t*>(hx->prefill_split_host + kQ4PreSplitSlotsOff);
+  std::uint32_t cur_off[512] = {};
+  std::uint32_t n_p1_tiles = 0u, n_p2_tiles = 0u, run = 0u;
+  bool cpu_split_ok = (total <= kQ4PreMaxSlots);
+  if (cpu_split_ok) {
+    constexpr std::uint32_t kBm = 32u;
+    for (std::uint32_t pass = 0u; pass < 2u && cpu_split_ok; ++pass) {
+      const std::uint8_t want_hit = (pass == 0u) ? 1u : 0u;
+      for (std::uint32_t e = 0u; e < m.num_experts; ++e) {
+        const std::uint32_t c = cnt[e];
+        if (c == 0u || hit_lut[e] != want_hit) continue;
+        cur_off[e] = run;
+        for (std::uint32_t off = 0u; off < c; off += kBm) {
+          const std::uint32_t nb = std::min<std::uint32_t>(kBm, c - off);
+          const std::uint32_t packed = ((run + off) << 8u) | nb;
+          if (pass == 0u) {
+            if (n_p1_tiles >= kQ4PreMaxTiles) { cpu_split_ok = false; break; }
+            p1_tiles[n_p1_tiles * 2u + 0u] = e;
+            p1_tiles[n_p1_tiles * 2u + 1u] = packed;
+            ++n_p1_tiles;
+          } else {
+            if (n_p2_tiles >= kQ4PreMaxTiles) { cpu_split_ok = false; break; }
+            p2_tiles[n_p2_tiles * 2u + 0u] = e;
+            p2_tiles[n_p2_tiles * 2u + 1u] = packed;
+            ++n_p2_tiles;
+          }
+        }
+        run += c;
+      }
+    }
+    if (cpu_split_ok) {
+      for (std::uint32_t i = 0u; i < total; ++i) {
+        const std::uint32_t e = topk_p[i];
+        if (e < m.num_experts) s_slots[cur_off[e]++] = i;
+      }
+    }
+  }
+
+  id<MTLComputePipelineState> gu_pso =
+      get_q4_hyprex_pre_pso("oxil_q4_moe_hyprex_prefill_gu_mma", f16, lm.gu_bits, lm.gu_gs);
+  id<MTLComputePipelineState> dn_pso =
+      get_q4_hyprex_pre_pso("oxil_q4_moe_hyprex_prefill_down_mma", f16, lm.dn_bits, lm.dn_gs);
+  id<MTLComputePipelineState> sh_act_pso =
+      get_q4_moe_prefill_pso("oxil_q4_moe_prefill_sh_swiglu", f16, lm.gu_bits, lm.gu_gs);
+  id<MTLComputePipelineState> comb_pso =
+      get_q4_moe_prefill_pso("oxil_q4_moe_prefill_combine", f16, lm.dn_bits, lm.dn_gs);
+
+  auto encode_sh_swiglu = [&](OxilCommandStream& st) {
+    st.set_pipeline(sh_act_pso);
+    st.set_buffer(psc.moe_sh_gu, 0);
+    st.set_buffer(psc.moe_sh_act, 1);
+    st.set_bytes(&mp, sizeof(mp), 2);
+    st.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, M, 1), MTLSizeMake(256, 1, 1));
+  };
+  auto encode_gu_direct = [&](OxilCommandStream& st, const BufRef& eptrs_r,
+                              const BufRef& tiles_r, const BufRef& slots_r, std::uint32_t nt) {
+    if (nt == 0u) return;
+    Q4HyprexPrefillParams gp = mp;
+    gp.rt_f16 = lm.gu_is_f16 ? 1u : 0u;
+    st.set_pipeline(gu_pso);
+    st.set_buffer(bf16_hw ? psc.mixed_in : psc.tmp_aux.x_mma, 0);
+    st.set_buffer(bf16_hw ? psc.mixed_in : psc.tmp_aux.x_unscale, 1);
+    st.set_buffer(eptrs_r, 2);
+    st.set_buffer(tiles_r, 3);
+    st.set_buffer(slots_r, 4);
+    st.set_buffer(psc.moe_act, 5);
+    st.set_bytes(&gp, sizeof(gp), 6);
+    st.dispatch(MTLSizeMake((NI + 15u) / 16u, nt, 1), MTLSizeMake(128, 1, 1));
+  };
+  auto encode_dn_direct = [&](OxilCommandStream& st, const BufRef& eptrs_r,
+                              const BufRef& tiles_r, const BufRef& slots_r, std::uint32_t nt) {
+    if (nt == 0u) return;
+    Q4HyprexPrefillParams dp = mp;
+    dp.rt_f16 = lm.dn_is_f16 ? 1u : 0u;
+    st.set_pipeline(dn_pso);
+    st.set_buffer(psc.moe_act, 0);
+    st.set_buffer(eptrs_r, 1);
+    st.set_buffer(tiles_r, 2);
+    st.set_buffer(slots_r, 3);
+    st.set_buffer(psc.moe_slots, 4);
+    st.set_bytes(&dp, sizeof(dp), 5);
+    st.dispatch(MTLSizeMake((H + 63u) / 64u, nt, 1), MTLSizeMake(128, 1, 1));
+  };
+  auto encode_combine = [&](OxilCommandStream& st) {
+    Q4HyprexPrefillParams cp = mp;
+    cp.rt_f16 = lm.dn_is_f16 ? 1u : 0u;
+    st.set_pipeline(comb_pso);
+    st.set_buffer(psc.moe_slots, 0);
+    st.set_buffer(psc.moe_topk_w, 1);
+    st.set_buffer(psc.moe_sh_out, 2);
+    st.set_buffer(psc.moe_sh_gate, 3);
+    st.set_buffer(psc.mlp_out, 4);
+    st.set_bytes(&cp, sizeof(cp), 5);
+    st.dispatch(MTLSizeMake((H + 255u) / 256u, M, 1), MTLSizeMake(256, 1, 1));
+    st.barrier();
+  };
+
+  // Overflow fallback (ultra-huge chunk > 32768 slots or > 2048 tiles): GPU bucket + sync load.
+  if (!cpu_split_ok) {
+    if (split_plan.n_misses > 0u) {
+      (void)hx->arena->load_split_misses(split_plan, hx->tmp_eids.data(), hx->tmp_addrs.data());
+    }
+    Q4HyprexExpertPtrsGpu* dst =
+        hx->eptrs_host + static_cast<std::size_t>(t_idx) * static_cast<std::size_t>(hx->experts_per_layer);
+    hx->write_eptrs_to(t_idx, dst, hx->tmp_eids.data(), n_uniq, hx->tmp_addrs.data());
+    stream.begin();
+    attach_q4_prefill_residency(
+        rt, stream, nullptr, caches, caps, plan.hyprex_handle,
+        step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
+    q4_hyprex_mark_m3_slabs(stream, *hx);
+    encode_q4_linear_prefill(stream, arena, m.sh_gate_up, psc.mixed_in, psc.moe_sh_gu, M, psc.tmp_aux, f16, f16, pre_x);
+    stream.set_pipeline(get_q4_moe_prefill_pso("oxil_q4_moe_prefill_bucket", f16, lm.gu_bits, lm.gu_gs));
+    stream.set_buffer(psc.moe_topk_ids, 0);
+    stream.set_buffer(psc.moe_tile_descs, 1);
+    stream.set_buffer(psc.moe_sorted_slots, 2);
+    stream.set_buffer(psc.moe_indirect, 3);
+    stream.set_bytes(&mp, sizeof(mp), 4);
+    stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    stream.barrier();
+    encode_sh_swiglu(stream);
+    const BufRef eptrs_ref = hx->layer_eptrs_ref(t_idx);
+    stream.set_pipeline(gu_pso);
+    stream.set_buffer(bf16_hw ? psc.mixed_in : psc.tmp_aux.x_mma, 0);
+    stream.set_buffer(bf16_hw ? psc.mixed_in : psc.tmp_aux.x_unscale, 1);
+    stream.set_buffer(eptrs_ref, 2);
+    stream.set_buffer(psc.moe_tile_descs, 3);
+    stream.set_buffer(psc.moe_sorted_slots, 4);
+    stream.set_buffer(psc.moe_act, 5);
+    stream.set_bytes(&mp, sizeof(mp), 6);
+    stream.dispatch_indirect(
+        BufRef{psc.moe_indirect.mtl_buf, psc.moe_indirect.offset + 0ULL, 12}, MTLSizeMake(128, 1, 1));
+    stream.barrier();
+    Q4HyprexPrefillParams dp = mp;
+    dp.rt_f16 = lm.dn_is_f16 ? 1u : 0u;
+    stream.set_pipeline(dn_pso);
+    stream.set_buffer(psc.moe_act, 0);
+    stream.set_buffer(eptrs_ref, 1);
+    stream.set_buffer(psc.moe_tile_descs, 2);
+    stream.set_buffer(psc.moe_sorted_slots, 3);
+    stream.set_buffer(psc.moe_slots, 4);
+    stream.set_bytes(&dp, sizeof(dp), 5);
+    stream.dispatch_indirect(
+        BufRef{psc.moe_indirect.mtl_buf, psc.moe_indirect.offset + 16ULL, 12}, MTLSizeMake(128, 1, 1));
+    encode_q4_linear_prefill(stream, arena, m.sh_down, psc.moe_sh_act, psc.moe_sh_out, M, psc.tmp_aux, f16, f16);
+    stream.barrier();
+    encode_combine(stream);
+    return;
+  }
+
+  auto* p1_eptrs = reinterpret_cast<Q4HyprexExpertPtrsGpu*>(hx->prefill_split_host + kQ4PreSplitP1EptrsOff);
+  auto* p2_eptrs = reinterpret_cast<Q4HyprexExpertPtrsGpu*>(hx->prefill_split_host + kQ4PreSplitP2EptrsOff);
+  const BufRef p1_eptrs_ref = hx->prefill_split_ref(kQ4PreSplitP1EptrsOff, 24576u);
+  const BufRef p2_eptrs_ref = hx->prefill_split_ref(kQ4PreSplitP2EptrsOff, 24576u);
+  const BufRef p1_tiles_ref = hx->prefill_split_ref(kQ4PreSplitP1TilesOff, 16384u);
+  const BufRef p2_tiles_ref = hx->prefill_split_ref(kQ4PreSplitP2TilesOff, 16384u);
+  const BufRef slots_ref = hx->prefill_split_ref(kQ4PreSplitSlotsOff, 131072u);
+
+  // Fast path A (100% HIT or `OXIL_HYPREX_SYNC=1`): single fused CB for Shared + ALL routed + combine!
+  if (!do_async) {
+    if (split_plan.n_misses > 0u) {
+      (void)hx->arena->load_split_misses(split_plan, hx->tmp_eids.data(), hx->tmp_addrs.data());
+    }
+    hx->write_eptrs_to(t_idx, p1_eptrs, hx->tmp_eids.data(), n_uniq, hx->tmp_addrs.data());
+    stream.begin();
+    attach_q4_prefill_residency(
+        rt, stream, nullptr, caches, caps, plan.hyprex_handle,
+        step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
+    q4_hyprex_mark_m3_slabs(stream, *hx);
+    encode_q4_linear_prefill(stream, arena, m.sh_gate_up, psc.mixed_in, psc.moe_sh_gu, M, psc.tmp_aux, f16, f16, pre_x);
+    encode_gu_direct(stream, p1_eptrs_ref, p1_tiles_ref, slots_ref, n_p1_tiles);
+    stream.barrier();
+    encode_sh_swiglu(stream);
+    encode_dn_direct(stream, p1_eptrs_ref, p1_tiles_ref, slots_ref, n_p1_tiles);
+    stream.barrier();
+    encode_q4_linear_prefill(stream, arena, m.sh_down, psc.moe_sh_act, psc.moe_sh_out, M, psc.tmp_aux, f16, f16);
+    stream.barrier();
+    encode_combine(stream);
+    return;
+  }
+
+  // Phase 3B — Async Split-Pass HIT-First + Shared FFN `SSD || GPU` Overlap!
+  if (n_p1_tiles > 0u) {
+    hx->write_eptrs_to(t_idx, p1_eptrs, hx->tmp_eids.data(), n_uniq, hx->tmp_addrs.data(), is_hit, 1u);
+  }
+  auto encode_pass1 = [&](OxilCommandStream& st) {
+    // On `!bf16_hw` (M1/M2), `sh_gate_up(pre_x=true)` & `gu_mma(P1)` are read-only on `tmp_aux.x_mma`;
+    // `sh_down` runs in Pass 2 AFTER `gu_mma(P2)` so `tmp_aux.x_mma` stays untouched across passes!
+    encode_q4_linear_prefill(st, arena, m.sh_gate_up, psc.mixed_in, psc.moe_sh_gu, M, psc.tmp_aux, f16, f16, pre_x);
+    encode_gu_direct(st, p1_eptrs_ref, p1_tiles_ref, slots_ref, n_p1_tiles);
+    st.barrier();
+    encode_sh_swiglu(st);
+    encode_dn_direct(st, p1_eptrs_ref, p1_tiles_ref, slots_ref, n_p1_tiles);
+    if (bf16_hw) {
+      st.barrier();
+      encode_q4_linear_prefill(st, arena, m.sh_down, psc.moe_sh_act, psc.moe_sh_out, M, psc.tmp_aux, f16, f16);
+    }
+  };
+  auto encode_pass2_and_combine = [&](OxilCommandStream& st) {
+    if (n_p2_tiles > 0u) {
+      encode_gu_direct(st, p2_eptrs_ref, p2_tiles_ref, slots_ref, n_p2_tiles);
+      st.barrier();
+      encode_dn_direct(st, p2_eptrs_ref, p2_tiles_ref, slots_ref, n_p2_tiles);
+    }
+    if (!bf16_hw) {
+      encode_q4_linear_prefill(st, arena, m.sh_down, psc.moe_sh_act, psc.moe_sh_out, M, psc.tmp_aux, f16, f16);
+    }
+    st.barrier();
+    encode_combine(st);
+  };
+
+  if (stream.using_metal4() && !OxilContext::instance().m4_poisoned()) {
+    OxilCommandStream& aux = rt.ensure_hyprex_aux_m4();
+    aux.wait_and_check_committed();
+    aux.begin();
+    attach_q4_prefill_residency(
+        rt, aux, nullptr, caches, caps, plan.hyprex_handle,
+        step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
+    encode_pass1(aux);
+    aux.commit();
+
+    bool bypass_changed = false;
+    try {
+      bypass_changed = hx->arena->load_split_misses(split_plan, hx->tmp_eids.data(), hx->tmp_addrs.data());
+    } catch (...) {
+      aux.wait_and_check_committed();
+      throw;
+    }
+    // If `PrefillBypass` grew, drain `aux` BEFORE `attach_q4_prefill_residency` mutates `step_res_`.
+    if (bypass_changed) aux.wait_and_check_committed();
+    hx->write_eptrs_to(
+        t_idx, p2_eptrs, hx->tmp_eids.data(), n_uniq, hx->tmp_addrs.data(),
+        (n_p1_tiles > 0u) ? is_hit : nullptr, 0u);
+
+    stream.wait_for(aux);
+    stream.begin();
+    attach_q4_prefill_residency(
+        rt, stream, nullptr, caches, caps, plan.hyprex_handle,
+        step_ple_buf, logits_out_buf, hidden_out_buf, taps_out_buf);
+    stream.barrier_queue_dispatch();
+    encode_pass2_and_combine(stream);
+    return;
+  }
+
+  // Metal 3 fallback with Split-Pass HIT-first + Shared FFN async `SSD || GPU` overlap.
+  stream.begin();
+  q4_hyprex_mark_m3_slabs(stream, *hx);
+  encode_pass1(stream);
+  stream.commit();
+  try {
+    (void)hx->arena->load_split_misses(split_plan, hx->tmp_eids.data(), hx->tmp_addrs.data());
+  } catch (...) {
+    stream.wait_and_check_committed();
+    throw;
+  }
+  stream.wait_and_check_committed();
+  hx->write_eptrs_to(
+      t_idx, p2_eptrs, hx->tmp_eids.data(), n_uniq, hx->tmp_addrs.data(),
+      (n_p1_tiles > 0u) ? is_hit : nullptr, 0u);
+  stream.begin();
+  q4_hyprex_mark_m3_slabs(stream, *hx);
+  encode_pass2_and_combine(stream);
 }
 
 }  // namespace oxil::metal

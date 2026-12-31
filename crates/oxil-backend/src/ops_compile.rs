@@ -245,14 +245,43 @@ impl DecodeRunner {
     }
 
     /// Runs one decode token at absolute `pos` and returns `[hidden, cache..., messages...]`.
-    pub fn call(&mut self, inputs: &[&Tensor], pos: usize) -> Result<Vec<Tensor>, BackendError> {
+    pub fn call(
+        &mut self,
+        inputs: &[&Tensor],
+        pos: usize,
+        ring_starts: &[u32],
+    ) -> Result<Vec<Tensor>, BackendError> {
         let pos_i = i32::try_from(pos)
             .map_err(|_| BackendError::InvalidShape("position overflow".into()))?;
+        // Determine cache ownership before constructing the input list.  The list and
+        // the Rust Tensor handles would otherwise make every array appear shared to
+        // MLX's `is_donatable()` check inside the C++ runner.
+        if inputs.is_empty() || !(inputs.len() - 1).is_multiple_of(6) {
+            return Err(BackendError::InvalidShape(
+                "decode runner input count is not 1 + 6*n".into(),
+            ));
+        }
+        let visit_count = (inputs.len() - 1) / 6;
+        let mut reusable_cache = Vec::with_capacity(visit_count);
+        for visit in 0..visit_count {
+            let key = inputs[1 + visit * 6 + 4];
+            let value = inputs[1 + visit * 6 + 5];
+            reusable_cache.push(u8::from(
+                raw::mlx_array_is_donatable(&key.inner)
+                    && raw::mlx_array_is_donatable(&value.inner),
+            ));
+        }
         let mut list = raw::mlx_list_new();
         for tensor in inputs {
             raw::mlx_list_push(list.pin_mut(), &tensor.inner);
         }
-        let mut out = raw::inkling_runner_call(self.inner.pin_mut(), &list, pos_i)?;
+        let mut out = raw::inkling_runner_call(
+            self.inner.pin_mut(),
+            &list,
+            pos_i,
+            &reusable_cache,
+            ring_starts,
+        )?;
         let n = raw::mlx_list_len(&out);
         let mut outputs = Vec::with_capacity(n);
         for i in 0..n {

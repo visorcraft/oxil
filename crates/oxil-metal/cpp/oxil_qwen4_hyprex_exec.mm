@@ -216,8 +216,11 @@ void run_q4_moe_hyprex_decode(
     st.barrier();
   };
 
-  // Fast path A (100% HIT): single fused CB for Shared + ALL routed experts + combine!
-  if (split_plan.n_misses == 0u) {
+  // Fast path A (100% HIT or `OXIL_HYPREX_SYNC=1`): single fused CB for Shared + ALL routed + combine!
+  if (split_plan.n_misses == 0u || !hyprex_async_overlap_enabled()) {
+    if (split_plan.n_misses > 0u) {
+      (void)hx->arena->load_split_misses(split_plan, hx->tmp_eids.data(), hx->tmp_addrs.data());
+    }
     Q4HyprexExpertPtrsGpu* dst =
         hx->eptrs_host + static_cast<std::size_t>(t_idx) * static_cast<std::size_t>(hx->experts_per_layer);
     hx->write_eptrs_to(t_idx, dst, hx->tmp_eids.data(), n_uniq, hx->tmp_addrs.data());

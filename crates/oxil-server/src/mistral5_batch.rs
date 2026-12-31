@@ -7,11 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use oxil_engine::StructuredOutputConstraint;
+use oxil_engine::{
+    Mistral5LazyToolDecoder, StructuredOutputConstraint, m5_lazy_tool_grammar_enabled,
+};
 use oxil_models::{
-    M5_MAX_BATCH_STREAMS, M5PrefillReport, M5SlotCheckpoint, M5ThinkBudgetGuard,
+    M5_MAX_BATCH_STREAMS, M5DecodeGrammar, M5PrefillReport, M5SlotCheckpoint, M5ThinkBudgetGuard,
     M5YieldableOutcome, Mistral5BatchSlotGuard, Mistral5DecodeStats, Mistral5Model,
-    Mistral5SampleParams, Mistral5SessionManager, ModelError, SplitMix64,
+    Mistral5SampleParams, Mistral5SessionManager, ModelError, SplitMix64, TekkenTokenizer,
+    filter_m5_grammar_token,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -54,8 +57,32 @@ pub(crate) struct M5BatchJob {
     pub(crate) max_tokens: usize,
     pub(crate) sample: Mistral5SampleParams,
     pub(crate) constraint: Option<StructuredOutputConstraint>,
+    pub(crate) lazy_grammar: Option<Box<dyn M5DecodeGrammar>>,
     pub(crate) cancel: CancellationToken,
     pub(crate) event_tx: mpsc::UnboundedSender<M5StreamEvent>,
+}
+
+/// Builds a lazy trigger-on-`[TOOL_CALLS]` grammar for Mistral 5 `tool_choice: "auto"` requests
+/// (`None` when an explicit constraint is active, `tools` is empty, or disabled via env).
+pub(crate) fn build_m5_lazy_tool_grammar(
+    tok: &TekkenTokenizer,
+    tools: &[serde_json::Value],
+    constraint: Option<&StructuredOutputConstraint>,
+) -> Option<Box<dyn M5DecodeGrammar>> {
+    if constraint.is_some() || tools.is_empty() || !m5_lazy_tool_grammar_enabled() {
+        return None;
+    }
+    let names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| t.get("name").and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+        })
+        .collect();
+    Mistral5LazyToolDecoder::new(tok, names).map(|d| Box::new(d) as Box<dyn M5DecodeGrammar>)
 }
 
 pub(crate) struct ActiveBatchStream<S = Mistral5BatchSlotGuard> {
@@ -178,6 +205,7 @@ impl Mistral5BatchWorker {
         max_tokens: usize,
         sample: Mistral5SampleParams,
         constraint: Option<StructuredOutputConstraint>,
+        lazy_grammar: Option<Box<dyn M5DecodeGrammar>>,
         cancel: CancellationToken,
     ) -> mpsc::UnboundedReceiver<M5StreamEvent> {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -188,6 +216,7 @@ impl Mistral5BatchWorker {
             max_tokens,
             sample,
             constraint,
+            lazy_grammar,
             cancel,
             event_tx,
         };
@@ -302,9 +331,10 @@ where
 #[allow(clippy::too_many_arguments)]
 fn apply_batch_step_outputs<S, F>(
     active: &mut Vec<ActiveBatchStream<S>>,
+    tok: Option<&TekkenTokenizer>,
     argmax_toks: &[u32],
     logits_buf: &[f32],
-    any_sampled: bool,
+    has_cpu_logits: bool,
     vocab: usize,
     eos: u32,
     step_ms: f64,
@@ -316,8 +346,13 @@ fn apply_batch_step_outputs<S, F>(
     let mut row = 0usize;
     while i < active.len() {
         let argmax = argmax_toks.get(row).copied().unwrap_or(eos);
-        let logits_row = if any_sampled && active[i].job.sample.temperature > 0.0 {
+        let row_logits = if has_cpu_logits {
             logits_buf.get(row * vocab..(row + 1) * vocab)
+        } else {
+            None
+        };
+        let logits_row = if active[i].job.sample.temperature > 0.0 {
+            row_logits
         } else {
             None
         };
@@ -329,9 +364,25 @@ fn apply_batch_step_outputs<S, F>(
             &mut active[i].rng,
         );
         let gen_so_far = active[i].generated_count;
-        let next_tok = active[i]
+        let guarded_tok = active[i]
             .think_guard
             .filter_and_observe(sampled_tok, gen_so_far);
+        let rem = active[i].job.max_tokens.saturating_sub(gen_so_far);
+        let next_tok = if let Some(t) = tok {
+            let st = &mut active[i];
+            let sample = st.job.sample;
+            filter_m5_grammar_token(
+                st.job.lazy_grammar.as_deref_mut(),
+                t,
+                guarded_tok,
+                row_logits,
+                sample,
+                &mut st.rng,
+                rem,
+            )
+        } else {
+            guarded_tok
+        };
         active[i].stats.verify_steps += 1;
         active[i].stats.verify_ms += step_ms;
         active[i].generated_count += 1;
@@ -410,11 +461,12 @@ fn run_worker_loop(
             let yield_ok = max_batch_size > 1;
             let is_short_side = job.prepared.prompt_ids.len() <= SHORT_SIDE_CALL_MAX_TOKENS;
             let emitted = AtomicUsize::new(0);
-            let res = sessions.generate_session_yieldable(
+            let res = sessions.generate_session_yieldable_with_grammar(
                 &job.prepared.prompt_ids,
                 job.prepared.as_multimodal(),
                 job.max_tokens,
                 job.sample,
+                job.lazy_grammar.as_deref_mut(),
                 |tok| {
                     if cancel_ref.is_cancelled() {
                         return false;
@@ -494,7 +546,7 @@ fn run_worker_loop(
             {
                 break;
             }
-            let Some(job) = pending.pop_front() else {
+            let Some(mut job) = pending.pop_front() else {
                 break;
             };
             let had_active = !active.is_empty();
@@ -554,6 +606,9 @@ fn run_worker_loop(
                         ),
                         0,
                     );
+                    if let Some(g) = job.lazy_grammar.as_deref_mut() {
+                        g.observe_unconstrained(&model.tokenizer, first_tok);
+                    }
                     stats.completion_tokens = 1;
                     let ok_send = job.event_tx.send(M5StreamEvent::Token(first_tok)).is_ok();
                     if !ok_send
@@ -636,22 +691,31 @@ fn run_worker_loop(
         let slot_ids: Vec<u32> = active.iter().map(|st| st.slot.slot_id()).collect();
         let in_toks: Vec<u32> = active.iter().map(|st| st.next_input_token).collect();
         let any_sampled = active.iter().any(|st| st.job.sample.temperature > 0.0);
-        let use_gpu_sample = any_sampled && oxil_models::m5_gpu_sample_enabled();
+        let any_grammar_active = active.iter().any(|st| {
+            st.job
+                .lazy_grammar
+                .as_deref()
+                .is_some_and(M5DecodeGrammar::is_active)
+        });
+        let any_need_logits = any_sampled || any_grammar_active;
+        let use_gpu_sample =
+            any_sampled && !any_grammar_active && oxil_models::m5_gpu_sample_enabled();
         let t_step = Instant::now();
         let step_res = if use_gpu_sample {
             let samples: Vec<_> = active.iter().map(|st| st.job.sample).collect();
             let mut rngs: Vec<_> = active.iter_mut().map(|st| &mut st.rng).collect();
             model.forward_batch_step_sampled(&slot_ids, &in_toks, &samples, &mut rngs)
         } else {
-            model.forward_batch_step(&slot_ids, &in_toks, any_sampled, &mut logits_buf)
+            model.forward_batch_step(&slot_ids, &in_toks, any_need_logits, &mut logits_buf)
         };
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
         match step_res {
             Ok(argmax_toks) => apply_batch_step_outputs(
                 &mut active,
+                Some(&model.tokenizer),
                 &argmax_toks,
                 &logits_buf,
-                any_sampled && !use_gpu_sample,
+                any_need_logits && !use_gpu_sample,
                 vocab,
                 eos,
                 step_ms,

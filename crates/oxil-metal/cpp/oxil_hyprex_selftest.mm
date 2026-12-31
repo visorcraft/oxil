@@ -248,6 +248,35 @@ void oxil_metal_hyprex_selftest() {
         }
       }
       for (int i = 0; i < 6; ++i) verify_v2_addr(0u, mixed[i], split_addrs[i]);
+
+      // Prefill Split-Pass (`is_prefill = true`): HITs stay pinned in Tier-1, MISSes route to
+      // `PrefillBypass` without evicting the hot decode working set, 100% disjoint & bit-exact.
+      const std::uint32_t pre_mix[10] = {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u, 12u, 13u};
+      std::uint64_t pre_addrs[10] = {};
+      std::uint8_t pre_hit[10] = {};
+      HyprexSplitExecPlan pre_plan{};
+      const auto before_pre = v2_arena.stats();
+      v2_arena.plan_split_layer(0u, pre_mix, 10u, pre_addrs, pre_hit, pre_plan, /*is_prefill=*/true);
+      if (!pre_plan.is_prefill || pre_plan.n_hits != 4u || pre_plan.n_misses != 6u) {
+        throw std::runtime_error("oxil-hyprex selftest: prefill plan_split_layer mismatch");
+      }
+      const bool pre_grew = v2_arena.load_split_misses(pre_plan, pre_mix, pre_addrs);
+      const auto after_pre = v2_arena.stats();
+      if (!pre_grew || v2_arena.bypass_slab_count() == 0u ||
+          after_pre.prefill_bypass_loads != before_pre.prefill_bypass_loads + 6u) {
+        throw std::runtime_error("oxil-hyprex selftest: prefill split MISSes did not use PrefillBypass");
+      }
+      for (int m = 4; m < 10; ++m) {
+        for (int h = 0; h < 4; ++h) {
+          if (pre_addrs[m] == pre_addrs[h]) {
+            throw std::runtime_error("oxil-hyprex selftest: prefill split MISS overlapped HIT!");
+          }
+        }
+      }
+      for (int i = 0; i < 10; ++i) verify_v2_addr(0u, pre_mix[i], pre_addrs[i]);
+      if (!v2_arena.try_resolve_hits_only(0u, mixed, 6u, addrs)) {
+        throw std::runtime_error("oxil-hyprex selftest: prefill split evicted resident decode experts!");
+      }
     }
   }
 }

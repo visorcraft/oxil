@@ -364,6 +364,7 @@ pub fn attention_attend_decode(
     };
     let max_keep_i = i32::try_from(max_keep_usize)
         .map_err(|_| ModelError::InvalidShape("window overflow".into()))?;
+    cache.unroll_ring(backend)?;
     let (k_all, v_all) = match (cache.keys.take(), cache.values.take()) {
         (Some(old_k), Some(old_v)) => backend.inkling_cache_append(
             &old_k,
@@ -640,6 +641,7 @@ pub fn attention_forward(
     };
     let max_keep_i = i32::try_from(max_keep_usize)
         .map_err(|_| ModelError::InvalidShape("window overflow".into()))?;
+    cache.unroll_ring(backend)?;
     let (k_all, v_all) = match (cache.keys.take(), cache.values.take()) {
         (Some(old_k), Some(old_v)) => {
             backend.inkling_cache_append(&old_k, &k_new, &old_v, &v_new, max_keep_i)?

@@ -86,6 +86,18 @@ pub struct UserConfig {
     /// Opt-in daily GitHub Releases check in interactive `oxil` CLI commands (default: `false` / offline).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_updates: Option<bool>,
+    /// OXIL Voice global hotkey (`fn`, `right_option`, `right_command`, or `ctrl_space`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_hotkey: Option<String>,
+    /// OXIL Voice language (`auto`, `fr`, `en`, `es`, `de`, `it`, `pt`, `nl`, `pl`, `ja`, `ko`, `zh`, `ar`, `vi`, `el`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_language: Option<String>,
+    /// OXIL Voice transcription style (`clean` punctuated or `verbatim`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_mode: Option<String>,
+    /// Optional explicit Pure-ANE voice model directory override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_model_dir: Option<String>,
 }
 
 /// Returns the user config path (`OXIL_CONFIG_PATH` or `~/.config/oxil/config.json`).
@@ -132,6 +144,9 @@ pub fn cmd_show(active: &ServerConfig) {
         println!("  {k:<20} {origin:<10} {v}");
     }
     for (k, v, origin) in build_sampling_rows(active, &file_cfg) {
+        println!("  {k:<20} {origin:<10} {v}");
+    }
+    for (k, v, origin) in build_voice_rows(&file_cfg) {
         println!("  {k:<20} {origin:<10} {v}");
     }
     let upd_state = update::update_check_state(&file_cfg);
@@ -342,6 +357,61 @@ fn build_sampling_rows(
     ]
 }
 
+fn build_voice_rows(file_cfg: &UserConfig) -> Vec<(&'static str, String, &'static str)> {
+    let hotkey = file_cfg
+        .voice_hotkey
+        .clone()
+        .unwrap_or_else(|| "fn (hold PTT / double-tap LOCK)".to_owned());
+    let lang = file_cfg
+        .voice_language
+        .clone()
+        .unwrap_or_else(|| "auto (14 languages)".to_owned());
+    let mode = file_cfg
+        .voice_mode
+        .clone()
+        .unwrap_or_else(|| "clean (punctuated)".to_owned());
+    let model = file_cfg.voice_model_dir.clone().unwrap_or_else(|| {
+        crate::voice::find_local_voice_ane(None).map_or_else(
+            || "(not installed — `oxil voice setup`)".to_owned(),
+            |p| p.display().to_string(),
+        )
+    });
+    vec![
+        (
+            "voice_hotkey",
+            hotkey,
+            if file_cfg.voice_hotkey.is_some() {
+                "config"
+            } else {
+                "default"
+            },
+        ),
+        (
+            "voice_language",
+            lang,
+            if file_cfg.voice_language.is_some() {
+                "config"
+            } else {
+                "default"
+            },
+        ),
+        (
+            "voice_mode",
+            mode,
+            if file_cfg.voice_mode.is_some() {
+                "config"
+            } else {
+                "default"
+            },
+        ),
+        (
+            "voice_model_dir",
+            model,
+            src("OXIL_VOICE_MODEL", file_cfg.voice_model_dir.is_some()),
+        ),
+    ]
+}
+
 /// Validates and persists a single setting into `~/.config/oxil/config.json`.
 pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
     let mut cfg = load();
@@ -420,6 +490,33 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
             cfg.presence_penalty = Some(v);
         }
         "check_updates" => cfg.check_updates = Some(parse_bool(value)?),
+        "voice_hotkey" => {
+            cfg.voice_hotkey = Some(parse_enum(
+                value,
+                "voice_hotkey",
+                crate::voice::VOICE_HOTKEYS,
+            )?);
+        }
+        "voice_language" => {
+            cfg.voice_language = Some(parse_enum(
+                value,
+                "voice_language",
+                crate::voice::VOICE_LANGUAGES,
+            )?);
+        }
+        "voice_mode" => {
+            cfg.voice_mode = Some(parse_enum(value, "voice_mode", crate::voice::VOICE_MODES)?);
+        }
+        "voice_model_dir" => {
+            let p = expand_tilde(value.trim());
+            if crate::voice::resolve_complete_ane_dir(&p).is_none() {
+                return Err(format!(
+                    "{} does not contain a complete Pure-ANE voice pack (decoder_meta.json, encoder.mlmodelc, decoder.mlmodelc)",
+                    p.display()
+                ));
+            }
+            cfg.voice_model_dir = Some(p.display().to_string());
+        }
         _ => {
             return Err(format!(
                 "unknown config key '{key}'. Run `oxil config show` to list all keys."
@@ -466,6 +563,10 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "top_k" => cfg.top_k = None,
         "presence_penalty" => cfg.presence_penalty = None,
         "check_updates" => cfg.check_updates = None,
+        "voice_hotkey" => cfg.voice_hotkey = None,
+        "voice_language" => cfg.voice_language = None,
+        "voice_mode" => cfg.voice_mode = None,
+        "voice_model_dir" => cfg.voice_model_dir = None,
         _ => {
             return Err(format!(
                 "unknown config key '{key}'. Run `oxil config show` to list all keys."

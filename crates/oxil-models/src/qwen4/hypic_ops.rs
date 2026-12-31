@@ -101,6 +101,39 @@ pub(super) const fn clamp_step_tokens_for_ram_headroom(
     }
 }
 
+/// Adds `libmlx`'s own reusable allocator pool (`cache_memory_bytes`) back onto macOS free RAM
+/// headroom (`free_ram_headroom_bytes`). During long multi-chunk prefills (`30K..155K`), MLX holds
+/// several GiB of idle recyclable buffers counted as wired/anonymous by `vm_statistics64`; ignoring
+/// them caused `clamp_step_tokens_for_ram_headroom` to drop `step_cap` from `2048 -> 256` mid-run
+/// (Issue #98).
+#[must_use]
+pub(super) const fn effective_prefill_headroom_bytes(
+    os_headroom_bytes: u64,
+    mlx_cache_bytes: u64,
+) -> u64 {
+    if os_headroom_bytes == 0 {
+        0
+    } else {
+        os_headroom_bytes.saturating_add(mlx_cache_bytes)
+    }
+}
+
+/// Releases idle `libmlx` allocator buffers between chunks when working set is tight (`< 20 GiB`)
+/// OR when OS RAM headroom dips below `6 GiB` while MLX holds `>= 512 MiB` of idle cache, avoiding
+/// both macOS swap pressure and mid-prefill allocator bloat.
+pub(super) fn clear_mlx_cache_if_ram_tight(backend: &MlxBackend, tight_ws: bool) {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    if tight_ws {
+        backend.clear_cache();
+        return;
+    }
+    let os_headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+    if os_headroom > 0 && os_headroom < 6 * GIB && backend.cache_memory_bytes() >= 512 * MIB {
+        backend.clear_cache();
+    }
+}
+
 /// Computes a safe pure-RAM (`--no-ssd-cache`) `HypicStore` byte cap scaled to both GPU working
 /// set and live macOS free RAM headroom so multi-turn 24K-64K+ coding sessions never balloon swap.
 #[must_use]
@@ -160,7 +193,8 @@ impl Qwen4MoeModel {
         let ws = backend.recommended_working_set_bytes().as_bytes();
         let has_trellis = self.layers.iter().any(|l| l.mlp.has_trellis_experts());
         let ws_step = live_step_tokens_for_working_set(ws, has_trellis);
-        let headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+        let os_headroom = oxil_backend::oxil_metal::free_ram_headroom_bytes();
+        let headroom = effective_prefill_headroom_bytes(os_headroom, backend.cache_memory_bytes());
         clamp_step_tokens_for_ram_headroom(ws_step, headroom)
     }
 
@@ -626,7 +660,10 @@ impl Qwen4MoeModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_step_tokens_for_ram_headroom, live_step_tokens_for_working_set};
+    use super::{
+        clamp_step_tokens_for_ram_headroom, effective_prefill_headroom_bytes,
+        live_step_tokens_for_working_set,
+    };
 
     #[test]
     fn ram_aware_prefill_step_caps_tight_macs_without_slowing_48gb_plus() {
@@ -644,5 +681,12 @@ mod tests {
         assert_eq!(clamp_step_tokens_for_ram_headroom(2048, 5 * GIB), 512);
         assert_eq!(clamp_step_tokens_for_ram_headroom(2048, 2 * GIB), 256);
         assert_eq!(clamp_step_tokens_for_ram_headroom(512, 12 * GIB), 512);
+        // Issue #98: MLX idle cache buffers are recyclable and must not trigger 2048->256 cliff.
+        assert_eq!(effective_prefill_headroom_bytes(0, 8 * GIB), 0);
+        let eff = effective_prefill_headroom_bytes(2 * GIB, 8 * GIB);
+        assert_eq!(eff, 10 * GIB);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(2048, eff), 1024);
+        let eff_high = effective_prefill_headroom_bytes(6 * GIB, 12 * GIB);
+        assert_eq!(clamp_step_tokens_for_ram_headroom(2048, eff_high), 2048);
     }
 }

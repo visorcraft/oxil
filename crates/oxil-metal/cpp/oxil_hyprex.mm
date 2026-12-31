@@ -476,6 +476,11 @@ bool hyprex_split_pass_enabled() noexcept {
   return v[0] != '0';
 }
 
+bool hyprex_async_overlap_enabled() noexcept {
+  const char* v = std::getenv("OXIL_HYPREX_SYNC");
+  return !(v && v[0] != '\0' && v[0] != '0');
+}
+
 std::uint64_t hyprex_policy_budget_bytes() noexcept {
   if (g_hyprex_cli_disabled.load(std::memory_order_relaxed)) return 0ULL;
   const std::uint64_t cli_b = g_hyprex_cli_budget_bytes.load(std::memory_order_relaxed);

@@ -323,9 +323,9 @@ std::unique_ptr<MlxArray> op_inkling_loop_down(
   mx::Dtype ddt = down.inner.dtype();
   mx::array eps_arr(eps, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(x.inner),
-       mx::contiguous(message.inner),
-       mx::contiguous(down.inner),
+      {x.inner,
+       message.inner,
+       down.inner,
        eps_arr},
       {mx::Shape{b, l, r}},
       {mx::float32},
@@ -372,11 +372,11 @@ std::unique_ptr<MlxArray> op_inkling_loop_gates_blend(
   mx::Dtype odt = out_dtype_ref.inner.dtype();
   mx::array eps_arr(eps, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(low.inner),
-       mx::contiguous(x.inner),
-       mx::contiguous(message.inner),
-       mx::contiguous(fg.inner),
-       mx::contiguous(norm_weight.inner),
+      {low.inner,
+       x.inner,
+       message.inner,
+       fg.inner,
+       norm_weight.inner,
        eps_arr},
       {x.inner.shape()},
       {odt},
@@ -421,7 +421,7 @@ std::unique_ptr<MlxArray> op_inkling_output_gate(
   const int total = b * l * h * d;
   const int grid = ((total + 255) / 256) * 256;
   auto outs = kernel(
-      {mx::contiguous(out.inner), mx::contiguous(gate.inner)},
+      {out.inner, gate.inner},
       {gate.inner.shape()},
       {odt},
       {grid, 1, 1},
@@ -455,7 +455,7 @@ std::unique_ptr<MlxArrayPair> op_inkling_route_topk(
       kRouterSrc);
   mx::array scale_arr(route_scale, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(logits.inner), mx::contiguous(bias.inner), scale_arr},
+      {logits.inner, bias.inner, scale_arr},
       {mx::Shape{rows, k}, mx::Shape{rows, k}},
       {mx::uint32, mx::float32},
       {rows * 32, 1, 1},
@@ -502,9 +502,9 @@ std::unique_ptr<MlxArray> op_inkling_moe_swiglu(
   const int grid = ((total + 255) / 256) * 256;
   const mx::array& gs_ref = has_gs ? global_scale.inner : gate_up.inner;
   auto outs = kernel(
-      {mx::contiguous(gate_up.inner),
-       mx::contiguous(indices.inner),
-       mx::contiguous(gs_ref),
+      {gate_up.inner,
+       indices.inner,
+       gs_ref,
        gcap,
        ucap},
       {out_shape},
@@ -555,13 +555,13 @@ std::unique_ptr<MlxArrayPair> op_inkling_moe_short_conv(
   mx::array scale_arr(scale, mx::float32);
   const mx::array& gs_ref = has_gs ? down_global_scale.inner : z.inner;
   auto outs = kernel(
-      {mx::contiguous(z.inner),
-       mx::contiguous(weights.inner),
-       mx::contiguous(indices.inner),
-       mx::contiguous(gs_ref),
-       mx::contiguous(w.inner),
-       mx::contiguous(state.inner),
-       mx::contiguous(residual.inner),
+      {z.inner,
+       weights.inner,
+       indices.inner,
+       gs_ref,
+       w.inner,
+       state.inner,
+       residual.inner,
        scale_arr},
       {mx::Shape{1, 1, c}, mx::Shape{1, kconv - 1, c}},
       {odt, mx::float32},
@@ -615,9 +615,9 @@ std::unique_ptr<MlxArray> op_inkling_mix_down3(
   mx::Dtype ddt = down.inner.dtype();
   mx::array eps_arr(eps, mx::float32);
   auto outs = kernel(
-      {mx::contiguous(mixed.inner),
-       mx::contiguous(messages.inner),
-       mx::contiguous(down.inner),
+      {mixed.inner,
+       messages.inner,
+       down.inner,
        eps_arr},
       {mx::Shape{3, b, l, r}},
       {mx::float32},
